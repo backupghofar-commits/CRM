@@ -1,0 +1,857 @@
+"use client";
+
+import React, { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import {
+  Check,
+  Download,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Printer,
+  RotateCcw,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
+import {
+  DEFAULT_PRINT_SETTINGS,
+  detectReportPrintLayout,
+  executeReportPrint,
+  getMarginMetrics,
+  getPaperDimensionsMm,
+  type MarginPreset,
+  type PaperSize,
+  type PrintExportSettings,
+  type PrintOrientationMode,
+  type ResolvedPrintOrientation,
+} from "@/lib/print-layout";
+import { exportElementToPdf } from "@/lib/report-pdf";
+
+export type PreviewExportFormat = "pdf" | "print" | "xls";
+
+export interface PreviewContentToggle {
+  id: string;
+  label: string;
+  description?: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}
+
+export interface FloatingPrintPreviewModalProps {
+  title: string;
+  subtitle?: string;
+  badgeText?: string;
+  documentSubject?: string;
+  defaultFilename: string;
+  initialFormat?: PreviewExportFormat;
+  initialOrientation?: PrintOrientationMode;
+  headerExtras?: ReactNode;
+  contentToggles?: PreviewContentToggle[];
+  onExportXls?: (filename: string) => void;
+  onExportPdf?: (filename: string, printCtx: PrintExportSettings) => Promise<void> | void;
+  onClose: () => void;
+  renderDocument: (ctx: {
+    paperSize: PaperSize;
+    orientation: ResolvedPrintOrientation;
+    marginPreset: MarginPreset;
+  }) => ReactNode;
+  renderKey?: string;
+}
+
+export function FloatingPrintPreviewModal({
+  title,
+  subtitle,
+  badgeText,
+  documentSubject,
+  defaultFilename,
+  initialFormat = "pdf",
+  initialOrientation = "auto",
+  headerExtras,
+  contentToggles = [],
+  onExportXls,
+  onExportPdf,
+  onClose,
+  renderDocument,
+  renderKey = "",
+}: FloatingPrintPreviewModalProps) {
+  const paperRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+
+  const [mounted, setMounted] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [showSettings, setShowSettings] = useState(true);
+  const [format, setFormat] = useState<PreviewExportFormat>(initialFormat);
+  const [filename, setFilename] = useState(defaultFilename);
+  const [previewZoomMode, setPreviewZoomMode] = useState<"fit" | "actual">("fit");
+  const [containerWidth, setContainerWidth] = useState<number>(820);
+
+  const [settings, setSettings] = useState<PrintExportSettings>({
+    ...DEFAULT_PRINT_SETTINGS,
+    orientationMode: initialOrientation,
+  });
+
+  const [detectedOrientation, setDetectedOrientation] =
+    useState<ResolvedPrintOrientation>("portrait");
+  const [fitScale, setFitScale] = useState<number>(1);
+  const [overflowReason, setOverflowReason] = useState<string>(
+    "Memeriksa ukuran halaman..."
+  );
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [pdfExportStatus, setPdfExportStatus] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!mounted) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    const updateWidth = () => setContainerWidth(el.clientWidth || 820);
+    updateWidth();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(updateWidth);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", updateWidth);
+    return () => window.removeEventListener("resize", updateWidth);
+  }, [mounted, isMaximized, showSettings]);
+
+  const toggleSignature = contentToggles
+    .map((t) => `${t.id}:${t.checked ? "1" : "0"}`)
+    .join("|");
+
+  useEffect(() => {
+    if (!mounted) return;
+    const check = () => {
+      if (!paperRef.current) return;
+      const result = detectReportPrintLayout(
+        paperRef.current,
+        settings.orientationMode,
+        settings.paperSize,
+        settings.marginPreset
+      );
+      setDetectedOrientation(result.orientation);
+      setFitScale(result.fitScale);
+      setOverflowReason(result.reason);
+    };
+    const raf = window.requestAnimationFrame(check);
+    return () => window.cancelAnimationFrame(raf);
+  }, [
+    mounted,
+    settings.orientationMode,
+    settings.paperSize,
+    settings.marginPreset,
+    toggleSignature,
+    renderKey,
+  ]);
+
+  const effectiveOrientation: ResolvedPrintOrientation =
+    settings.orientationMode === "auto"
+      ? detectedOrientation
+      : settings.orientationMode;
+
+  const paperDims = getPaperDimensionsMm(settings.paperSize, effectiveOrientation);
+  const marginMetrics = getMarginMetrics(settings.marginPreset);
+
+  const effectivePrintScale =
+    settings.scaleMode === "manual"
+      ? Math.max(0.55, Math.min(1, settings.manualScalePct / 100))
+      : fitScale;
+
+  // Approximate mm -> px at 96dpi for live sheet container sizing
+  const nominalPaperPx = Math.round(paperDims.widthMm * 3.7795);
+  const availablePreviewPx = Math.max(200, containerWidth - 24);
+  const viewportFitZoom = Math.min(0.96, availablePreviewPx / nominalPaperPx);
+  const viewportZoom = previewZoomMode === "fit" ? viewportFitZoom : 1;
+
+  const cleanBaseName =
+    filename.trim().replace(/[\\/:*?"<>|]+/g, "-") || defaultFilename;
+
+  const triggerPrintOrPdf = () => {
+    executeReportPrint({
+      targetElement: paperRef.current,
+      orientationMode: settings.orientationMode,
+      paperSize: settings.paperSize,
+      marginPreset: settings.marginPreset,
+      scaleMode: settings.scaleMode,
+      manualScalePct: settings.manualScalePct,
+      documentTitle: cleanBaseName,
+      isPrintDocumentModal: true,
+    });
+  };
+
+  const handlePdfAction = async () => {
+    if (isExportingPdf) return;
+    setPdfExportStatus(null);
+    if (onExportPdf) {
+      try {
+        setIsExportingPdf(true);
+        await onExportPdf(cleanBaseName, settings);
+        setPdfExportStatus({
+          type: "success",
+          message: `File ${cleanBaseName}.pdf berhasil disiapkan untuk diunduh.`,
+        });
+      } catch (err) {
+        setPdfExportStatus({
+          type: "error",
+          message:
+            err instanceof Error
+              ? err.message
+              : "Gagal mengekspor PDF. Anda dapat mencoba tombol Print.",
+        });
+      } finally {
+        setIsExportingPdf(false);
+      }
+      return;
+    }
+
+    if (!paperRef.current) {
+      triggerPrintOrPdf();
+      return;
+    }
+
+    try {
+      setIsExportingPdf(true);
+      const resolvedSubject =
+        documentSubject ||
+        [badgeText, title, subtitle].filter(Boolean).join(" — ");
+      const savedName = await exportElementToPdf({
+        element: paperRef.current,
+        filename: cleanBaseName,
+        paperSize: settings.paperSize,
+        orientation: effectiveOrientation,
+        marginPreset: settings.marginPreset,
+        printScale: effectivePrintScale,
+        title: title || cleanBaseName,
+        author: "TAMIMA Business Operations",
+        subject: resolvedSubject,
+      });
+      setPdfExportStatus({
+        type: "success",
+        message: `File ${savedName} berhasil diunduh.`,
+      });
+    } catch (err) {
+      setPdfExportStatus({
+        type: "error",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Gagal membuat file PDF. Gunakan tombol Print sebagai alternatif.",
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handlePrimaryExecute = () => {
+    if (format === "xls" && onExportXls) {
+      onExportXls(cleanBaseName);
+      return;
+    }
+    if (format === "pdf") {
+      void handlePdfAction();
+      return;
+    }
+    triggerPrintOrPdf();
+  };
+
+  const resetPrintSettings = () => {
+    setSettings({
+      ...DEFAULT_PRINT_SETTINGS,
+      orientationMode: initialOrientation,
+    });
+    setPreviewZoomMode("fit");
+    setFilename(defaultFilename);
+  };
+
+  const modalContent = (
+    <div
+      className="print-doc-portal-root print-doc-overlay fixed inset-0 z-[95] flex items-center justify-center bg-[#0B1F3A]/55 p-2 sm:p-5 backdrop-blur-xs print:static print:inset-auto print:z-auto print:bg-white print:p-0 print:block"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      {/* FLOATING PREVIEW & SETTINGS WINDOW */}
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${title} — Preview & Print Settings`}
+        className={`print-doc-modal flex flex-col overflow-hidden bg-white border border-slate-200 shadow-2xl transition-all duration-150 print:border-0 print:rounded-none print:shadow-none print:w-full print:h-auto ${
+          isMaximized
+            ? "w-full h-full rounded-none"
+            : "w-[min(1280px,96vw)] h-[min(90vh,860px)] rounded-2xl"
+        }`}
+      >
+        {/* TOP FLOATING WINDOW HEADER */}
+        <div className="hhr-no-print flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 sm:px-5 py-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[#0B1F3A] text-white shadow-xs">
+              <Eye size={17} />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#EA580C]">
+                  Print &amp; Export Preview
+                </span>
+                {badgeText && (
+                  <span className="rounded bg-[#EFF3F8] px-1.5 py-0.5 text-[10px] font-bold text-[#0B1F3A]">
+                    {badgeText}
+                  </span>
+                )}
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                    effectiveOrientation === "landscape"
+                      ? "bg-orange-50 text-orange-700 border border-orange-200"
+                      : "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                  }`}
+                  title={overflowReason}
+                >
+                  {settings.paperSize} ·{" "}
+                  {settings.orientationMode === "auto"
+                    ? `Auto → ${effectiveOrientation === "landscape" ? "Landscape" : "Portrait"}`
+                    : effectiveOrientation === "landscape"
+                    ? "Landscape"
+                    : "Portrait"}
+                </span>
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-[#0B1F3A]">
+                  {format === "xls"
+                    ? "Excel (.xls)"
+                    : `Scale: ${Math.round(effectivePrintScale * 100)}%`}
+                </span>
+              </div>
+              <h3 className="truncate text-sm font-extrabold text-[#0B1F3A] leading-tight mt-0.5">
+                {title}
+                {subtitle && (
+                  <span className="ml-2 text-xs font-normal text-slate-500">
+                    · {subtitle}
+                  </span>
+                )}
+              </h3>
+            </div>
+          </div>
+
+          {/* Window controls */}
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            {/* Zoom toggle */}
+            <div className="flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+              <button
+                type="button"
+                onClick={() => setPreviewZoomMode("fit")}
+                className={`rounded px-2 sm:px-2.5 py-1 text-[10.5px] sm:text-[11px] font-bold transition ${
+                  previewZoomMode === "fit"
+                    ? "bg-white text-[#0B1F3A] shadow-xs"
+                    : "text-slate-500 hover:text-[#0B1F3A]"
+                }`}
+              >
+                Fit View
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewZoomMode("actual")}
+                className={`rounded px-2 sm:px-2.5 py-1 text-[10.5px] sm:text-[11px] font-bold transition ${
+                  previewZoomMode === "actual"
+                    ? "bg-white text-[#0B1F3A] shadow-xs"
+                    : "text-slate-500 hover:text-[#0B1F3A]"
+                }`}
+              >
+                100%
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowSettings((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+                showSettings
+                  ? "border-[#FED7AA] bg-[#FFF7ED] text-[#0B1F3A]"
+                  : "border-slate-300 bg-white text-[#0B1F3A] hover:bg-slate-50"
+              }`}
+              title="Tampilkan atau sembunyikan panel pengaturan"
+            >
+              <SlidersHorizontal size={14} className={showSettings ? "text-[#F97316]" : "text-slate-500"} />
+              <span className="hidden md:inline">Settings</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsMaximized((v) => !v)}
+              className="grid h-8 w-8 place-items-center rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-100 hover:text-[#0B1F3A] transition"
+              title={isMaximized ? "Restore floating window" : "Expand window"}
+              aria-label={isMaximized ? "Restore floating window" : "Expand window"}
+            >
+              {isMaximized ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="grid h-8 w-8 place-items-center rounded-lg border border-slate-300 text-slate-600 hover:bg-red-50 hover:border-red-200 hover:text-red-700 transition"
+              title="Tutup jendela pratinjau"
+              aria-label="Close preview"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+
+        {headerExtras && (
+          <div className="hhr-no-print border-b border-slate-200 bg-slate-50/75 px-4 sm:px-5 py-2 shrink-0">
+            {headerExtras}
+          </div>
+        )}
+
+        {/* SPLIT WORKSPACE BODY: LIVE PREVIEW + SETTINGS PANEL */}
+        <div className="print-doc-split-body flex flex-col md:flex-row flex-1 min-h-0 overflow-hidden bg-slate-100 print:block print:overflow-visible print:bg-white">
+          {/* LEFT / CENTER: LIVE DOCUMENT PREVIEW CANVAS */}
+          <div
+            ref={viewportRef}
+            className="print-doc-body flex-1 min-h-[220px] overflow-auto p-3 sm:p-6 flex flex-col items-center bg-slate-200/75 print:p-0 print:m-0 print:bg-white print:overflow-visible"
+          >
+            {/* Status strip above paper */}
+            <div className="hhr-no-print mb-3 flex w-full max-w-[980px] flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <Check size={13} className="text-emerald-600" />
+                {format === "xls"
+                  ? "Pratinjau isi tabel aktif yang akan diekspor ke Excel (.xls)"
+                  : overflowReason}
+              </span>
+              <span className="font-mono text-[10.5px] text-slate-500">
+                {paperDims.widthMm} × {paperDims.heightMm} mm · Margin {marginMetrics.label} · Print Scale {Math.round(effectivePrintScale * 100)}%
+              </span>
+            </div>
+
+            {/* Physical Paper Sheet (widthMm × heightMm, page margins, and viewport fit zoom) */}
+            <div
+              className="print-doc-scale bg-white border border-slate-300 shadow-lg rounded-sm print:border-0 print:shadow-none print:rounded-none"
+              style={{
+                zoom: viewportZoom,
+                width: `${paperDims.widthMm}mm`,
+                minHeight: `${paperDims.heightMm}mm`,
+                padding: marginMetrics.css,
+                boxSizing: "border-box",
+                maxWidth: "none",
+                transition: "width 0.18s ease, min-height 0.18s ease, padding 0.18s ease, zoom 0.15s ease",
+              }}
+            >
+              {/* Printable Margin Area (zoom = effectivePrintScale, matching @media print) */}
+              <div
+                ref={paperRef}
+                className="print-paper-target print-paper-a4 print-content-scale-host bg-white border border-dashed border-slate-200/90 print:border-0"
+                style={{
+                  width: "100%",
+                  zoom: effectivePrintScale,
+                  boxSizing: "border-box",
+                  transition: "zoom 0.15s ease",
+                }}
+              >
+                {renderDocument({
+                  paperSize: settings.paperSize,
+                  orientation: effectiveOrientation,
+                  marginPreset: settings.marginPreset,
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* RIGHT / BOTTOM ON MOBILE: PRINT & EXPORT SETTINGS SIDEBAR */}
+          {showSettings && (
+            <aside className="hhr-no-print w-full max-h-[45vh] md:max-h-none md:w-[320px] shrink-0 border-t md:border-t-0 md:border-l border-slate-200 bg-white flex flex-col overflow-hidden">
+              <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-4 py-3">
+                <div>
+                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#0B1F3A]">
+                    Export &amp; Print Settings
+                  </h4>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Sesuaikan tata letak sebelum ekspor atau cetak.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={resetPrintSettings}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[10.5px] font-bold text-slate-600 hover:bg-slate-100 hover:text-[#0B1F3A]"
+                  title="Reset pengaturan ke default"
+                >
+                  <RotateCcw size={11} /> Reset
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-5">
+                {/* 1. Target Output Format */}
+                <div>
+                  <label className="block text-[10.5px] font-bold uppercase tracking-wider text-slate-500 mb-2">
+                    Output Action
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setFormat("pdf")}
+                      className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition ${
+                        format === "pdf"
+                          ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A]"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                      }`}
+                    >
+                      <FileText size={14} className={format === "pdf" ? "text-[#F97316]" : "text-slate-400"} />
+                      <span>Export PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFormat("print")}
+                      className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition ${
+                        format === "print"
+                          ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A]"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                      }`}
+                    >
+                      <Printer size={14} className={format === "print" ? "text-[#F97316]" : "text-slate-400"} />
+                      <span>Print</span>
+                    </button>
+                    {onExportXls && (
+                      <button
+                        type="button"
+                        onClick={() => setFormat("xls")}
+                        className={`col-span-2 flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition ${
+                          format === "xls"
+                            ? "border-[#0B1F3A] bg-[#EFF3F8] text-[#0B1F3A]"
+                            : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                        }`}
+                      >
+                        <FileSpreadsheet size={14} className={format === "xls" ? "text-[#0B1F3A]" : "text-slate-400"} />
+                        <span>Export Excel (.xls)</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* 2. Document Title / File Name */}
+                <div>
+                  <label
+                    htmlFor="preview-filename-input"
+                    className="block text-[10.5px] font-bold uppercase tracking-wider text-slate-500 mb-1.5"
+                  >
+                    Document Name / Title
+                  </label>
+                  <input
+                    id="preview-filename-input"
+                    type="text"
+                    value={filename}
+                    onChange={(e) => setFilename(e.target.value)}
+                    placeholder={defaultFilename}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0B1F3A] outline-none focus:border-[#F97316]"
+                  />
+                  <span className="mt-1 block text-[10px] text-slate-400 font-mono truncate">
+                    {cleanBaseName}.{format === "xls" ? "xls" : "pdf"}
+                  </span>
+                </div>
+
+                {format === "xls" ? (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 space-y-1">
+                    <strong className="block text-[#0B1F3A]">Excel Spreadsheet Export</strong>
+                    <p className="text-[11px] leading-relaxed">
+                      Data tabel aktif diekspor ke format spreadsheet `.xls` sesuai filter laporan yang sedang dipilih.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {/* 3. Paper Size & Orientation */}
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-[10.5px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                          Paper Size
+                        </label>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {(["A4", "LETTER", "LEGAL"] as const).map((sz) => (
+                            <button
+                              key={sz}
+                              type="button"
+                              onClick={() =>
+                                setSettings((prev) => ({ ...prev, paperSize: sz }))
+                              }
+                              className={`rounded-lg border py-1.5 text-xs font-bold transition ${
+                                settings.paperSize === sz
+                                  ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
+                                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                              }`}
+                            >
+                              {sz === "A4" ? "A4" : sz === "LETTER" ? "Letter" : "Legal"}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10.5px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                          Orientation
+                        </label>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {(["auto", "portrait", "landscape"] as const).map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() =>
+                                setSettings((prev) => ({ ...prev, orientationMode: mode }))
+                              }
+                              className={`rounded-lg border py-1.5 text-xs font-bold transition ${
+                                settings.orientationMode === mode
+                                  ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
+                                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                              }`}
+                            >
+                              {mode === "auto"
+                                ? "Auto Fit"
+                                : mode === "portrait"
+                                ? "Portrait"
+                                : "Landscape"}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* 4. Margins */}
+                      <div>
+                        <label className="block text-[10.5px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                          Page Margins
+                        </label>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {(
+                            [
+                              { id: "minimal", label: "Minimal" },
+                              { id: "compact", label: "Compact" },
+                              { id: "standard", label: "Standard" },
+                            ] as const
+                          ).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() =>
+                                setSettings((prev) => ({ ...prev, marginPreset: m.id }))
+                              }
+                              className={`rounded-lg border py-1.5 text-xs font-bold transition ${
+                                settings.marginPreset === m.id
+                                  ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
+                                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* 5. Scale Mode */}
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500">
+                            Page Scaling
+                          </label>
+                          <span className="font-mono text-[11px] font-bold text-[#0B1F3A]">
+                            {Math.round(effectivePrintScale * 100)}%
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 mb-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSettings((prev) => ({ ...prev, scaleMode: "auto" }))
+                            }
+                            className={`rounded-lg border py-1.5 text-xs font-bold transition ${
+                              settings.scaleMode === "auto"
+                                ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A]"
+                                : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                            }`}
+                          >
+                            Auto Fit ({Math.round(fitScale * 100)}%)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSettings((prev) => ({ ...prev, scaleMode: "manual" }))
+                            }
+                            className={`rounded-lg border py-1.5 text-xs font-bold transition ${
+                              settings.scaleMode === "manual"
+                                ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A]"
+                                : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                            }`}
+                          >
+                            Custom ({settings.manualScalePct}%)
+                          </button>
+                        </div>
+                        {settings.scaleMode === "manual" && (
+                          <input
+                            type="range"
+                            min={55}
+                            max={100}
+                            step={1}
+                            aria-label="Custom print scale percentage"
+                            value={settings.manualScalePct}
+                            onChange={(e) =>
+                              setSettings((prev) => ({
+                                ...prev,
+                                manualScalePct: Number(e.target.value),
+                              }))
+                            }
+                            className="w-full accent-[#F97316]"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {/* 6. Content Visibility Options */}
+                {contentToggles.length > 0 && (
+                  <div className="pt-2 border-t border-slate-100">
+                    <label className="block text-[10.5px] font-bold uppercase tracking-wider text-slate-500 mb-2">
+                      Document Sections
+                    </label>
+                    <div className="space-y-2">
+                      {contentToggles.map((t) => (
+                        <label
+                          key={t.id}
+                          className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/60 px-2.5 py-2 cursor-pointer hover:border-slate-300"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={t.checked}
+                            onChange={(e) => t.onChange(e.target.checked)}
+                            className="mt-0.5 accent-[#F97316]"
+                          />
+                          <span className="min-w-0">
+                            <strong className="block text-xs font-bold text-[#0B1F3A]">
+                              {t.label}
+                            </strong>
+                            {t.description && (
+                              <small className="block text-[10.5px] text-slate-500 leading-snug">
+                                {t.description}
+                              </small>
+                            )}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* STICKY ACTION FOOTER */}
+              <div className="border-t border-slate-200 bg-slate-50 p-3.5 sm:p-4 space-y-2.5 shrink-0">
+                {pdfExportStatus && (
+                  <div
+                    className={`rounded-lg border px-2.5 py-2 text-[11px] font-semibold ${
+                      pdfExportStatus.type === "success"
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-rose-200 bg-rose-50 text-rose-800"
+                    }`}
+                  >
+                    {pdfExportStatus.message}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2">
+                  {format === "xls" ? (
+                    <button
+                      type="button"
+                      onClick={handlePrimaryExecute}
+                      className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#F97316] px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#EA580C] transition"
+                    >
+                      <FileSpreadsheet size={15} />
+                      <span>Download Excel (.xls)</span>
+                    </button>
+                  ) : format === "print" ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={triggerPrintOrPdf}
+                        disabled={isExportingPdf}
+                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#F97316] px-3.5 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#EA580C] transition"
+                      >
+                        <Printer size={15} />
+                        <span>Print ({settings.paperSize})</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handlePdfAction()}
+                        disabled={isExportingPdf}
+                        title="Download dokumen sebagai file PDF"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-[#0B1F3A] hover:bg-slate-100 transition"
+                      >
+                        {isExportingPdf ? (
+                          <Loader2 size={14} className="animate-spin" />
+                        ) : (
+                          <Download size={14} />
+                        )}
+                        <span>{isExportingPdf ? "PDF..." : "PDF"}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handlePrimaryExecute}
+                        disabled={isExportingPdf}
+                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#F97316] px-3.5 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#EA580C] transition"
+                      >
+                        {isExportingPdf ? (
+                          <>
+                            <Loader2 size={15} className="animate-spin" />
+                            <span>Generating PDF...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download size={15} />
+                            <span>Download PDF ({settings.paperSize})</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={triggerPrintOrPdf}
+                        disabled={isExportingPdf}
+                        title="Cetak langsung menggunakan dialog print browser"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-[#0B1F3A] hover:bg-slate-100 transition"
+                      >
+                        <Printer size={14} />
+                        <span>Print</span>
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    disabled={isExportingPdf}
+                    className="rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-100"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </aside>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  if (!mounted || typeof document === "undefined") {
+    return null;
+  }
+
+  return createPortal(modalContent, document.body);
+}
