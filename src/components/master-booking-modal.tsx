@@ -1,5 +1,6 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -131,6 +132,17 @@ export default function MasterBookingModal({
   }, [open, initialTab]);
 
   useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && commitBusy === null) {
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, commitBusy, onClose]);
+
+  useEffect(() => {
     if (assetAccounts.length > 0 && !assetAccounts.some((a) => a.id === defaultAccountId)) {
       const idrAcc = assetAccounts.find((a) => a.currency === "IDR");
       setDefaultAccountId(idrAcc?.id || assetAccounts[0].id);
@@ -155,7 +167,7 @@ export default function MasterBookingModal({
     setErrorMsg(null);
     setCommitSuccess(null);
     try {
-      const res = await fetch("/api/bookings/master-import/preview", {
+      const res = await apiFetch("/api/bookings/master-import/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -251,7 +263,7 @@ export default function MasterBookingModal({
     setDownloadingKey(key);
     setErrorMsg(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/bookings/master-export?format=${format}&mode=${mode}`,
         { cache: "no-store" }
       );
@@ -303,7 +315,7 @@ export default function MasterBookingModal({
     setCommitBusy(mode);
     setErrorMsg(null);
     try {
-      const res = await fetch("/api/bookings/master-import", {
+      const res = await apiFetch("/api/bookings/master-import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -393,18 +405,18 @@ export default function MasterBookingModal({
       aria-modal="true"
       aria-label="Upload & Download Data Master Booking"
     >
-      <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+      <div className="flex max-h-[90dvh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[#CBD2DF] bg-white shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-200 bg-[#0b1f3a] px-5 py-4 text-white">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#002B8F] bg-gradient-to-r from-[#002B8F] to-[#0D47C9] px-5 py-4 text-white">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 text-emerald-300">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#FF5A00]/20 text-[#FFB98A]">
               <FileSpreadsheet size={20} />
             </div>
             <div>
               <h2 className="text-base font-black tracking-tight">
                 Master Data Booking & Auto-Rekonsiliasi Pembayaran
               </h2>
-              <p className="text-xs text-slate-300">
+              <p className="text-xs text-white/80">
                 Mode Append-Only: Data booking & pembayaran yang sudah berjalan tetap utuh 100%, hasil laporan akhir dijamin cocok.
               </p>
             </div>
@@ -412,7 +424,7 @@ export default function MasterBookingModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+            className="rounded-lg p-1.5 text-white/80 transition hover:bg-white/15 hover:text-white"
             aria-label="Tutup modal"
           >
             <X size={18} />
@@ -420,15 +432,15 @@ export default function MasterBookingModal({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-5 py-2.5">
-          <div className="inline-flex rounded-lg bg-slate-200/75 p-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E6ED] bg-[#ECEEF2] px-5 py-2.5">
+          <div className="inline-flex rounded-lg bg-[#E2E6ED] p-1">
             <button
               type="button"
               onClick={() => setActiveTab("download")}
               className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-bold transition ${
                 activeTab === "download"
-                  ? "bg-white text-[#16325c] shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
+                  ? "bg-[#FF5A00] text-white shadow-xs"
+                  : "text-[#002B8F] hover:bg-[#FFFFFF]/60"
               }`}
             >
               <Download size={14} />
@@ -439,8 +451,8 @@ export default function MasterBookingModal({
               onClick={() => setActiveTab("upload")}
               className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-bold transition ${
                 activeTab === "upload"
-                  ? "bg-white text-[#16325c] shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
+                  ? "bg-[#FF5A00] text-white shadow-xs"
+                  : "text-[#002B8F] hover:bg-[#FFFFFF]/60"
               }`}
             >
               <Upload size={14} />
@@ -457,7 +469,7 @@ export default function MasterBookingModal({
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="flex-1 overflow-y-auto bg-[#F4F4F4] p-5 space-y-4">
           {errorMsg && (
             <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
               <AlertCircle size={16} className="mt-0.5 shrink-0 text-rose-600" />
@@ -866,10 +878,10 @@ export default function MasterBookingModal({
 
                   {/* ACTIVATED POST-SCAN FOLLOW-UP COMMAND BAR */}
                   {!commitSuccess && (
-                    <div className="rounded-xl border-2 border-[#16325c]/20 bg-slate-50 p-4 space-y-3">
+                    <div className="rounded-xl border-2 border-[#002B8F]/20 bg-[#ECEEF2] p-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <div className="text-xs font-black text-[#0b1f3a]">
+                          <div className="text-xs font-black text-[#002B8F]">
                             Perintah Lanjutan Terhadap File yang Di-Upload
                           </div>
                           <p className="text-[11px] text-slate-600">
@@ -877,7 +889,7 @@ export default function MasterBookingModal({
                             {plan.paymentActions.length} baris payment). Pilih tindakan lanjutan di bawah:
                           </p>
                         </div>
-                        <span className="inline-flex items-center gap-1 rounded-md bg-white px-2.5 py-1 text-[10px] font-extrabold text-[#16325c] border border-slate-200">
+                        <span className="inline-flex items-center gap-1 rounded-md bg-[#FFFFFF] px-2.5 py-1 text-[10px] font-extrabold text-[#002B8F] border border-[#E2E6ED]">
                           <FileCheck2 size={12} className="text-emerald-600" />
                           <span>Scan Selesai · Siap Diproses</span>
                         </span>
@@ -889,7 +901,7 @@ export default function MasterBookingModal({
                           type="button"
                           disabled={!canCommitAll || previewBusy || commitBusy !== null}
                           onClick={() => void handleCommitImport("all")}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#047857] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#065f46] disabled:cursor-not-allowed disabled:opacity-45"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#E04E00] disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           {commitBusy === "all" ? (
                             <Loader2 size={14} className="animate-spin" />
@@ -908,7 +920,7 @@ export default function MasterBookingModal({
                             type="button"
                             disabled={previewBusy || commitBusy !== null}
                             onClick={() => void handleCommitImport("valid-only")}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#16325c] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#20447c] disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#002B8F] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#0D47C9] disabled:opacity-50"
                           >
                             {commitBusy === "valid-only" ? (
                               <Loader2 size={14} className="animate-spin" />
@@ -991,24 +1003,24 @@ export default function MasterBookingModal({
                   )}
 
                   {/* Before / Delta / After Report Reconciliation Table */}
-                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-                    <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-2.5">
+                  <div className="min-w-0 max-w-full rounded-xl border border-slate-200 bg-white">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-slate-200 bg-slate-50 px-4 py-2.5">
                       <span className="text-xs font-black text-slate-800">
                         Simulasi Rekonsiliasi Laporan Keuangan (Sebelum → Tambahan → Hasil Akhir)
                       </span>
-                      <span className="text-[11px] font-bold text-emerald-700">
+                      <span className="text-[11px] font-bold text-emerald-700 whitespace-nowrap tabular-nums">
                         Selisih Persamaan Kas:{" "}
                         {fmtIdr(plan.reportReconciliation.cashEquationDiscrepancyIdr)}
                       </span>
                     </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-xs">
+                    <div className="overflow-x-auto rounded-b-xl">
+                      <table className="w-full min-w-[680px] text-xs">
                         <thead className="bg-slate-50/70 text-[11px] font-bold text-slate-500">
                           <tr>
-                            <th className="px-4 py-2 text-left">Indikator Laporan</th>
-                            <th className="px-4 py-2 text-right">Kondisi Sebelum (Utuh)</th>
-                            <th className="px-4 py-2 text-right">Tambahan Baru</th>
-                            <th className="px-4 py-2 text-right">Hasil Report Akhir</th>
+                            <th className="whitespace-nowrap px-4 py-2 text-left">Indikator Laporan</th>
+                            <th className="whitespace-nowrap px-4 py-2 text-right">Kondisi Sebelum (Utuh)</th>
+                            <th className="whitespace-nowrap px-4 py-2 text-right">Tambahan Baru</th>
+                            <th className="whitespace-nowrap px-4 py-2 text-right">Hasil Report Akhir</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 tabular-nums">
@@ -1137,19 +1149,19 @@ export default function MasterBookingModal({
 
                   {/* Bookings Preview Table */}
                   {plan.bookingActions.length > 0 && (
-                    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-                      <div className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs font-black text-slate-800">
+                    <div className="min-w-0 max-w-full rounded-xl border border-slate-200 bg-white">
+                      <div className="rounded-t-xl border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs font-black text-slate-800">
                         Hasil Scanning Booking ({filteredBookings.length} dari {plan.bookingActions.length} Baris)
                       </div>
-                      <div className="max-h-72 overflow-auto">
-                        <table className="w-full text-xs">
+                      <div className="max-h-72 overflow-auto rounded-b-xl">
+                        <table className="w-full min-w-[820px] text-xs">
                           <thead className="sticky top-0 bg-slate-50 text-[11px] font-bold text-slate-500">
                             <tr>
-                              <th className="px-3 py-2 text-left">Baris</th>
-                              <th className="px-3 py-2 text-left">Reference</th>
-                              <th className="px-3 py-2 text-left">Rincian Layanan &amp; Komponen</th>
-                              <th className="px-3 py-2 text-right">Satuan &amp; Total Sell / HPP</th>
-                              <th className="px-3 py-2 text-left">Status Proses</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left">Baris</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left">Reference</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left">Rincian Layanan &amp; Komponen</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-right">Satuan &amp; Total Sell / HPP</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left">Status Proses</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
@@ -1181,6 +1193,11 @@ export default function MasterBookingModal({
                                         {sp.quantityBreakdown && (
                                           <span className="rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 font-semibold text-blue-800">
                                             {sp.quantityBreakdown}
+                                          </span>
+                                        )}
+                                        {sp.hotelTotalPax && sp.hotelTotalPax > 0 && (
+                                          <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 font-semibold text-emerald-800">
+                                            Peserta: {sp.hotelTotalPax} Pax
                                           </span>
                                         )}
                                       </div>
@@ -1244,19 +1261,19 @@ export default function MasterBookingModal({
 
                   {/* Payments Preview Table */}
                   {plan.paymentActions.length > 0 && (
-                    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-                      <div className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs font-black text-slate-800">
+                    <div className="min-w-0 max-w-full rounded-xl border border-slate-200 bg-white">
+                      <div className="rounded-t-xl border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs font-black text-slate-800">
                         Hasil Scanning History Pembayaran &amp; Penyesuaian ({filteredPayments.length} dari {plan.paymentActions.length} Baris)
                       </div>
-                      <div className="max-h-60 overflow-auto">
-                        <table className="w-full text-xs">
+                      <div className="max-h-60 overflow-auto rounded-b-xl">
+                        <table className="w-full min-w-[740px] text-xs">
                           <thead className="sticky top-0 bg-slate-50 text-[11px] font-bold text-slate-500">
                             <tr>
-                              <th className="px-3 py-2 text-left">Booking Ref</th>
-                              <th className="px-3 py-2 text-left">Arah &amp; Termin</th>
-                              <th className="px-3 py-2 text-right">Nominal Bayar</th>
-                              <th className="px-3 py-2 text-right">Ekuivalen Kontrak</th>
-                              <th className="px-3 py-2 text-left">Status &amp; Auto-Penyesuaian</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left">Booking Ref</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left">Arah &amp; Termin</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-right">Nominal Bayar</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-right">Ekuivalen Kontrak</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left">Status &amp; Auto-Penyesuaian</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
@@ -1360,8 +1377,8 @@ export default function MasterBookingModal({
         </div>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3.5">
-          <div className="text-[11px] text-slate-500">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E6ED] bg-[#ECEEF2] px-5 py-3.5">
+          <div className="text-[11px] text-slate-600">
             Data booking &amp; transaksi eksisting dijamin tidak berubah maupun terhapus.
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1369,7 +1386,7 @@ export default function MasterBookingModal({
               type="button"
               onClick={onClose}
               disabled={commitBusy !== null}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100"
+              className="rounded-lg border border-[#CBD2DF] bg-[#FFFFFF] px-4 py-2 text-xs font-bold text-[#002B8F] transition hover:bg-[#F4F4F4]"
             >
               Tutup
             </button>
@@ -1378,7 +1395,7 @@ export default function MasterBookingModal({
                 <button
                   type="button"
                   onClick={handleDownloadScanAudit}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD2DF] bg-[#FFFFFF] px-3 py-2 text-xs font-bold text-[#002B8F] transition hover:bg-[#F4F4F4]"
                 >
                   <Download size={13} />
                   <span>Hasil Scan (.csv)</span>
@@ -1388,7 +1405,7 @@ export default function MasterBookingModal({
                     type="button"
                     disabled={previewBusy || commitBusy !== null}
                     onClick={() => void handleCommitImport("valid-only")}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#16325c] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#20447c] disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#002B8F] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#0D47C9] disabled:opacity-50"
                   >
                     {commitBusy === "valid-only" ? (
                       <Loader2 size={14} className="animate-spin" />
@@ -1400,9 +1417,10 @@ export default function MasterBookingModal({
                 )}
                 <button
                   type="button"
+                  data-enter-approve="true"
                   disabled={!canCommitAll || previewBusy || commitBusy !== null}
                   onClick={() => void handleCommitImport("all")}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#047857] px-4 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#065f46] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#FF5A00] px-4 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#E04E00] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {commitBusy === "all" ? (
                     <Loader2 size={14} className="animate-spin" />

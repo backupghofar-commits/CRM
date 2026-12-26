@@ -1,3 +1,11 @@
+import {
+  addDecimals,
+  divAndRound,
+  mulDecimals,
+  roundDecimal,
+  subDecimals,
+} from "./decimal-money.ts";
+
 export type ServiceKey =
   | "Visa"
   | "Hotel"
@@ -16,6 +24,16 @@ export const SERVICE_KEYS = [
   "LA / City Tour",
   "LA B2B",
 ] as const;
+
+export const SERVICE_DISPLAY_LABELS: Record<ServiceKey, string> = {
+  Visa: "Visa",
+  Hotel: "Hotel",
+  Ticket: "Ticket",
+  Haramain: "Haramain",
+  Vehicle: "Vehicle",
+  "LA / City Tour": "Other",
+  "LA B2B": "LA B2B",
+};
 
 export interface QuantityField {
   key: string;
@@ -134,14 +152,14 @@ export const SERVICE_FORMULAS: Record<ServiceKey, ServiceFormula> = {
     },
   },
   "LA / City Tour": {
-    label: "LA / City Tour",
-    formulaText: "Jumlah Pax × Jumlah Hari × Rate / Pax / Hari",
+    label: "Other",
+    formulaText: "Akumulasi Komponen Kustom (Handling, Catering, City Tour, Al Baik, Lounge, dll.)",
     quantityFields: [
       { key: "pax", label: "Jumlah Pax", unit: "pax", min: 1, step: 1 },
-      { key: "days", label: "Jumlah Hari Tour", unit: "hari", min: 1, step: 1 },
+      { key: "days", label: "Jumlah Hari", unit: "hari", min: 1, step: 1 },
     ],
-    sellLabel: "Harga Jual Tour / Pax / Hari",
-    costLabel: "HPP Tour / Pax / Hari",
+    sellLabel: "Harga Jual / Pax / Hari",
+    costLabel: "HPP / Pax / Hari",
     compute: (q, sellRate, costRate) => {
       const days = q.days !== undefined ? q.days : 1;
       const multiplier = (q.pax || 0) * days;
@@ -166,6 +184,36 @@ export const SERVICE_FORMULAS: Record<ServiceKey, ServiceFormula> = {
 
 export function isServiceKey(value: string): value is ServiceKey {
   return (SERVICE_KEYS as readonly string[]).includes(value);
+}
+
+export function normalizeServiceKey(raw: unknown): ServiceKey | null {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  if (isServiceKey(s)) return s;
+  const low = s.toLowerCase().replace(/\s+/g, " ");
+  if (
+    low === "other" ||
+    low === "lainnya" ||
+    low === "la / city tour" ||
+    low === "la/city tour" ||
+    low === "city-tour" ||
+    low === "city tour"
+  ) {
+    return "LA / City Tour";
+  }
+  if (low === "la b2b" || low === "la-b2b") return "LA B2B";
+  const matched = SERVICE_KEYS.find((k) => k.toLowerCase() === low);
+  return matched ?? null;
+}
+
+export function isOtherService(service: unknown): boolean {
+  return normalizeServiceKey(service) === "LA / City Tour";
+}
+
+export function getServiceDisplayLabel(service: unknown): string {
+  const key = normalizeServiceKey(service);
+  if (key) return SERVICE_DISPLAY_LABELS[key];
+  return String(service ?? "");
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +249,18 @@ export function computeHotelRoomItems(
 // ---------------------------------------------------------------------------
 // LA B2B (LAND ARRANGEMENT B2B) INTEGRATED COMPONENT MODEL
 // ---------------------------------------------------------------------------
+export type OtherComponentType =
+  | "handling"
+  | "catering"
+  | "city_tour"
+  | "al_baik"
+  | "lounge"
+  | "mutawwif"
+  | "ziarah"
+  | "badal"
+  | "zamzam"
+  | "other";
+
 export type LaComponentType =
   | "hotel_makkah"
   | "hotel_madinah"
@@ -208,8 +268,7 @@ export type LaComponentType =
   | "visa"
   | "haramain"
   | "handling_mutawwif"
-  | "catering"
-  | "other";
+  | OtherComponentType;
 
 export const LA_COMPONENT_TYPE_LABELS: Record<LaComponentType, string> = {
   hotel_makkah: "Hotel Makkah",
@@ -218,9 +277,248 @@ export const LA_COMPONENT_TYPE_LABELS: Record<LaComponentType, string> = {
   visa: "Visa Umrah",
   haramain: "Kereta Cepat Haramain (HHR)",
   handling_mutawwif: "Handling & Mutawwif",
-  catering: "Katering / Makanan",
-  other: "Komponen Kustom",
+  handling: "Handling",
+  catering: "Catering / Makanan",
+  city_tour: "City Tour",
+  al_baik: "Al Baik",
+  lounge: "Lounge",
+  mutawwif: "Muthawwif / Guide",
+  ziarah: "Ziarah",
+  badal: "Badal Umrah",
+  zamzam: "Air Zamzam",
+  other: "Lainnya / Kustom",
 };
+
+export interface OtherComponentPreset {
+  type: OtherComponentType;
+  label: string;
+  defaultName: string;
+  defaultUnit: string;
+  unitOptions: readonly string[];
+  usesDuration: boolean;
+  durationLabel: string;
+  defaultDuration: number;
+  specLabel: string;
+  specPlaceholder: string;
+  subDetailLabel: string;
+  subDetailPlaceholder: string;
+  refLabel: string;
+  refPlaceholder: string;
+  hint: string;
+}
+
+export const OTHER_COMPONENT_PRESETS: readonly OtherComponentPreset[] = [
+  {
+    type: "handling",
+    label: "Handling",
+    defaultName: "Handling Bandara / Hotel",
+    defaultUnit: "pax",
+    unitOptions: ["pax", "grup", "trip", "layanan"],
+    usesDuration: false,
+    durationLabel: "Hari / Kali",
+    defaultDuration: 1,
+    specLabel: "Bandara / Terminal / Lokasi",
+    specPlaceholder: "cth: JED Terminal 1 / Hotel Makkah",
+    subDetailLabel: "Jenis Handling",
+    subDetailPlaceholder: "cth: Arrival / Departure / VIP Fast Track",
+    refLabel: "No. Flight / Ref",
+    refPlaceholder: "cth: SV-817 / HDL-01",
+    hint: "Handling kedatangan, kepulangan, bagasi, atau check-in.",
+  },
+  {
+    type: "catering",
+    label: "Catering",
+    defaultName: "Catering Masakan Indonesia",
+    defaultUnit: "pax",
+    unitOptions: ["pax", "box", "porsi", "paket"],
+    usesDuration: true,
+    durationLabel: "Hari",
+    defaultDuration: 1,
+    specLabel: "Menu / Sesi Makan",
+    specPlaceholder: "cth: Fullboard 3x/hari (Menu Nusantara)",
+    subDetailLabel: "Kota / Lokasi Antar",
+    subDetailPlaceholder: "cth: Hotel Makkah / Madinah",
+    refLabel: "Ref. Dapur / Catering",
+    refPlaceholder: "cth: CAT-MAK-04",
+    hint: "Tarif per pax/box × jumlah hari atau frekuensi makan.",
+  },
+  {
+    type: "city_tour",
+    label: "City Tour",
+    defaultName: "City Tour",
+    defaultUnit: "pax",
+    unitOptions: ["pax", "grup", "bus", "paket"],
+    usesDuration: true,
+    durationLabel: "Hari",
+    defaultDuration: 1,
+    specLabel: "Kota / Rute & Destinasi",
+    specPlaceholder: "cth: Thaif — Masjid Ibnu Abbas, Teleferic",
+    subDetailLabel: "Titik Jemput / Jam",
+    subDetailPlaceholder: "cth: Lobi Hotel 07:00",
+    refLabel: "Ref. Tour / Voucher",
+    refPlaceholder: "cth: CT-THF-02",
+    hint: "Program wisata kota (Thaif, Jeddah, Al-Ula, dll.).",
+  },
+  {
+    type: "al_baik",
+    label: "Al Baik",
+    defaultName: "Paket Makan Al Baik",
+    defaultUnit: "box",
+    unitOptions: ["box", "porsi", "pax", "paket"],
+    usesDuration: false,
+    durationLabel: "Kali",
+    defaultDuration: 1,
+    specLabel: "Varian Menu & Cabang",
+    specPlaceholder: "cth: 4pcs Spicy + Garlic + Minum",
+    subDetailLabel: "Lokasi Antar / Jam",
+    subDetailPlaceholder: "cth: Bus Bandara JED / 13:00",
+    refLabel: "No. Order / Antrian",
+    refPlaceholder: "cth: AB-104",
+    hint: "Pesanan box/porsi Al Baik (default 1× antar).",
+  },
+  {
+    type: "lounge",
+    label: "Lounge",
+    defaultName: "Airport Lounge Access",
+    defaultUnit: "pax",
+    unitOptions: ["pax", "tamu", "voucher"],
+    usesDuration: false,
+    durationLabel: "Sesi",
+    defaultDuration: 1,
+    specLabel: "Bandara / Nama Lounge",
+    specPlaceholder: "cth: CGK T3 Saphire / JED Welcome Lounge",
+    subDetailLabel: "Jam Akses / Flight",
+    subDetailPlaceholder: "cth: 08:00–11:00 · GA-980",
+    refLabel: "Kode Voucher / Ref",
+    refPlaceholder: "cth: LNG-CGK-19",
+    hint: "Akses lounge keberangkatan, transit, atau kedatangan.",
+  },
+  {
+    type: "mutawwif",
+    label: "Muthawwif / Guide",
+    defaultName: "Jasa Muthawwif / Guide",
+    defaultUnit: "orang",
+    unitOptions: ["orang", "grup", "pax", "paket"],
+    usesDuration: true,
+    durationLabel: "Hari",
+    defaultDuration: 1,
+    specLabel: "Area / Bahasa",
+    specPlaceholder: "cth: Makkah & Madinah (Indonesia)",
+    subDetailLabel: "Cakupan Tugas",
+    subDetailPlaceholder: "cth: Umrah Pertama + Ziarah",
+    refLabel: "Nama / Ref Petugas",
+    refPlaceholder: "cth: Ust. Ahmad",
+    hint: "Pembimbing ibadah, muthawwif, atau muthawwifah.",
+  },
+  {
+    type: "ziarah",
+    label: "Ziarah",
+    defaultName: "Program Ziarah",
+    defaultUnit: "pax",
+    unitOptions: ["pax", "grup", "paket"],
+    usesDuration: true,
+    durationLabel: "Hari",
+    defaultDuration: 1,
+    specLabel: "Kota & Titik Ziarah",
+    specPlaceholder: "cth: Ziarah Dalam Madinah / Makkah",
+    subDetailLabel: "Jam Berangkat",
+    subDetailPlaceholder: "cth: 06:30 WAS",
+    refLabel: "Ref. Operasional",
+    refPlaceholder: "cth: ZRH-05",
+    hint: "Program ziarah Makkah, Madinah, Hudaibiyah, atau Badar.",
+  },
+  {
+    type: "badal",
+    label: "Badal Umrah",
+    defaultName: "Layanan Badal Umrah",
+    defaultUnit: "pax",
+    unitOptions: ["pax", "orang", "paket"],
+    usesDuration: false,
+    durationLabel: "Kali",
+    defaultDuration: 1,
+    specLabel: "Atas Nama / Keterangan",
+    specPlaceholder: "cth: Alm. H. Fulan bin Fulan",
+    subDetailLabel: "Pelaksana / Output",
+    subDetailPlaceholder: "cth: Sertifikat + Dokumentasi",
+    refLabel: "No. Sertifikat / Ref",
+    refPlaceholder: "cth: BDL-2026-01",
+    hint: "Pelaksanaan badal umrah beserta sertifikat/dokumentasi.",
+  },
+  {
+    type: "zamzam",
+    label: "Air Zamzam",
+    defaultName: "Air Zamzam 5L",
+    defaultUnit: "galon",
+    unitOptions: ["galon", "dus", "box", "pax"],
+    usesDuration: false,
+    durationLabel: "Kali",
+    defaultDuration: 1,
+    specLabel: "Lokasi Ambil / Antar",
+    specPlaceholder: "cth: Bandara JED / Hotel Makkah",
+    subDetailLabel: "Kemasan / Catatan",
+    subDetailPlaceholder: "cth: 5L Resmi Siap Bagasi",
+    refLabel: "Ref. Kuota / Order",
+    refPlaceholder: "cth: ZMZ-40",
+    hint: "Pengadaan galon air zamzam atau air mineral rombongan.",
+  },
+  {
+    type: "other",
+    label: "Lainnya / Kustom",
+    defaultName: "Layanan Kustom",
+    defaultUnit: "unit",
+    unitOptions: ["unit", "pax", "paket", "box", "grup", "trip", "hari"],
+    usesDuration: false,
+    durationLabel: "Hari / Kali",
+    defaultDuration: 1,
+    specLabel: "Spesifikasi / Lokasi",
+    specPlaceholder: "Isi detail layanan, lokasi, atau spesifikasi",
+    subDetailLabel: "Sub-detail / Tipe",
+    subDetailPlaceholder: "Opsional (cth: Kursi roda, SIM card, laundry)",
+    refLabel: "Ref / Voucher (Opsional)",
+    refPlaceholder: "cth: OTH-01",
+    hint: "Komponen bebas — nama, satuan, dan pengali hari dapat disesuaikan.",
+  },
+];
+
+export function getOtherComponentPreset(type: string): OtherComponentPreset {
+  return (
+    OTHER_COMPONENT_PRESETS.find((p) => p.type === type) ||
+    OTHER_COMPONENT_PRESETS[OTHER_COMPONENT_PRESETS.length - 1]
+  );
+}
+
+export function createOtherComponentItem(
+  type: OtherComponentType = "handling",
+  opts: { defaultPax?: number; defaultDays?: number; startDate?: string; idSuffix?: string } = {}
+): LaComponentItem {
+  const preset = getOtherComponentPreset(type);
+  const qty =
+    preset.defaultUnit === "pax" && opts.defaultPax && opts.defaultPax > 0
+      ? Math.max(1, Math.floor(opts.defaultPax))
+      : 1;
+  const dur = preset.usesDuration
+    ? Math.max(1, Math.floor(opts.defaultDays || preset.defaultDuration || 1))
+    : 1;
+  const sDate = opts.startDate || "";
+  return {
+    id: `oth-${Date.now()}-${opts.idSuffix || Math.random().toString(36).slice(2, 6)}`,
+    type: preset.type,
+    name: preset.defaultName,
+    quantity: qty,
+    unit: preset.defaultUnit,
+    daysOrNights: dur,
+    sellRate: 0,
+    costRate: 0,
+    subtotalSell: 0,
+    subtotalCost: 0,
+    startDate: sDate || undefined,
+    endDate: sDate && dur > 1 ? addDays(sDate, dur) : undefined,
+    confirmationCode: "",
+    route: "",
+    roomType: "",
+    notes: "",
+  };
+}
 
 export interface LaComponentItem {
   id: string;
@@ -242,9 +540,56 @@ export interface LaComponentItem {
   subtotalCost: number;
   roomType?: string;
   route?: string;
+  tripType?: TripType;
+  seatClass?: SeatClass;
   notes?: string;
   hasConflict?: boolean;
   conflictReason?: string;
+}
+
+export type TripType = "ONE_WAY" | "RETURN" | "MULTI";
+export const TRIP_TYPE_OPTIONS: ReadonlyArray<{ value: TripType; label: string }> = [
+  { value: "ONE_WAY", label: "One Way" },
+  { value: "RETURN", label: "Return" },
+  { value: "MULTI", label: "Multi" },
+];
+
+export type SeatClass = "ECONOMY" | "BUSINESS";
+export const SEAT_CLASS_OPTIONS: ReadonlyArray<{ value: SeatClass; label: string }> = [
+  { value: "ECONOMY", label: "Economy" },
+  { value: "BUSINESS", label: "Business" },
+];
+
+export function normalizeTripType(value: unknown): TripType | undefined {
+  const s = String(value || "").trim().toUpperCase().replace(/[\s-]+/g, "_");
+  if (!s) return undefined;
+  if (s === "ONE_WAY" || s === "ONEWAY" || s === "SEKALI_JALAN") return "ONE_WAY";
+  if (s === "RETURN" || s === "ROUND_TRIP" || s === "ROUNDTRIP" || s === "PP") return "RETURN";
+  if (s === "MULTI" || s === "MULTI_CITY" || s === "MULTICITY" || s === "MULTI_ROUTE" || s === "MULTI_TRIP") return "MULTI";
+  return undefined;
+}
+
+export function formatTripTypeLabel(value: unknown): string {
+  const norm = normalizeTripType(value);
+  if (norm === "ONE_WAY") return "One Way";
+  if (norm === "RETURN") return "Return";
+  if (norm === "MULTI") return "Multi";
+  return "";
+}
+
+export function normalizeSeatClass(value: unknown): SeatClass | undefined {
+  const s = String(value || "").trim().toUpperCase();
+  if (!s) return undefined;
+  if (s === "ECONOMY" || s === "EKONOMI" || s === "ECO") return "ECONOMY";
+  if (s === "BUSINESS" || s === "BISNIS" || s === "BUSSINES" || s === "BUSINES" || s === "VIP") return "BUSINESS";
+  return undefined;
+}
+
+export function formatSeatClassLabel(value: unknown): string {
+  const norm = normalizeSeatClass(value);
+  if (norm === "ECONOMY") return "Economy";
+  if (norm === "BUSINESS") return "Business";
+  return "";
 }
 
 export interface LaDoubleBookingConflict {
@@ -259,7 +604,43 @@ export interface LaDoubleBookingConflict {
 }
 
 /**
- * Calculates total sell and HPP from all LA components with exact zero discrepancy.
+ * Sums component subtotals using exact fixed-point decimal arithmetic (HALF_UP to 2 decimals).
+ */
+export function sumLaComponentsDecimal(
+  items: LaComponentItem[]
+): {
+  totalSellStr: string;
+  totalHppStr: string;
+  itemSubtotals: Array<{ subtotalSellStr: string; subtotalCostStr: string }>;
+} {
+  let totalSellStr = "0";
+  let totalHppStr = "0";
+  const itemSubtotals: Array<{ subtotalSellStr: string; subtotalCostStr: string }> = [];
+  for (const item of items) {
+    const qtyNum = Number(item.quantity);
+    const multNum = Number(item.daysOrNights);
+    const sRateNum = Number(item.sellRate);
+    const cRateNum = Number(item.costRate);
+    const qty = Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 0;
+    const mult = Number.isFinite(multNum) && multNum > 0 ? multNum : 1;
+    const sRate = Number.isFinite(sRateNum) && sRateNum > 0 ? sRateNum : 0;
+    const cRate = Number.isFinite(cRateNum) && cRateNum > 0 ? cRateNum : 0;
+    const factor = mulDecimals(qty, mult);
+    const subtotalSellStr = roundDecimal(mulDecimals(factor, sRate), 2, "HALF_UP");
+    const subtotalCostStr = roundDecimal(mulDecimals(factor, cRate), 2, "HALF_UP");
+    itemSubtotals.push({ subtotalSellStr, subtotalCostStr });
+    totalSellStr = addDecimals(totalSellStr, subtotalSellStr);
+    totalHppStr = addDecimals(totalHppStr, subtotalCostStr);
+  }
+  return {
+    totalSellStr: roundDecimal(totalSellStr, 2, "HALF_UP"),
+    totalHppStr: roundDecimal(totalHppStr, 2, "HALF_UP"),
+    itemSubtotals,
+  };
+}
+
+/**
+ * Calculates total sell and HPP from all LA / Other components with exact zero discrepancy.
  */
 export function computeLaComponents(
   items: LaComponentItem[],
@@ -272,31 +653,269 @@ export function computeLaComponents(
   hppPerPax: number;
   discrepancy: number; // strictly 0.00
 } {
-  let totalSell = 0;
-  let totalHpp = 0;
-  for (const item of items) {
-    const qty = Number(item.quantity) || 0;
-    const mult = Number(item.daysOrNights) > 0 ? Number(item.daysOrNights) : 1;
-    const sRate = Number(item.sellRate) || 0;
-    const cRate = Number(item.costRate) || 0;
-    const subSell = Number((qty * mult * sRate).toFixed(2));
-    const subCost = Number((qty * mult * cRate).toFixed(2));
-    item.subtotalSell = subSell;
-    item.subtotalCost = subCost;
-    totalSell += subSell;
-    totalHpp += subCost;
-  }
-  totalSell = Number(totalSell.toFixed(2));
-  totalHpp = Number(totalHpp.toFixed(2));
-  const totalProfit = Number((totalSell - totalHpp).toFixed(2));
-  const pax = Math.max(1, totalPax);
-  const sellPerPax = Number((totalSell / pax).toFixed(2));
-  const hppPerPax = Number((totalHpp / pax).toFixed(2));
+  const { totalSellStr, totalHppStr, itemSubtotals } = sumLaComponentsDecimal(items);
+  items.forEach((item, idx) => {
+    item.subtotalSell = Number(itemSubtotals[idx].subtotalSellStr);
+    item.subtotalCost = Number(itemSubtotals[idx].subtotalCostStr);
+  });
+  const totalProfitStr = roundDecimal(subDecimals(totalSellStr, totalHppStr), 2, "HALF_UP");
+  const pax = Math.max(1, Number.isFinite(totalPax) ? totalPax : 1);
+  const sellPerPax = Number(divAndRound(totalSellStr, pax, 2, "HALF_UP"));
+  const hppPerPax = Number(divAndRound(totalHppStr, pax, 2, "HALF_UP"));
 
   return {
-    totalSell,
-    totalHpp,
-    totalProfit,
+    totalSell: Number(totalSellStr),
+    totalHpp: Number(totalHppStr),
+    totalProfit: Number(totalProfitStr),
+    sellPerPax,
+    hppPerPax,
+    discrepancy: 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// LA B2B SUMMARY MODE (TANPA RINCIAN KOMPONEN)
+// Direct line items: Item Produk, Qty, Check in, Check Out, Durasi,
+// Harga Satuan, Diskon (%), Total (+ optional HPP costRate for margin/AP).
+// ---------------------------------------------------------------------------
+export type LaBookingMode = "COMPONENTS" | "SUMMARY";
+
+export interface LaSummaryLineItem {
+  id: string;
+  productName: string;       // Item Produk
+  quantity: number;          // Qty (> 0)
+  unit?: string;             // e.g. "pax", "paket", "unit", "grup"
+  checkIn: string;           // Check in (YYYY-MM-DD)
+  checkOut: string;          // Check Out (YYYY-MM-DD)
+  duration: number;          // Durasi (>= 1, synced with checkIn/checkOut)
+  unitPrice: number;         // Harga Satuan (Sell, clientCurrency)
+  discountPercent: number;   // Diskon % (0..100)
+  total: number;             // Exact decimal: Qty × Harga Satuan × (1 - Diskon/100)
+  costRate: number;          // HPP Satuan (vendorCurrency, >= 0)
+  subtotalCost: number;      // Exact decimal: Qty × costRate
+}
+
+export function isLaSummaryMode(
+  details?: Pick<ServiceDetails, "laMode" | "hideComponentBreakdown" | "laSummaryItems" | "isLaB2B"> | null,
+  service?: string
+): boolean {
+  if (!details) return false;
+  const isLa = service === "LA B2B" || details.isLaB2B === true || !service;
+  if (!isLa) return false;
+  return details.laMode === "SUMMARY" || details.hideComponentBreakdown === true;
+}
+
+export function calcDurationDays(checkIn: string, checkOut: string, fallback = 1): number {
+  const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+  if (!isoRe.test(checkIn) || !isoRe.test(checkOut)) return Math.max(1, Math.floor(fallback || 1));
+  const a = new Date(`${checkIn}T12:00:00`).getTime();
+  const b = new Date(`${checkOut}T12:00:00`).getTime();
+  const days = Math.round((b - a) / 86400000);
+  return days >= 1 ? days : 1;
+}
+
+export function createDefaultLaSummaryItem(opts: {
+  idSuffix?: string;
+  productName?: string;
+  quantity?: number;
+  unit?: string;
+  checkIn?: string;
+  checkOut?: string;
+  duration?: number;
+  unitPrice?: number;
+  discountPercent?: number;
+  costRate?: number;
+} = {}): LaSummaryLineItem {
+  const dur = Math.max(1, Math.floor(opts.duration || 1));
+  const checkIn = opts.checkIn && /^\d{4}-\d{2}-\d{2}$/.test(opts.checkIn) ? opts.checkIn : "";
+  const checkOut =
+    opts.checkOut && /^\d{4}-\d{2}-\d{2}$/.test(opts.checkOut)
+      ? opts.checkOut
+      : checkIn
+      ? addDays(checkIn, dur)
+      : "";
+  const resolvedDur = checkIn && checkOut ? calcDurationDays(checkIn, checkOut, dur) : dur;
+  const quantity = opts.quantity !== undefined && opts.quantity > 0 ? opts.quantity : 1;
+  const unitPrice = opts.unitPrice !== undefined && opts.unitPrice >= 0 ? opts.unitPrice : 0;
+  const discountPercent = Math.min(100, Math.max(0, opts.discountPercent ?? 0));
+  const costRate = opts.costRate !== undefined && opts.costRate >= 0 ? opts.costRate : 0;
+  const item: LaSummaryLineItem = {
+    id: `las-${Date.now()}-${opts.idSuffix || Math.random().toString(36).slice(2, 6)}`,
+    productName: opts.productName ?? "",
+    quantity,
+    unit: opts.unit || "paket",
+    checkIn,
+    checkOut,
+    duration: resolvedDur,
+    unitPrice,
+    discountPercent,
+    total: 0,
+    costRate,
+    subtotalCost: 0,
+  };
+  const dec = sumLaSummaryItemsDecimal([item]);
+  item.total = Number(dec.itemTotals[0].totalStr);
+  item.subtotalCost = Number(dec.itemTotals[0].subtotalCostStr);
+  return item;
+}
+
+export function normalizeLaSummaryItems(
+  rawItems: Array<Record<string, unknown>>
+): LaSummaryLineItem[] {
+  const isoRe = /^\d{4}-\d{2}-\d{2}$/;
+  return rawItems.map((raw, idx) => {
+    const rawCheckIn = String(raw.checkIn || raw.startDate || "").trim().slice(0, 10);
+    const rawCheckOut = String(raw.checkOut || raw.endDate || "").trim().slice(0, 10);
+    const checkIn = isoRe.test(rawCheckIn) ? rawCheckIn : "";
+    const checkOut = isoRe.test(rawCheckOut) ? rawCheckOut : "";
+    const explicitDur = Number(raw.duration ?? raw.daysOrNights ?? raw.day);
+    const duration =
+      Number.isFinite(explicitDur) && explicitDur >= 1
+        ? Math.floor(explicitDur)
+        : checkIn && checkOut
+        ? calcDurationDays(checkIn, checkOut, 1)
+        : 1;
+    const qtyNum = Number(raw.quantity ?? raw.qty);
+    const quantity = Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 0;
+    const priceNum = Number(raw.unitPrice ?? raw.sellRate ?? raw.price);
+    const unitPrice = Number.isFinite(priceNum) && priceNum >= 0 ? priceNum : 0;
+    const discNum = Number(raw.discountPercent ?? raw.discount ?? 0);
+    const discountPercent = Number.isFinite(discNum) ? Math.min(100, Math.max(0, discNum)) : 0;
+    const costNum = Number(raw.costRate ?? raw.hppRate ?? 0);
+    const costRate = Number.isFinite(costNum) && costNum >= 0 ? costNum : 0;
+    const finalCheckOut = checkOut || (checkIn && duration > 0 ? addDays(checkIn, duration) : "");
+    return {
+      id: String(raw.id || `las-${Date.now()}-${idx}`).trim().slice(0, 80),
+      productName: String(raw.productName ?? raw.name ?? raw.description ?? "").trim().slice(0, 200),
+      quantity,
+      unit: String(raw.unit || "paket").trim().slice(0, 40) || "paket",
+      checkIn,
+      checkOut: finalCheckOut,
+      duration,
+      unitPrice,
+      discountPercent,
+      total: 0,
+      costRate,
+      subtotalCost: 0,
+    };
+  });
+}
+
+/**
+ * Exact fixed-point decimal calculation for LA B2B Summary items.
+ * Formula: Qty × Harga Satuan × (1 - Diskon/100) (Durasi is schedule info only, not multiplied),
+ * rounded HALF_UP to 2 decimals with zero intermediate division drift.
+ */
+export function sumLaSummaryItemsDecimal(
+  items: LaSummaryLineItem[]
+): {
+  grossSellStr: string;
+  discountTotalStr: string;
+  totalSellStr: string;
+  totalHppStr: string;
+  itemTotals: Array<{
+    grossStr: string;
+    discountStr: string;
+    totalStr: string;
+    subtotalCostStr: string;
+  }>;
+} {
+  let grossSellStr = "0";
+  let discountTotalStr = "0";
+  let totalSellStr = "0";
+  let totalHppStr = "0";
+  const itemTotals: Array<{
+    grossStr: string;
+    discountStr: string;
+    totalStr: string;
+    subtotalCostStr: string;
+  }> = [];
+
+  for (const item of items) {
+    const qtyNum = Number(item.quantity);
+    const priceNum = Number(item.unitPrice);
+    const discNum = Number(item.discountPercent);
+    const costNum = Number(item.costRate);
+
+    const qty = Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 0;
+    const price = Number.isFinite(priceNum) && priceNum > 0 ? priceNum : 0;
+    const disc = Number.isFinite(discNum) ? Math.min(100, Math.max(0, discNum)) : 0;
+    const cost = Number.isFinite(costNum) && costNum > 0 ? costNum : 0;
+
+    const grossRaw = mulDecimals(qty, price);
+    const grossStr = roundDecimal(grossRaw, 2, "HALF_UP");
+    const keepPct = subDecimals(100, disc);
+    const totalStr = divAndRound(mulDecimals(grossRaw, keepPct), 100, 2, "HALF_UP");
+    const discountStr = roundDecimal(subDecimals(grossStr, totalStr), 2, "HALF_UP");
+    const subtotalCostStr = roundDecimal(mulDecimals(qty, cost), 2, "HALF_UP");
+
+    itemTotals.push({ grossStr, discountStr, totalStr, subtotalCostStr });
+    grossSellStr = addDecimals(grossSellStr, grossStr);
+    discountTotalStr = addDecimals(discountTotalStr, discountStr);
+    totalSellStr = addDecimals(totalSellStr, totalStr);
+    totalHppStr = addDecimals(totalHppStr, subtotalCostStr);
+  }
+
+  return {
+    grossSellStr: roundDecimal(grossSellStr, 2, "HALF_UP"),
+    discountTotalStr: roundDecimal(discountTotalStr, 2, "HALF_UP"),
+    totalSellStr: roundDecimal(totalSellStr, 2, "HALF_UP"),
+    totalHppStr: roundDecimal(totalHppStr, 2, "HALF_UP"),
+    itemTotals,
+  };
+}
+
+export function computeLaSummaryItems(
+  items: LaSummaryLineItem[],
+  totalPax = 1
+): {
+  grossSell: number;
+  discountTotal: number;
+  totalSell: number;
+  totalHpp: number;
+  totalProfit: number;
+  totalQty: number;
+  maxDuration: number;
+  minCheckIn: string;
+  maxCheckOut: string;
+  sellPerPax: number;
+  hppPerPax: number;
+  discrepancy: number;
+} {
+  const dec = sumLaSummaryItemsDecimal(items);
+  let totalQty = 0;
+  let maxDuration = 1;
+  const checkIns: string[] = [];
+  const checkOuts: string[] = [];
+
+  items.forEach((item, idx) => {
+    item.total = Number(dec.itemTotals[idx].totalStr);
+    item.subtotalCost = Number(dec.itemTotals[idx].subtotalCostStr);
+    totalQty += Number(item.quantity) || 0;
+    const d = Math.max(1, Number(item.duration) || 1);
+    if (d > maxDuration) maxDuration = d;
+    if (item.checkIn && /^\d{4}-\d{2}-\d{2}$/.test(item.checkIn)) checkIns.push(item.checkIn);
+    if (item.checkOut && /^\d{4}-\d{2}-\d{2}$/.test(item.checkOut)) checkOuts.push(item.checkOut);
+  });
+
+  checkIns.sort();
+  checkOuts.sort();
+
+  const totalProfitStr = roundDecimal(subDecimals(dec.totalSellStr, dec.totalHppStr), 2, "HALF_UP");
+  const pax = Math.max(1, Number.isFinite(totalPax) ? totalPax : (totalQty > 0 ? totalQty : 1));
+  const sellPerPax = Number(divAndRound(dec.totalSellStr, pax, 2, "HALF_UP"));
+  const hppPerPax = Number(divAndRound(dec.totalHppStr, pax, 2, "HALF_UP"));
+
+  return {
+    grossSell: Number(dec.grossSellStr),
+    discountTotal: Number(dec.discountTotalStr),
+    totalSell: Number(dec.totalSellStr),
+    totalHpp: Number(dec.totalHppStr),
+    totalProfit: Number(totalProfitStr),
+    totalQty: Math.round(totalQty * 100) / 100,
+    maxDuration,
+    minCheckIn: checkIns[0] || "",
+    maxCheckOut: checkOuts[checkOuts.length - 1] || "",
     sellPerPax,
     hppPerPax,
     discrepancy: 0,
@@ -786,6 +1405,19 @@ export function extractPaymentTenorFromBooking(booking: {
   return computeTenorSchedule(sellNum, rate, cur, "ACTUAL", booking.invoiceDate || new Date().toISOString().slice(0, 10));
 }
 
+export function extractBookingEditLogs(booking: { serviceDetails?: string | null } | null | undefined): BookingEditLogEntry[] {
+  if (!booking?.serviceDetails) return [];
+  try {
+    const parsed = JSON.parse(booking.serviceDetails);
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.editLogs)) {
+      return parsed.editLogs as BookingEditLogEntry[];
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
 export function computeDurationDays(startDate?: string | null, endDate?: string | null, fallback = 1): number {
   if (!startDate || !endDate) return fallback;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) return fallback;
@@ -793,6 +1425,93 @@ export function computeDurationDays(startDate?: string | null, endDate?: string 
   const b = new Date(`${endDate}T12:00:00`).getTime();
   const diff = Math.round((b - a) / 86400000);
   return diff >= 0 ? Math.max(1, diff) : fallback;
+}
+
+export function normalizeTimeHHmm(raw?: string | null, fallback = ""): string {
+  const s = String(raw || "").trim();
+  const match = s.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+  if (match) return `${match[1]}:${match[2]}`;
+  return fallback;
+}
+
+export function extractTimeFromEtaEtd(raw?: string | null): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const match = s.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+  if (!match) return "";
+  return `${match[1].padStart(2, "0")}:${match[2]}`;
+}
+
+export interface DateTimeDurationResult {
+  days: number;
+  nights: number;
+  totalHours: number;
+  calendarDays: number;
+  hasExactTime: boolean;
+  label: string;
+}
+
+export function computeDateTimeDuration({
+  startDate,
+  endDate,
+  startTime,
+  endTime,
+  fallbackDays = 1,
+}: {
+  startDate?: string | null;
+  endDate?: string | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  fallbackDays?: number;
+}): DateTimeDurationResult {
+  const safeFallback = Math.max(1, Math.round(fallbackDays || 1));
+  if (!startDate || !endDate || !/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    return {
+      days: safeFallback,
+      nights: safeFallback,
+      totalHours: safeFallback * 24,
+      calendarDays: safeFallback,
+      hasExactTime: false,
+      label: `${safeFallback} Hari`,
+    };
+  }
+
+  const aNoon = new Date(`${startDate}T12:00:00`).getTime();
+  const bNoon = new Date(`${endDate}T12:00:00`).getTime();
+  const calendarDiff = Math.round((bNoon - aNoon) / 86400000);
+  const days = calendarDiff >= 0 ? Math.max(1, calendarDiff) : safeFallback;
+  const nights = calendarDiff >= 1 ? calendarDiff : 1;
+
+  const sTime = normalizeTimeHHmm(startTime);
+  const eTime = normalizeTimeHHmm(endTime);
+  if (sTime && eTime && calendarDiff >= 0) {
+    const startMs = Date.parse(`${startDate}T${sTime}:00`);
+    const endMs = Date.parse(`${endDate}T${eTime}:00`);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      const diffHours = Math.max(0, Math.round(((endMs - startMs) / 3600000) * 10) / 10);
+      const label =
+        calendarDiff === 0
+          ? `1 Hari (${diffHours} jam)`
+          : `${days} Hari (${diffHours} jam)`;
+      return {
+        days,
+        nights,
+        totalHours: diffHours,
+        calendarDays: Math.max(0, calendarDiff),
+        hasExactTime: true,
+        label,
+      };
+    }
+  }
+
+  return {
+    days,
+    nights,
+    totalHours: days * 24,
+    calendarDays: Math.max(0, calendarDiff),
+    hasExactTime: false,
+    label: `${days} Hari`,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +1536,8 @@ export type ServiceDetails = {
   paymentTenor?: PaymentTenor;
   startDate?: string;
   endDate?: string;
+  startTime?: string;
+  endTime?: string;
   startEta?: string;
   endEtd?: string;
   visaProduct?: string;
@@ -827,6 +1548,8 @@ export type ServiceDetails = {
   hppCurrency?: string;
   hotelName?: string;
   hotelCity?: string;
+  hotelPropertyType?: HotelPropertyType;
+  villaPax?: number;
   roomTypes?: string[];
   multiRoomType?: string;
   hotelRoomItems?: HotelRoomItem[];
@@ -834,9 +1557,16 @@ export type ServiceDetails = {
   airline?: string;
   armadaRoute?: string;
   vehicleType?: string;
-  // LA B2B Composite Package fields:
+  tripType?: TripType;
+  seatClass?: SeatClass;
+  // LA B2B / Other Composite Package fields:
   isLaB2B?: boolean;
-  packageType?: "LA_B2B_PACKAGE" | "CITY_TOUR";
+  laMode?: LaBookingMode;
+  hideComponentBreakdown?: boolean;
+  laSummaryItems?: LaSummaryLineItem[];
+  grossSellTotal?: number;
+  discountTotal?: number;
+  packageType?: "LA_B2B_PACKAGE" | "CITY_TOUR" | "OTHER_CUSTOM_COMPONENTS";
   packageName?: string;
   paxTotal?: number;
   daysTotal?: number;
@@ -848,10 +1578,179 @@ export type ServiceDetails = {
   conflictNotes?: string[];
   itemSummary?: string;
   notes?: string;
+  hcnResvNumber?: string;
+  contactPersonName?: string;
+  contactPersonPhone?: string;
+  editLogs?: BookingEditLogEntry[];
+  // Component integration into a parent LA B2B booking (prevents double-entry of revenue/booking)
+  isPartOfLaB2b?: boolean;
+  laB2bParentBookingId?: number;
+  laB2bParentReference?: string;
+  laB2bParentPackageName?: string;
+  laB2bRevenueMode?: LaB2bRevenueMode;
 };
 
+export type LaB2bRevenueMode = "INCLUDED_IN_PARENT" | "SEPARATE_BILLING";
+
+export interface LaB2bLinkInfo {
+  isPartOfLaB2b: boolean;
+  parentBookingId: number | null;
+  parentReference: string;
+  parentPackageName: string;
+  revenueMode: LaB2bRevenueMode;
+  excludesRevenueFromTotals: boolean;
+}
+
+export type BookingEditLogChange = {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+};
+
+export type BookingEditLogEntry = {
+  id: string;
+  editedAt: string;
+  editedDate: string;
+  editNote: string;
+  changes: BookingEditLogChange[];
+};
+
+export type HotelPropertyType = "Hotel Room" | "Villa";
+export const HOTEL_PROPERTY_TYPES: readonly HotelPropertyType[] = ["Hotel Room", "Villa"];
+export const VILLA_MAX_PAX_PER_UNIT = 45;
+
 export const HOTEL_CITIES = ["Makkah", "Madinah", "Jeddah", "Riyadh", "Taif"] as const;
-export const HOTEL_ROOM_TYPES = ["Double", "Triple", "Quad", "Quint", "Single", "Suite"] as const;
+export const HOTEL_ROOM_TYPES = [
+  "Single Bed (1 pax)",
+  "Quad",
+  "Triple",
+  "Double",
+  "Quint (5 pax)",
+  "Suites",
+] as const;
+
+export const HOTEL_ROOM_TYPE_LABELS: Record<string, string> = {
+  "Single Bed (1 pax)": "Single Bed (1 pax)",
+  Quad: "Quad",
+  Triple: "Triple",
+  Double: "Double",
+  "Quint (5 pax)": "Quint (5 pax)",
+  Suites: "Suites (Manual Fill)",
+};
+
+/**
+ * Resolves standard pax capacity per room from hotel room type label.
+ * Single/Extra Bed = 1, Double/Twin = 2, Triple = 3, Quad = 4, Quint = 5, or explicit "N pax".
+ */
+export function getHotelRoomPaxCapacity(roomType?: string | null): number | null {
+  const raw = String(roomType || "").trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (/\bsingle\b|extra\s*bed|^bed$/i.test(lower)) return 1;
+  if (/\b(?:double|dbl|twin)\b/i.test(lower)) return 2;
+  if (/\b(?:triple|tpl)\b/i.test(lower)) return 3;
+  if (/\b(?:quad|qd)\b/i.test(lower)) return 4;
+  if (/\b(?:quint|qnt)\b/i.test(lower)) return 5;
+  const explicit = lower.match(/(\d+)\s*pax\b/i);
+  if (explicit) {
+    const n = Number(explicit[1]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
+export function formatHotelRoomTypeTitle(rawType: string): string {
+  const trimmed = String(rawType || "").trim();
+  if (!trimmed) return "Room";
+  if (/^single bed\s*\(1\s*pax\)$/i.test(trimmed)) return "Single Bed Room";
+  if (/^quint\s*\(5\s*pax\)$/i.test(trimmed)) return "Quint Room";
+  if (/^(?:Single|Double|Triple|Quad|Quint)$/i.test(trimmed)) return `${trimmed} Room`;
+  return trimmed;
+}
+
+export function computeHotelRoomQuantityAndPaxSummary(params: {
+  hotelRoomItems?: HotelRoomItem[] | null;
+  fallbackRooms?: number;
+  roomTypes?: string[];
+  multiRoomType?: string | null;
+  hotelPropertyType?: HotelPropertyType;
+  villaPax?: number;
+  fallbackPax?: number;
+}): {
+  totalRooms: number;
+  totalPax: number;
+  hasKnownPax: boolean;
+  summary: string;
+} {
+  const isVilla = params.hotelPropertyType === "Villa";
+  const rawItems = (params.hotelRoomItems || []).filter((r) => (Number(r.rooms) || 0) > 0);
+  const fallbackRooms = Math.max(1, Number(params.fallbackRooms) || 1);
+  const fallbackPax = Math.max(0, Number(params.fallbackPax) || 0);
+
+  if (isVilla) {
+    const totalRooms = rawItems.length
+      ? rawItems.reduce((s, r) => s + (Number(r.rooms) || 0), 0)
+      : fallbackRooms;
+    const totalPax = params.villaPax && params.villaPax > 0 ? Math.floor(params.villaPax) : fallbackPax;
+    return {
+      totalRooms,
+      totalPax,
+      hasKnownPax: totalPax > 0,
+      summary:
+        totalPax > 0
+          ? `${totalRooms} Unit Villa / ${totalPax} pax`
+          : `${totalRooms} Unit Villa`,
+    };
+  }
+
+  let items: Array<{ roomType: string; rooms: number }> = rawItems.map((r) => ({
+    roomType: String(r.roomType || "").trim() || "Room",
+    rooms: Math.max(0, Number(r.rooms) || 0),
+  }));
+
+  if (items.length === 0) {
+    const multiStr = String(params.multiRoomType || "").trim();
+    if (multiStr) {
+      const parsedTokens = multiStr
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((seg) => {
+          const m = seg.match(/^(\d+)\s+(?:Kamar\s+)?(.+)$/i);
+          return m ? { rooms: Number(m[1]), roomType: m[2].trim() } : null;
+        })
+        .filter((x): x is { rooms: number; roomType: string } => Boolean(x && x.rooms > 0));
+      if (parsedTokens.length > 0) {
+        items = parsedTokens;
+      } else if (!multiStr.includes(",")) {
+        items = [{ roomType: multiStr, rooms: fallbackRooms }];
+      }
+    } else if (params.roomTypes?.length === 1 && params.roomTypes[0].trim()) {
+      items = [{ roomType: params.roomTypes[0].trim(), rooms: fallbackRooms }];
+    }
+  }
+
+  const totalRooms = items.length > 0 ? items.reduce((s, r) => s + r.rooms, 0) : fallbackRooms;
+  let knownPaxSum = 0;
+
+  for (const item of items) {
+    const cap = getHotelRoomPaxCapacity(item.roomType);
+    if (cap !== null) {
+      knownPaxSum += item.rooms * cap;
+    }
+  }
+
+  const totalPax = knownPaxSum > 0 ? knownPaxSum : fallbackPax;
+  const summary = totalPax > 0 ? `${totalRooms} Kamar / ${totalPax} pax` : `${totalRooms} Kamar`;
+
+  return {
+    totalRooms,
+    totalPax,
+    hasKnownPax: totalPax > 0,
+    summary,
+  };
+}
 
 export const COMMON_FLIGHT_ROUTES = [
   "CGK - JED - CGK",
@@ -885,17 +1784,46 @@ export const DEFAULT_HPP_VISA_ONLY = 133;
 export function describeServiceDetails(service: string, details: ServiceDetails): string {
   let structured = "";
   if (details.isLaB2B || service === "LA B2B") {
-    const compCount = details.laComponents?.length || 0;
     const pax = details.quantities?.pax || details.paxTotal || 1;
     const days = details.quantities?.days || details.daysTotal || 1;
     const pkg = details.packageName ? `${details.packageName} · ` : "";
-    structured = `${pkg}${pax} Pax · ${days} Hari · ${compCount} Komponen Terpadu`;
+    if (isLaSummaryMode(details, service)) {
+      const itemCount = details.laSummaryItems?.length || 0;
+      const itemTag = itemCount > 0 ? `${itemCount} Item` : `${pax} Pax`;
+      structured = `${pkg}${itemTag} · ${days} Hari`;
+    } else {
+      const compCount = details.laComponents?.length || 0;
+      structured = `${pkg}${pax} Pax · ${days} Hari · ${compCount} Komponen Terpadu`;
+    }
+  } else if (isOtherService(service) && details.laComponents && details.laComponents.length > 0) {
+    const names = details.laComponents
+      .map((c) => `${c.name}${c.quantity ? ` (${c.quantity} ${c.unit || "unit"})` : ""}`)
+      .slice(0, 4)
+      .join(", ");
+    const more = details.laComponents.length > 4 ? ` +${details.laComponents.length - 4} lainnya` : "";
+    const pkg = details.packageName ? `${details.packageName} · ` : "";
+    structured = `${pkg}${names}${more}`;
   } else {
     const q = details.quantities || {};
     if (service === "Hotel") {
       const hotelLabel = [details.hotelName, details.hotelCity ? `(${details.hotelCity})` : ""].filter(Boolean).join(" ");
       const nights = q.nights || 1;
-      if (details.hotelRoomItems && details.hotelRoomItems.length > 0) {
+      const isVilla = details.hotelPropertyType === "Villa";
+      if (isVilla) {
+        const unitStr =
+          details.hotelRoomItems && details.hotelRoomItems.length > 0
+            ? details.hotelRoomItems.map((r) => `${r.rooms} Unit`).join(", ")
+            : `${q.rooms || 1} Unit`;
+        const maxPaxTotal = Math.max(
+          VILLA_MAX_PAX_PER_UNIT,
+          (details.hotelRoomItems?.reduce((s, r) => s + (Number(r.rooms) || 0), 0) || q.rooms || 1) * VILLA_MAX_PAX_PER_UNIT
+        );
+        const paxText =
+          details.villaPax && details.villaPax > 0
+            ? ` · ${details.villaPax} Pax (Max ${maxPaxTotal} Pax)`
+            : ` · Max ${VILLA_MAX_PAX_PER_UNIT} Pax/Unit`;
+        structured = `${hotelLabel || "Akomodasi Villa"} · Villa ${unitStr}${paxText} · ${nights} Malam`;
+      } else if (details.hotelRoomItems && details.hotelRoomItems.length > 0) {
         const roomsStr = details.hotelRoomItems.map((r) => `${r.rooms} Kamar ${r.roomType}`).join(", ");
         structured = `${hotelLabel || "Akomodasi Hotel"} · ${roomsStr} · ${nights} Malam`;
       } else {
@@ -903,11 +1831,14 @@ export function describeServiceDetails(service: string, details: ServiceDetails)
         structured = `${hotelLabel || "Akomodasi Hotel"} · ${roomLabel} · ${nights} Malam`;
       }
     } else if (service === "Ticket") {
-      structured = `${details.airline ? `[${details.airline}] ` : ""}${details.route || "Rute Penerbangan"} · ${q.pax || 1} Kursi/Pax`;
+      const travelMeta = [formatTripTypeLabel(details.tripType), formatSeatClassLabel(details.seatClass)].filter(Boolean).join(" · ");
+      structured = `${details.airline ? `[${details.airline}] ` : ""}${details.route || "Rute Penerbangan"}${travelMeta ? ` · ${travelMeta}` : ""} · ${q.pax || 1} Kursi/Pax`;
     } else if (service === "Haramain") {
-      structured = `Kereta Cepat Haramain${details.route ? ` (${details.route})` : ""} · ${q.pax || 1} Kursi/Pax`;
+      const travelMeta = [formatTripTypeLabel(details.tripType), formatSeatClassLabel(details.seatClass)].filter(Boolean).join(" · ");
+      structured = `Kereta Cepat Haramain${details.route ? ` (${details.route})` : ""}${travelMeta ? ` · ${travelMeta}` : ""} · ${q.pax || 1} Kursi/Pax`;
     } else if (service === "Vehicle") {
-      structured = `${details.vehicleType || "Armada Transport"}${details.armadaRoute ? ` · Rute ${details.armadaRoute}` : ""} · ${q.units || 1} Unit × ${q.days || 1} Hari`;
+      const travelMeta = [formatTripTypeLabel(details.tripType), formatSeatClassLabel(details.seatClass)].filter(Boolean).join(" · ");
+      structured = `${details.vehicleType || "Armada Transport"}${details.armadaRoute ? ` · Rute ${details.armadaRoute}` : ""}${travelMeta ? ` · ${travelMeta}` : ""} · ${q.units || 1} Unit × ${q.days || 1} Hari`;
     } else if (service === "Visa") {
       structured = `${details.visaProduct || "Visa Umroh"} · ${q.pax || 1} Pax`;
     } else if (isServiceKey(service)) {
@@ -1205,19 +2136,111 @@ export interface BookingSpecProfile {
   quantities: Record<string, number>;
   hotelName?: string;
   hotelCity?: string;
+  hotelPropertyType?: HotelPropertyType;
+  villaPax?: number;
   hotelRoomItems?: HotelRoomItem[];
   roomBreakdownText?: string;
+  hotelTotalRooms?: number;
+  hotelTotalPax?: number;
+  hotelQuantitySummary?: string;
   airline?: string;
   route?: string;
   armadaRoute?: string;
   vehicleType?: string;
+  tripType?: TripType;
+  seatClass?: SeatClass;
   visaProduct?: string;
   fullGroup?: number;
   chargeSeat?: number;
   hppVisaOnly?: number;
   packageName?: string;
+  laMode?: LaBookingMode;
+  hideComponentBreakdown?: boolean;
+  laSummaryItems?: LaSummaryLineItem[];
   laComponents?: LaComponentItem[];
   notes?: string;
+  hcnResvNumber?: string;
+  contactPersonName?: string;
+  contactPersonPhone?: string;
+}
+
+export function normalizeHcnResvNumber(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
+export function normalizeContactPersonName(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
+export function normalizeContactPersonPhone(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60);
+}
+
+export function extractBookingHcnResv(
+  booking?: { serviceDetails?: string | null } | null,
+  parsedDetails?: ServiceDetails | Record<string, unknown> | null
+): string {
+  let details: Record<string, unknown> | null =
+    parsedDetails && typeof parsedDetails === "object"
+      ? (parsedDetails as Record<string, unknown>)
+      : null;
+  if (!details && booking?.serviceDetails) {
+    try {
+      const parsed = JSON.parse(booking.serviceDetails);
+      if (parsed && typeof parsed === "object") {
+        details = parsed as Record<string, unknown>;
+      }
+    } catch {
+      details = null;
+    }
+  }
+  if (!details) return "";
+  return normalizeHcnResvNumber(
+    details.hcnResvNumber ?? details.hcnNumber ?? details.resvNumber ?? ""
+  );
+}
+
+export function extractBookingContactPerson(
+  booking?: { serviceDetails?: string | null } | null,
+  parsedDetails?: ServiceDetails | Record<string, unknown> | null
+): { name: string; phone: string } {
+  let details: Record<string, unknown> | null =
+    parsedDetails && typeof parsedDetails === "object"
+      ? (parsedDetails as Record<string, unknown>)
+      : null;
+  if (!details && booking?.serviceDetails) {
+    try {
+      const parsed = JSON.parse(booking.serviceDetails);
+      if (parsed && typeof parsed === "object") {
+        details = parsed as Record<string, unknown>;
+      }
+    } catch {
+      details = null;
+    }
+  }
+  if (!details) return { name: "", phone: "" };
+  const name = normalizeContactPersonName(
+    details.contactPersonName ?? details.contactName ?? details.picName ?? ""
+  );
+  const phone = normalizeContactPersonPhone(
+    details.contactPersonPhone ?? details.contactPhone ?? details.picPhone ?? ""
+  );
+  return { name, phone };
 }
 
 /**
@@ -1268,10 +2291,25 @@ export function resolveBookingSpecProfile(
 
   const hotelName = details?.hotelName || decoded?.hotelName;
   const hotelCity = details?.hotelCity || decoded?.hotelCity;
+  const hotelPropertyType: HotelPropertyType | undefined =
+    booking.service === "Hotel"
+      ? details?.hotelPropertyType === "Villa"
+        ? "Villa"
+        : "Hotel Room"
+      : undefined;
+  const villaPax =
+    booking.service === "Hotel" &&
+    hotelPropertyType === "Villa" &&
+    details?.villaPax &&
+    Number(details.villaPax) > 0
+      ? Math.floor(Number(details.villaPax))
+      : undefined;
   const airline = details?.airline || decoded?.airline;
   const route = details?.route || decoded?.route;
   const armadaRoute = details?.armadaRoute || decoded?.armadaRoute;
   const vehicleType = details?.vehicleType || decoded?.vehicleType;
+  const tripType = normalizeTripType(details?.tripType);
+  const seatClass = normalizeSeatClass(details?.seatClass);
   const visaProduct = details?.visaProduct || decoded?.visaProduct;
   const packageName = details?.packageName || decoded?.packageName;
   const fullGroup = details?.fullGroup ?? decoded?.fullGroup;
@@ -1283,6 +2321,9 @@ export function resolveBookingSpecProfile(
   let quantityPrimary = "1 Unit";
   let quantityBreakdown: string | undefined;
   let roomBreakdownText: string | undefined;
+  let hotelTotalRooms: number | undefined;
+  let hotelTotalPax: number | undefined;
+  let hotelQuantitySummary: string | undefined;
   let unitDivisor = 1;
   let unitSellLabel = "/ Unit";
   let unitCostLabel = "/ Unit";
@@ -1302,20 +2343,43 @@ export function resolveBookingSpecProfile(
     rawQ.rooms = rooms;
     rawQ.nights = nights;
     unitDivisor = rooms * nights;
-    quantityPrimary = `${rooms} Room × ${nights} Nights`;
+    if (hotelPropertyType === "Villa") {
+      quantityPrimary = `${rooms} Unit × ${nights} Nights`;
+      const maxCap = rooms * VILLA_MAX_PAX_PER_UNIT;
+      roomBreakdownText = villaPax
+        ? `Villa Unit · ${villaPax} Pax (Max ${maxCap} Pax)`
+        : `Villa Unit (Max ${maxCap} Pax)`;
+      quantityBreakdown = roomBreakdownText;
+      unitSellLabel = "/ Unit / Night";
+      unitCostLabel = "/ Unit / Night";
+    } else {
+      quantityPrimary = `${rooms} Room × ${nights} Nights`;
 
-    if (hotelRoomItems && hotelRoomItems.length > 0) {
-      roomBreakdownText = hotelRoomItems.map((r) => `${r.rooms} ${r.roomType}`).join(", ");
-      quantityBreakdown = roomBreakdownText;
-    } else if (details?.multiRoomType || (details?.roomTypes && details.roomTypes.length > 0)) {
-      roomBreakdownText = details.multiRoomType || details.roomTypes?.join(", ");
-      quantityBreakdown = roomBreakdownText;
-    } else if (decoded?.multiRoomType) {
-      roomBreakdownText = decoded.multiRoomType;
-      quantityBreakdown = decoded.multiRoomType;
+      if (hotelRoomItems && hotelRoomItems.length > 0) {
+        roomBreakdownText = hotelRoomItems.map((r) => `${r.rooms} ${r.roomType}`).join(", ");
+        quantityBreakdown = roomBreakdownText;
+      } else if (details?.multiRoomType || (details?.roomTypes && details.roomTypes.length > 0)) {
+        roomBreakdownText = details.multiRoomType || details.roomTypes?.join(", ");
+        quantityBreakdown = roomBreakdownText;
+      } else if (decoded?.multiRoomType) {
+        roomBreakdownText = decoded.multiRoomType;
+        quantityBreakdown = decoded.multiRoomType;
+      }
+      unitSellLabel = "/ Room / Night";
+      unitCostLabel = "/ Room / Night";
     }
-    unitSellLabel = "/ Room / Night";
-    unitCostLabel = "/ Room / Night";
+    const hotelQtyPax = computeHotelRoomQuantityAndPaxSummary({
+      hotelRoomItems,
+      fallbackRooms: rooms,
+      roomTypes: details?.roomTypes,
+      multiRoomType: roomBreakdownText || details?.multiRoomType,
+      hotelPropertyType,
+      villaPax,
+      fallbackPax: Number(rawQ.pax) || 0,
+    });
+    hotelTotalRooms = hotelQtyPax.totalRooms;
+    hotelTotalPax = hotelQtyPax.totalPax > 0 ? hotelQtyPax.totalPax : undefined;
+    hotelQuantitySummary = hotelQtyPax.summary;
   } else if (booking.service === "Visa") {
     const pax = Math.max(1, Number(rawQ.pax) || 1);
     rawQ.pax = pax;
@@ -1334,7 +2398,7 @@ export function resolveBookingSpecProfile(
     rawQ.pax = pax;
     unitDivisor = pax;
     quantityPrimary = `${pax} Kursi / Pax`;
-    const meta = [airline, route].filter(Boolean).join(" · ");
+    const meta = [airline, route, formatTripTypeLabel(tripType), formatSeatClassLabel(seatClass)].filter(Boolean).join(" · ");
     if (meta) quantityBreakdown = meta;
     unitSellLabel = "/ Pax";
     unitCostLabel = "/ Pax";
@@ -1343,7 +2407,8 @@ export function resolveBookingSpecProfile(
     rawQ.pax = pax;
     unitDivisor = pax;
     quantityPrimary = `${pax} Kursi / Pax`;
-    if (route) quantityBreakdown = `Rute ${route}`;
+    const meta = [route ? `Rute ${route}` : "", formatTripTypeLabel(tripType), formatSeatClassLabel(seatClass)].filter(Boolean).join(" · ");
+    if (meta) quantityBreakdown = meta;
     unitSellLabel = "/ Kursi";
     unitCostLabel = "/ Kursi";
   } else if (booking.service === "Vehicle") {
@@ -1353,33 +2418,63 @@ export function resolveBookingSpecProfile(
     rawQ.days = days;
     unitDivisor = units * days;
     quantityPrimary = `${units} Unit × ${days} Hari`;
-    const meta = [vehicleType, armadaRoute].filter(Boolean).join(" · ");
+    const meta = [vehicleType, armadaRoute, formatTripTypeLabel(tripType), formatSeatClassLabel(seatClass)].filter(Boolean).join(" · ");
     if (meta) quantityBreakdown = meta;
     unitSellLabel = "/ Unit / Hari";
     unitCostLabel = "/ Unit / Hari";
-  } else if (booking.service === "LA / City Tour") {
-    const pax = Math.max(1, Number(rawQ.pax) || 1);
-    const days = Math.max(1, Number(rawQ.days) || 1);
+  } else if (isOtherService(booking.service)) {
+    const pax = Math.max(1, Number(rawQ.pax || details?.paxTotal) || 1);
+    const days = Math.max(1, Number(rawQ.days || details?.daysTotal) || 1);
     rawQ.pax = pax;
     rawQ.days = days;
-    unitDivisor = pax * days;
-    quantityPrimary = `${pax} Pax × ${days} Hari`;
-    if (packageName) quantityBreakdown = packageName;
-    unitSellLabel = "/ Pax / Hari";
-    unitCostLabel = "/ Pax / Hari";
+    const compCount = details?.laComponents?.length || 0;
+    if (compCount > 0) {
+      unitDivisor = pax;
+      quantityPrimary = `${compCount} Komponen · ${pax} Pax`;
+      const names = (details?.laComponents || [])
+        .map((c) => c.name)
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(", ");
+      const more = compCount > 3 ? ` +${compCount - 3} lainnya` : "";
+      quantityBreakdown = [packageName, names ? `${names}${more}` : ""]
+        .filter(Boolean)
+        .join(" · ");
+      unitSellLabel = "/ Pax (rata-rata)";
+      unitCostLabel = "/ Pax (rata-rata)";
+    } else {
+      unitDivisor = pax * days;
+      quantityPrimary = `${pax} Pax × ${days} Hari`;
+      if (packageName) quantityBreakdown = packageName;
+      unitSellLabel = "/ Pax / Hari";
+      unitCostLabel = "/ Pax / Hari";
+    }
   } else if (booking.service === "LA B2B" || details?.isLaB2B) {
     const pax = Math.max(1, Number(rawQ.pax || details?.paxTotal) || 1);
     const days = Math.max(1, Number(rawQ.days || details?.daysTotal) || 1);
     rawQ.pax = pax;
     rawQ.days = days;
-    unitDivisor = pax;
-    quantityPrimary = `${pax} Pax × ${days} Hari`;
-    const compCount = details?.laComponents?.length || 0;
-    quantityBreakdown = [packageName || "Paket LA B2B", compCount > 0 ? `${compCount} Komponen` : ""]
-      .filter(Boolean)
-      .join(" · ");
-    unitSellLabel = "/ Pax";
-    unitCostLabel = "/ Pax";
+    if (isLaSummaryMode(details, booking.service)) {
+      const summaryItems = details?.laSummaryItems || [];
+      const totalItemQty = summaryItems.reduce((s, it) => s + (Number(it.quantity) || 0), 0);
+      unitDivisor = Math.max(1, totalItemQty > 0 ? totalItemQty : pax);
+      const itemLabel = summaryItems.length > 0 ? `${summaryItems.length} Item` : `${pax} Pax`;
+      quantityPrimary = totalItemQty > 0 ? `${totalItemQty} Qty (${itemLabel})` : itemLabel;
+      quantityBreakdown = [packageName || "Paket LA B2B", `${days} Hari`, "Tanpa Rincian"]
+        .filter(Boolean)
+        .join(" · ");
+      unitSellLabel = "/ Qty";
+      unitCostLabel = "/ Qty";
+    } else {
+      unitDivisor = pax;
+      quantityPrimary = `${pax} Pax × ${days} Hari`;
+      const compCount = details?.laComponents?.length || 0;
+      quantityBreakdown = [packageName || "Paket LA B2B", compCount > 0 ? `${compCount} Komponen` : ""]
+        .filter(Boolean)
+        .join(" · ");
+      unitSellLabel = "/ Pax";
+      unitCostLabel = "/ Pax";
+    }
   }
 
   const unitSellRate =
@@ -1405,19 +2500,23 @@ export function resolveBookingSpecProfile(
       quantities: rawQ,
       hotelName,
       hotelCity,
+      hotelPropertyType,
+      villaPax,
       hotelRoomItems,
       multiRoomType: roomBreakdownText || details?.multiRoomType,
       airline,
       route,
       armadaRoute,
       vehicleType,
+      tripType,
+      seatClass,
       visaProduct,
       packageName,
       itemSummary: details?.itemSummary && !hasEncodedSpecTokens(details.itemSummary) ? details.itemSummary : undefined,
     });
 
   return {
-    serviceLabel: SERVICE_FORMULAS[booking.service as ServiceKey]?.label || booking.service,
+    serviceLabel: SERVICE_FORMULAS[booking.service as ServiceKey]?.label || getServiceDisplayLabel(booking.service),
     cleanOrderDescription,
     cleanItemSummary: cleanItemSummary || quantityPrimary,
     sellCurrency,
@@ -1433,19 +2532,37 @@ export function resolveBookingSpecProfile(
     quantities: rawQ,
     hotelName,
     hotelCity,
+    hotelPropertyType,
+    villaPax,
     hotelRoomItems,
     roomBreakdownText,
+    hotelTotalRooms,
+    hotelTotalPax,
+    hotelQuantitySummary,
     airline,
     route,
     armadaRoute,
     vehicleType,
+    tripType,
+    seatClass,
     visaProduct,
     fullGroup,
     chargeSeat,
     hppVisaOnly,
     packageName,
-    laComponents: details?.laComponents,
+    laMode: details?.laMode,
+    hideComponentBreakdown: details?.hideComponentBreakdown,
+    laSummaryItems: details?.laSummaryItems,
+    laComponents: isLaSummaryMode(details, booking.service) ? undefined : details?.laComponents,
     notes: details?.notes,
+    hcnResvNumber: extractBookingHcnResv(booking, details) || undefined,
+    ...(() => {
+      const cp = extractBookingContactPerson(booking, details);
+      return {
+        contactPersonName: cp.name || undefined,
+        contactPersonPhone: cp.phone || undefined,
+      };
+    })(),
   };
 }
 
@@ -1476,6 +2593,9 @@ export interface PayoutGuardPayment {
   originRate?: number | string | null;
   originAmount?: number | string | null;
   approvalStatus?: string | null;
+  number?: string | null;
+  notes?: string | null;
+  isClientRefund?: boolean | null;
 }
 
 export interface VendorPayoutGuardResult {
@@ -1508,7 +2628,9 @@ export function evaluateVendorPayoutGuard(params: {
   const costCur = (params.costCurrency || "SAR").toUpperCase();
   const payoutCur = (params.payoutCurrency || costCur).toUpperCase();
   const activeBookingPayments = params.bookingPayments.filter(
-    (p) => !isRemittanceAdminFeePayment(p as PaymentConversionInput)
+    (p) =>
+      !isRemittanceAdminFeePayment(p as PaymentConversionInput) &&
+      !isPaymentVoidedOrReversal(p as PaymentConversionInput)
   );
   const sameCurrency =
     sellCur === costCur &&
@@ -1523,18 +2645,35 @@ export function evaluateVendorPayoutGuard(params: {
   };
 
   const inRows = activeBookingPayments.filter((p) => String(p.direction || "").toLowerCase() === "in");
-  const outRows = activeBookingPayments.filter((p) => String(p.direction || "").toLowerCase() === "out");
+  const refundRows = activeBookingPayments.filter(
+    (p) =>
+      String(p.direction || "").toLowerCase() === "out" &&
+      isClientRefundPayment(p as PaymentConversionInput) &&
+      (p.approvalStatus || "APPROVED") !== "PENDING_APPROVAL"
+  );
+  const outRows = activeBookingPayments.filter(
+    (p) =>
+      String(p.direction || "").toLowerCase() === "out" &&
+      !isClientRefundPayment(p as PaymentConversionInput)
+  );
 
   const approvedInRows = inRows.filter((p) => (p.approvalStatus || "APPROVED") !== "PENDING_APPROVAL");
   const pendingInRows = inRows.filter((p) => p.approvalStatus === "PENDING_APPROVAL");
 
+  const inSign = (p: PayoutGuardPayment) =>
+    isAgentAdminFeeChargePayment(p as PaymentConversionInput) ? -1 : 1;
+
   const unitLabel = sameCurrency ? costCur : "IDR";
-  const approvedIn = sameCurrency
-    ? approvedInRows.reduce((s, p) => s + safeNum(p.amount), 0)
-    : approvedInRows.reduce((s, p) => s + toBaseIdr(p), 0);
+  const approvedRefunds = sameCurrency
+    ? refundRows.reduce((s, p) => s + safeNum(p.amount), 0)
+    : refundRows.reduce((s, p) => s + toBaseIdr(p), 0);
+  const approvedInRaw = sameCurrency
+    ? approvedInRows.reduce((s, p) => s + inSign(p) * safeNum(p.amount), 0)
+    : approvedInRows.reduce((s, p) => s + inSign(p) * toBaseIdr(p), 0);
+  const approvedIn = approvedInRaw - approvedRefunds;
   const pendingIn = sameCurrency
-    ? pendingInRows.reduce((s, p) => s + safeNum(p.amount), 0)
-    : pendingInRows.reduce((s, p) => s + toBaseIdr(p), 0);
+    ? pendingInRows.reduce((s, p) => s + inSign(p) * safeNum(p.amount), 0)
+    : pendingInRows.reduce((s, p) => s + inSign(p) * toBaseIdr(p), 0);
   const existingOut = sameCurrency
     ? outRows.reduce((s, p) => s + safeNum(p.amount), 0)
     : outRows.reduce((s, p) => s + toBaseIdr(p), 0);
@@ -1616,6 +2755,7 @@ export interface PaymentConversionInput {
   method?: string | null;
   notes?: string | null;
   isAdminFee?: boolean | null;
+  isClientRefund?: boolean | null;
 }
 
 export interface BookingConversionInput {
@@ -1648,6 +2788,10 @@ export interface BookingSideProgress<TPayment extends PaymentConversionInput = P
   totalBill: number;
   paidOriginal: number;
   paidIdr: number;
+  grossPaidOriginal?: number;
+  grossPaidIdr?: number;
+  agentAdminChargeOriginal?: number;
+  agentAdminChargeIdr?: number;
   remainingOriginal: number;
   rawPercentage: number;
   percentage: number;
@@ -1685,10 +2829,183 @@ export function isRemittanceAdminFeePayment(
 ): boolean {
   if (!payment) return false;
   if (payment.isAdminFee === true) return true;
-  if (String(payment.method || "").trim().toUpperCase() === "REMITTANCE_ADMIN_FEE") return true;
+  const m = String(payment.method || "").trim().toUpperCase();
+  if (m === "REMITTANCE_ADMIN_FEE" || m === "BOOKING_ADMIN_FEE") return true;
   if (String(payment.number || "").trim().toUpperCase().startsWith("POUT-ADM-")) return true;
-  if (String(payment.notes || "").includes("[REMITTANCE_ADMIN_FEE")) return true;
+  const nStr = String(payment.notes || "");
+  if (nStr.includes("[REMITTANCE_ADMIN_FEE") || nStr.includes("[BOOKING_ADMIN_FEE")) return true;
   return false;
+}
+
+export function isClientRefundPayment(
+  payment:
+    | {
+        number?: string | null;
+        notes?: string | null;
+        isClientRefund?: boolean | null;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!payment) return false;
+  if (payment.isClientRefund === true) return true;
+  if (String(payment.number || "").trim().toUpperCase().startsWith("RFND-")) return true;
+  if (String(payment.notes || "").includes("[CLIENT_REFUND")) return true;
+  return false;
+}
+
+export function extractPaymentAdminFeeNote(notes?: string | null): string {
+  const raw = String(notes || "");
+  const m = raw.match(/\[ADMIN_FEE_NOTE:([^\]]*)\]/);
+  if (m && m[1]) return m[1].trim();
+  return "";
+}
+
+export function upsertAdminFeeNoteTag(
+  notes: string | null | undefined,
+  feeNote?: string | null
+): string {
+  const cleanedBase = String(notes || "")
+    .replace(/\s*\[ADMIN_FEE_NOTE:[^\]]*\]/g, "")
+    .trim();
+  const cleanFeeNote = String(feeNote || "")
+    .replace(/[\[\]]/g, "")
+    .trim()
+    .slice(0, 240);
+  if (!cleanFeeNote) return cleanedBase;
+  return [cleanedBase, `[ADMIN_FEE_NOTE:${cleanFeeNote}]`]
+    .filter(Boolean)
+    .join(" ")
+    .slice(0, 4000);
+}
+
+export function isAgentAdminFeeChargePayment(
+  payment:
+    | {
+        number?: string | null;
+        method?: string | null;
+        notes?: string | null;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!payment) return false;
+  const numStr = String(payment.number || "").trim().toUpperCase();
+  if (numStr.startsWith("CADM-")) return true;
+  const m = String(payment.method || "").trim().toUpperCase();
+  if (m === "ADMIN FEE CHARGE" || m === "AGENT_ADMIN_CHARGE") return true;
+  const nStr = String(payment.notes || "");
+  if (nStr.includes("[AGENT_ADMIN_CHARGE")) return true;
+  return false;
+}
+
+export function isPaymentAdminFeeChargedToAgent(
+  payment:
+    | {
+        notes?: string | null;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!payment) return false;
+  return String(payment.notes || "").includes("[CHARGE_ADMIN_TO_AGENT");
+}
+
+export interface AgentAdminChargeMeta {
+  parentNumber?: string;
+  parentId?: number;
+  bookingRef?: string;
+  cadmNumber?: string;
+  feeClientText?: string;
+  feeIdr?: number;
+}
+
+export function extractAgentAdminChargeMeta(notes?: string | null): AgentAdminChargeMeta {
+  const raw = String(notes || "");
+  const meta: AgentAdminChargeMeta = {};
+  const chargeMatch = raw.match(/\[AGENT_ADMIN_CHARGE\|([^\]]+)\]/);
+  if (chargeMatch && chargeMatch[1]) {
+    for (const part of chargeMatch[1].split("|")) {
+      if (part.startsWith("PARENT:")) meta.parentNumber = part.slice("PARENT:".length).trim();
+      else if (part.startsWith("PARENT_ID:")) {
+        const pid = Number(part.slice("PARENT_ID:".length).trim());
+        if (Number.isFinite(pid) && pid > 0) meta.parentId = pid;
+      } else if (part.startsWith("REF:")) meta.bookingRef = part.slice("REF:".length).trim();
+    }
+  }
+  const parentMatch = raw.match(/\[CHARGE_ADMIN_TO_AGENT\|([^\]]+)\]/);
+  if (parentMatch && parentMatch[1]) {
+    for (const part of parentMatch[1].split("|")) {
+      if (part.startsWith("CADM:")) meta.cadmNumber = part.slice("CADM:".length).trim();
+      else if (part.startsWith("FEE_CLIENT:")) meta.feeClientText = part.slice("FEE_CLIENT:".length).trim();
+      else if (part.startsWith("FEE_IDR:")) {
+        const fIdr = Number(part.slice("FEE_IDR:".length).trim());
+        if (Number.isFinite(fIdr)) meta.feeIdr = fIdr;
+      }
+    }
+  }
+  return meta;
+}
+
+export function buildAgentAdminChargeNoteTag(params: {
+  parentNumber: string;
+  parentId: number;
+  bookingRef: string;
+}): string {
+  return `[AGENT_ADMIN_CHARGE|PARENT:${params.parentNumber}|PARENT_ID:${params.parentId}|REF:${params.bookingRef}]`;
+}
+
+export function buildParentChargedToAgentTag(params: {
+  cadmNumber: string;
+  feeClientAmount: number;
+  clientCurrency: string;
+  feeIdr: number;
+}): string {
+  return `[CHARGE_ADMIN_TO_AGENT|CADM:${params.cadmNumber}|FEE_CLIENT:${params.feeClientAmount.toFixed(2)} ${params.clientCurrency}|FEE_IDR:${Math.round(params.feeIdr)}]`;
+}
+
+export function isAdminFeeLinkedToBookingRef(
+  payment: { number?: string | null; method?: string | null; notes?: string | null; isAdminFee?: boolean | null },
+  bookingReference?: string | null
+): boolean {
+  if (!bookingReference || !isRemittanceAdminFeePayment(payment)) return false;
+  const notesStr = String(payment.notes || "");
+  const refEscaped = bookingReference.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\|REF:${refEscaped}(?:\\||\\])`).test(notesStr);
+}
+
+/**
+ * True when an outbound Remittance cash-delivery order has been funded by the company
+ * to the Remittance partner (`PENDING_DELIVERY`) and is awaiting physical SAR cash
+ * handover to the Saudi vendor. Once Remittance confirms delivery (`SENT_TO_VENDOR`),
+ * this returns false and Vendor payable is automatically reduced.
+ */
+export function isPaymentPendingVendorDelivery(
+  payment:
+    | {
+        direction?: string | null;
+        approvalStatus?: string | null;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!payment) return false;
+  return (
+    String(payment.direction || "").toLowerCase() === "out" &&
+    String(payment.approvalStatus || "").trim().toUpperCase() === "PENDING_DELIVERY"
+  );
+}
+
+export function computeRemittanceMinAdminFeeBaseIdr(remit?: {
+  minAdminFee?: string | number | null;
+  adminFeeCurrency?: string | null;
+} | null): number {
+  if (!remit) return 0;
+  const minAmt = Math.max(0, Number(remit.minAdminFee || 0));
+  if (!Number.isFinite(minAmt) || minAmt <= 0) return 0;
+  const cur = String(remit.adminFeeCurrency || "IDR").toUpperCase();
+  const rate = cur === "IDR" ? 1 : getDefaultManualRate(cur);
+  return Math.round(minAmt * rate * 100) / 100;
 }
 
 export interface BookingContractRateSummary {
@@ -1775,6 +3092,8 @@ export function computeBookingAverageTransactionRate<TPayment extends PaymentCon
     }
     if (isPaymentVoidedOrReversal(p)) return false;
     if (isRemittanceAdminFeePayment(p)) return false;
+    if (isAgentAdminFeeChargePayment(p)) return false;
+    if (isPaymentPendingVendorDelivery(p)) return false;
     return true;
   });
 
@@ -1881,16 +3200,51 @@ export function syncServiceDetailsWithAverageRates<TPayment extends PaymentConve
   const inRateInfo = computeBookingAverageTransactionRate(hydratedBooking, allBookingPayments, "in");
   const outRateInfo = computeBookingAverageTransactionRate(hydratedBooking, allBookingPayments, "out");
 
+  const effectiveInRate =
+    inCur === "IDR"
+      ? 1
+      : inRateInfo.transactionCount > 0
+      ? inRateInfo.averageRate
+      : Number(details.initialContractRate || getDefaultManualRate(inCur));
+
   if (inCur !== "IDR") {
-    const effectiveInRate = inRateInfo.transactionCount > 0 ? inRateInfo.averageRate : Number(details.initialContractRate || getDefaultManualRate(inCur));
     details.manualExchangeRate = effectiveInRate;
     details.contractRateMode = inRateInfo.transactionCount > 0 ? "AVERAGE_ACTUAL_PAYMENTS" : "TEMPORARY";
     details.contractRateTransactionCount = inRateInfo.transactionCount;
     details.contractRateHistory = inRateInfo.rates;
-    if (details.paymentTenor && typeof details.paymentTenor === "object") {
-      const pt = { ...(details.paymentTenor as Record<string, unknown>) };
-      pt.manualExchangeRate = effectiveInRate;
-      details.paymentTenor = pt;
+  } else {
+    details.manualExchangeRate = 1;
+    details.contractRateMode = "AVERAGE_ACTUAL_PAYMENTS";
+    details.contractRateTransactionCount = 0;
+    details.contractRateHistory = [];
+  }
+
+  if (details.paymentTenor && typeof details.paymentTenor === "object") {
+    const pt = { ...(details.paymentTenor as Record<string, unknown>) };
+    const totalSell = Number(booking.sell ?? pt.totalSellOriginal ?? 0);
+    const ptType = (pt.tenorType as PaymentTenorType | undefined) || "ACTUAL";
+    if (ptType === "ACTUAL") {
+      const actualSnap = buildActualPaymentTenorSnapshot(
+        {
+          ...booking,
+          sell: totalSell,
+          serviceDetails: JSON.stringify(details),
+        },
+        allBookingPayments as ActualPaymentTenorInput[]
+      );
+      details.paymentTenor = {
+        ...actualSnap,
+        manualExchangeRate: inCur === "IDR" ? 1 : effectiveInRate,
+      };
+    } else {
+      details.paymentTenor = computeTenorSchedule({
+        totalSellOriginal: totalSell,
+        manualExchangeRate: effectiveInRate,
+        currency: inCur,
+        tenorType: ptType,
+        invoiceDate: String(booking.invoiceDate || new Date().toISOString().slice(0, 10)),
+        customMilestones: Array.isArray(pt.milestones) ? (pt.milestones as Partial<PaymentTenorMilestone>[]) : undefined,
+      });
     }
   }
 
@@ -1910,6 +3264,11 @@ export function syncServiceDetailsWithAverageRates<TPayment extends PaymentConve
       details.vendorRateTransactionCount = 0;
       details.vendorRateHistory = [];
     }
+  } else {
+    details.vendorExchangeRate = 1;
+    details.vendorRateMode = "AVERAGE_ACTUAL_PAYMENTS";
+    details.vendorRateTransactionCount = 0;
+    details.vendorRateHistory = [];
   }
 
   return {
@@ -1962,6 +3321,50 @@ export function resolveBookingOriginRate(
 export function isBookingCancelled(booking: { status?: string | null } | null | undefined): boolean {
   const s = String(booking?.status || "").trim().toLowerCase();
   return s === "cancelled" || s === "canceled" || s === "dibatalkan";
+}
+
+export function extractLaB2bLink(
+  booking: { service?: string | null; serviceDetails?: string | null } | null | undefined
+): LaB2bLinkInfo {
+  const empty: LaB2bLinkInfo = {
+    isPartOfLaB2b: false,
+    parentBookingId: null,
+    parentReference: "",
+    parentPackageName: "",
+    revenueMode: "INCLUDED_IN_PARENT",
+    excludesRevenueFromTotals: false,
+  };
+  if (!booking || !booking.serviceDetails) return empty;
+  const svc = String(booking.service || "").trim().toLowerCase();
+  if (svc === "la b2b" || svc === "la-b2b") return empty;
+  try {
+    const parsed = JSON.parse(booking.serviceDetails) as Partial<ServiceDetails>;
+    if (!parsed || typeof parsed !== "object") return empty;
+    const rawId = Number(parsed.laB2bParentBookingId);
+    const parentBookingId = Number.isFinite(rawId) && rawId > 0 ? Math.trunc(rawId) : null;
+    const parentReference = String(parsed.laB2bParentReference || "").trim();
+    const parentPackageName = String(parsed.laB2bParentPackageName || "").trim();
+    const isLinked = Boolean(parsed.isPartOfLaB2b && (parentBookingId !== null || parentReference));
+    if (!isLinked) return empty;
+    const revenueMode: LaB2bRevenueMode =
+      parsed.laB2bRevenueMode === "SEPARATE_BILLING" ? "SEPARATE_BILLING" : "INCLUDED_IN_PARENT";
+    return {
+      isPartOfLaB2b: true,
+      parentBookingId,
+      parentReference,
+      parentPackageName,
+      revenueMode,
+      excludesRevenueFromTotals: revenueMode === "INCLUDED_IN_PARENT",
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function isBookingRevenueIncludedInLaB2b(
+  booking: { service?: string | null; serviceDetails?: string | null } | null | undefined
+): boolean {
+  return extractLaB2bLink(booking).excludesRevenueFromTotals;
 }
 
 export function isPaymentVoided(payment: { approvalStatus?: string | null } | null | undefined): boolean {
@@ -2124,9 +3527,16 @@ export function computeBookingSideProgress<TPayment extends PaymentConversionInp
   const originCurrency = resolveBookingOriginCurrency(booking, direction);
 
   const relevant = (payments || []).filter((p) => {
-    const dirMatch = String(p.direction || "").toLowerCase() === direction;
+    const isRefund = isClientRefundPayment(p);
+    const dir = String(p.direction || "").toLowerCase();
+    const dirMatch =
+      direction === "in"
+        ? dir === "in" || (dir === "out" && isRefund)
+        : dir === "out" && !isRefund;
     if (!dirMatch) return false;
+    if (isPaymentVoidedOrReversal(p)) return false;
     if (isRemittanceAdminFeePayment(p)) return false;
+    if (isPaymentPendingVendorDelivery(p)) return false;
     if (booking.id != null && p.bookingId !== undefined) {
       return p.bookingId !== null && Number(p.bookingId) === Number(booking.id);
     }
@@ -2143,9 +3553,31 @@ export function computeBookingSideProgress<TPayment extends PaymentConversionInp
     conversion: convertPaymentToOriginCurrency(payment, originCurrency, originRateFallback, totalBill),
   }));
 
+  const isAgentCharge = (payment: TPayment) =>
+    direction === "in" && isAgentAdminFeeChargePayment(payment);
+  const sideSign = (payment: TPayment) =>
+    direction === "in" && (isAgentAdminFeeChargePayment(payment) || isClientRefundPayment(payment)) ? -1 : 1;
+
+  const grossPaidOriginal =
+    Math.round(
+      items.reduce((sum, x) => sum + (sideSign(x.payment) > 0 ? x.conversion.convertedAmount : 0), 0) * 100
+    ) / 100;
+  const grossPaidIdr =
+    Math.round(
+      items.reduce((sum, x) => sum + (sideSign(x.payment) > 0 ? x.conversion.baseIdr : 0), 0) * 100
+    ) / 100;
+  const agentAdminChargeOriginal =
+    Math.round(
+      items.reduce((sum, x) => sum + (isAgentCharge(x.payment) ? x.conversion.convertedAmount : 0), 0) * 100
+    ) / 100;
+  const agentAdminChargeIdr =
+    Math.round(
+      items.reduce((sum, x) => sum + (isAgentCharge(x.payment) ? x.conversion.baseIdr : 0), 0) * 100
+    ) / 100;
+
   const paidOriginal =
-    Math.round(items.reduce((sum, x) => sum + x.conversion.convertedAmount, 0) * 100) / 100;
-  const paidIdr = Math.round(items.reduce((sum, x) => sum + x.conversion.baseIdr, 0) * 100) / 100;
+    Math.round(items.reduce((sum, x) => sum + sideSign(x.payment) * x.conversion.convertedAmount, 0) * 100) / 100;
+  const paidIdr = Math.round(items.reduce((sum, x) => sum + sideSign(x.payment) * x.conversion.baseIdr, 0) * 100) / 100;
   const remainingOriginal = Math.max(0, Math.round((totalBill - paidOriginal) * 100) / 100);
   const rawPercentage = totalBill > 0 ? Math.round((paidOriginal / totalBill) * 1000) / 10 : 0;
   const percentage = Math.min(100, Math.max(0, rawPercentage));
@@ -2160,6 +3592,10 @@ export function computeBookingSideProgress<TPayment extends PaymentConversionInp
     totalBill,
     paidOriginal,
     paidIdr,
+    grossPaidOriginal,
+    grossPaidIdr,
+    agentAdminChargeOriginal,
+    agentAdminChargeIdr,
     remainingOriginal,
     rawPercentage,
     percentage,
@@ -2200,6 +3636,7 @@ export function computeActualCashTenorSummary<TPayment extends ActualPaymentTeno
     .filter((p) => {
       if (String(p.direction || "").toLowerCase() !== direction) return false;
       if (isRemittanceAdminFeePayment(p)) return false;
+      if (isPaymentPendingVendorDelivery(p)) return false;
       if (booking.id != null && p.bookingId !== undefined) {
         if (p.bookingId === null || Number(p.bookingId) !== Number(booking.id)) {
           return false;
@@ -2226,26 +3663,30 @@ export function computeActualCashTenorSummary<TPayment extends ActualPaymentTeno
 
   const entries: ActualCashRealizationEntry[] = activePayments.map((p, idx) => {
     const conv = convertPaymentToOriginCurrency(p, originCurrency, referenceRate, totalBill);
-    cumulativeOrigin = Math.round((cumulativeOrigin + conv.convertedAmount) * 100) / 100;
-    totalPaidIdr = Math.round((totalPaidIdr + conv.baseIdr) * 100) / 100;
+    const isAgentCharge = direction === "in" && isAgentAdminFeeChargePayment(p);
+    const sign = isAgentCharge ? -1 : 1;
+    cumulativeOrigin = Math.round((cumulativeOrigin + sign * conv.convertedAmount) * 100) / 100;
+    totalPaidIdr = Math.round((totalPaidIdr + sign * conv.baseIdr) * 100) / 100;
     const remainingAfter = Math.max(0, Math.round((totalBill - cumulativeOrigin) * 100) / 100);
     const cumulativePct =
-      totalBill > 0 ? Math.min(100, Math.round((cumulativeOrigin / totalBill) * 1000) / 10) : 0;
+      totalBill > 0 ? Math.min(100, Math.max(0, Math.round((cumulativeOrigin / totalBill) * 1000) / 10)) : 0;
 
     return {
       termin: Number(p.termin) > 0 ? Number(p.termin) : idx + 1,
       paymentId: p.id,
       paymentNumber: String(p.number || `PAY-${idx + 1}`),
-      label: String(p.description || "").trim() || `Pembayaran Aktual Tahap ${idx + 1}`,
+      label:
+        String(p.description || "").trim() ||
+        (isAgentCharge ? "Potongan Biaya Admin Vendor / Remittance" : `Pembayaran Aktual Tahap ${idx + 1}`),
       transactionDate: String(p.transactionDate || booking.invoiceDate || "").slice(0, 10),
       paymentCurrency: conv.paymentCurrency,
-      paymentAmount: conv.paymentAmount,
+      paymentAmount: sign * conv.paymentAmount,
       prevailingRate: conv.transactionRate,
-      baseAmountIdr: conv.baseIdr,
+      baseAmountIdr: sign * conv.baseIdr,
       originCurrency: conv.originCurrency,
       originRate: conv.originRate,
-      realizedOriginAmount: conv.convertedAmount,
-      realizedPercentage: conv.percentageOfTotal,
+      realizedOriginAmount: sign * conv.convertedAmount,
+      realizedPercentage: sign * conv.percentageOfTotal,
       cumulativeOriginAmount: cumulativeOrigin,
       cumulativePercentage: cumulativePct,
       remainingAfterOrigin: remainingAfter,
@@ -2293,6 +3734,243 @@ export function computeActualCashTenorSummary<TPayment extends ActualPaymentTeno
   };
 }
 
+export type DocumentAudience = "AGENT" | "VENDOR" | "INTERNAL";
+
+/**
+ * Strips internal system metadata bracket tags from descriptions/notes before external export.
+ */
+export function stripInternalSystemTags(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(
+      /\[(?:AGENT_ADMIN_CHARGE|CHARGE_ADMIN_TO_AGENT|PARENT_CHARGED_TO_AGENT|BOOKING_ADMIN_FEE|REMITTANCE_ADMIN_FEE|REVERSAL_OF|ADM_NOTE|BookingRef|AUTO_RECONCILED|HCN_RESV|CP_NAME|CP_PHONE|EDIT_LOG|SAUDI_CASH_DELIVERY|SAUDI_DELIVERY)[^\]]*\]/gi,
+      ""
+    )
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/**
+ * Sanitizes text for external PDF/Excel exports so Agent documents never expose Vendor/Remittance/HPP/COA details,
+ * and Vendor documents never expose Agent/Client/Sell/Margin/Invoice details.
+ */
+export function sanitizeExternalText(
+  raw: unknown,
+  audience: DocumentAudience = "AGENT"
+): string {
+  const rawStr = String(raw ?? "").trim();
+  if (!rawStr) return "";
+  if (audience === "INTERNAL") return rawStr;
+
+  let text = stripInternalSystemTags(rawStr);
+
+  if (audience === "AGENT") {
+    text = text
+      .replace(
+        /(?:Potongan|Beban|Biaya)\s+Biaya\s+Admin\s+(?:Vendor|Supplier|Remittance)(?:\s*\/\s*Remittance)?(?:\s*\([^)]*POUT[^)]*\))?/gi,
+        "Penyesuaian Biaya Admin Pembayaran"
+      )
+      .replace(/\(\s*POUT-[A-Za-z0-9-]+\s*\)/gi, "")
+      .replace(/\bPOUT-[A-Za-z0-9-]+\b/gi, "")
+      .replace(/\b(?:Remittance|HPP|Margin(?:\s*Kotor)?|Markup|Profit|Laba\s*Kotor)(?:\s*[:=]?\s*\d+(?:[.,]\d+)?\s*%?)?/gi, "")
+      .replace(/\b(?:Vendor|Supplier)\b/gi, "Penyedia Layanan");
+  } else if (audience === "VENDOR") {
+    text = text
+      .replace(
+        /(?:Potongan|Beban|Biaya)\s+Biaya\s+Admin\s+(?:Agen|Agent|Client)(?:\s*\([^)]*\))?/gi,
+        "Penyesuaian Administrasi"
+      )
+      .replace(/\bINV-([A-Za-z0-9-]+)\b/gi, "REF-$1")
+      .replace(/\b(?:CADM|PIN)-[A-Za-z0-9-]+\b/gi, "")
+      .replace(/\b(?:Margin(?:\s*Kotor)?|Markup|Profit|Laba\s*Kotor|HPP)(?:\s*[:=]?\s*\d+(?:[.,]\d+)?\s*%?)?/gi, "")
+      .replace(/\b(?:Agent|Agen|Client|Harga\s*Jual|Selling\s*Price)\b/gi, "Pihak Pemesan");
+  }
+
+  return text
+    .replace(/\s+·\s+·\s+/g, " · ")
+    .replace(/^[·\-,\s]+|[·\-,\s]+$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/**
+ * Sanitizes internal payment method strings (like "Remittance" or "Admin Fee Charge") for external PDF/Excel outputs.
+ */
+export function sanitizeExternalPaymentMethod(
+  method: unknown,
+  audience: DocumentAudience = "AGENT"
+): string {
+  const raw = String(method ?? "").trim();
+  if (!raw) return "Bank Transfer";
+  if (audience === "INTERNAL") return raw;
+  const lower = raw.toLowerCase();
+  if (lower === "remittance") return "Bank Transfer";
+  if (lower === "admin fee charge" || lower.includes("admin fee")) {
+    return "Penyesuaian Biaya Admin";
+  }
+  return raw;
+}
+
+/**
+ * Sanitizes document reference labels (e.g. prevents leaking Client INV- prefix onto Vendor statements/receipts).
+ */
+export function sanitizeExternalDocumentNumber(
+  docNumber: unknown,
+  bookingRef: unknown,
+  rowType: string,
+  audience: DocumentAudience = "AGENT"
+): string {
+  const numStr = String(docNumber ?? "").trim();
+  const refStr = String(bookingRef ?? "").trim();
+  if (audience === "VENDOR") {
+    if (rowType === "BOOKING" || /^INV-/i.test(numStr)) {
+      return refStr ? `REF-${refStr}` : numStr.replace(/^INV-/i, "REF-");
+    }
+  }
+  if (audience === "AGENT" && /^CADM-/i.test(numStr)) {
+    return numStr.replace(/^CADM-/i, "ADJ-");
+  }
+  return numStr || (refStr ? `REF-${refStr}` : "—");
+}
+
+/**
+ * Strips price/rate clauses and room/pax/night/unit order composition from a booking description or service name
+ * while keeping the pure item title and location (e.g. "Hotel MAKKAH TOWER (Makkah) · 2 Quad rate SAR 1410 (4 malam)" -> "Hotel MAKKAH TOWER (Makkah)").
+ */
+export function stripServiceCompositionAndPrice(raw: unknown): string {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  s = stripInternalSystemTags(s);
+  s = s.replace(/\s*\|\s*(?:Periode|Mulai|Rute\/ETA)[\s\S]*$/i, "");
+  s = s.replace(
+    /\s*·\s*(?:\d+\s*(?:Single(?:\s+Bed)?|Double|Twin|Triple|Quad|Quint|Suites?|Kamar|Unit|Pax|Kursi|Malam|Nights?|Hari|Days?|Komponen)\b|Villa\s+\d+|Room\b|Full\s+Group\b)[\s\S]*$/i,
+    ""
+  );
+  s = s.replace(/\s+rate\s+(?:[A-Z]{3}\s*)?[\d.,]+[\s\S]*$/i, "");
+  s = s.replace(
+    /\s*\(\s*(?:\d+\s*(?:malam|nights?|hari|days?|pax|kamar|unit)(?:\s*[\/·×x]\s*\d+\s*(?:hari|days?|malam|nights?|pax))?|(?:Max|Maks)\s+\d+\s*pax(?:\s*·[^)]*)?)\s*\)\s*$/i,
+    ""
+  );
+  return s
+    .replace(/\s*[·|]\s*$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+export function hasServiceCompositionOrPrice(raw: unknown): boolean {
+  const s = String(raw ?? "").trim();
+  if (!s) return false;
+  return (
+    /\brate\s+(?:[A-Z]{3}\s*)?[\d.,]+/i.test(s) ||
+    /\s*·\s*(?:\d+\s*(?:Single(?:\s+Bed)?|Double|Twin|Triple|Quad|Quint|Suites?|Kamar|Unit|Pax|Kursi|Malam|Nights?|Hari|Days?|Komponen)\b|Villa\s+\d+|Room\b|Full\s+Group\b)/i.test(
+      s
+    ) ||
+    /\(\s*\d+\s*(?:malam|nights?|hari|days?|pax)(?:\s*[\/·×x]\s*\d+\s*(?:hari|days?|malam|nights?|pax))?\s*\)\s*$/i.test(
+      s
+    ) ||
+    /\|\s*(?:Periode|Mulai|Rute\/ETA)/i.test(s)
+  );
+}
+
+/**
+ * Resolves ONLY the clean item/service/package name entered for the booking without prices, rates,
+ * or order composition details — used for `Nama Layanan / Grup` on Confirmation Letter & Voucher.
+ */
+export function resolveCleanServiceItemName(
+  booking: {
+    service: string;
+    reference?: string | null;
+    description?: string | null;
+    sell?: number | string | null;
+    hpp?: number | string | null;
+    currency?: string | null;
+    clientCurrency?: string | null;
+    vendorCurrency?: string | null;
+    serviceDetails?: string | null;
+  },
+  existingDetails?: ServiceDetails | null,
+  existingProfile?: BookingSpecProfile | null
+): string {
+  let details = existingDetails || null;
+  if (!details && booking.serviceDetails) {
+    try {
+      details = JSON.parse(booking.serviceDetails) as ServiceDetails;
+    } catch {
+      details = null;
+    }
+  }
+  const sp =
+    existingProfile ||
+    resolveBookingSpecProfile(
+      {
+        ...booking,
+        sell: booking.sell ?? 0,
+        hpp: booking.hpp ?? 0,
+      },
+      details
+    );
+
+  const cleanDescFallback = stripServiceCompositionAndPrice(
+    sp.cleanOrderDescription || booking.description || ""
+  );
+
+  if (booking.service === "Hotel" || (!details?.isLaB2B && Boolean(sp.hotelName))) {
+    const isVilla = sp.hotelPropertyType === "Villa";
+    const prefix = isVilla ? "Villa" : "Hotel";
+    const rawHotel = stripServiceCompositionAndPrice(sp.hotelName || "");
+    if (rawHotel) {
+      const hasKindWord = /\b(?:hotel|villa)\b/i.test(rawHotel);
+      const baseTitle = hasKindWord ? rawHotel : `${prefix} ${rawHotel}`;
+      const city = String(sp.hotelCity || "").trim();
+      if (city) {
+        const escapedCity = city.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const hasParenCity = new RegExp(`\\(\\s*${escapedCity}\\s*\\)`, "i").test(baseTitle);
+        if (!hasParenCity) {
+          return `${baseTitle} (${city})`;
+        }
+      }
+      return baseTitle;
+    }
+    return cleanDescFallback || (isVilla ? "Villa" : "Hotel");
+  }
+
+  if (booking.service === "LA B2B" || isOtherService(booking.service) || details?.isLaB2B) {
+    const pkg = stripServiceCompositionAndPrice(details?.packageName || sp.packageName || "");
+    const displaySvc = getServiceDisplayLabel(booking.service);
+    return pkg || cleanDescFallback || `${displaySvc}${booking.reference ? ` · ${booking.reference}` : ""}`;
+  }
+
+  if (booking.service === "Ticket") {
+    const airline = stripServiceCompositionAndPrice(details?.airline || sp.airline || "");
+    const route = stripServiceCompositionAndPrice(details?.route || sp.route || "");
+    if (airline || route) {
+      return `${airline ? `[${airline}] ` : ""}${route ? `Tiket Pesawat ${route}` : cleanDescFallback || "Tiket Pesawat"}`.trim();
+    }
+    return cleanDescFallback || "Tiket Pesawat";
+  }
+
+  if (booking.service === "Haramain") {
+    const route = stripServiceCompositionAndPrice(details?.route || sp.route || "");
+    if (route) return `Kereta Cepat Haramain (${route})`;
+    return cleanDescFallback || "Kereta Cepat Haramain";
+  }
+
+  if (booking.service === "Vehicle") {
+    const vType = stripServiceCompositionAndPrice(details?.vehicleType || sp.vehicleType || "");
+    const vRoute = stripServiceCompositionAndPrice(details?.armadaRoute || sp.armadaRoute || "");
+    if (vType || vRoute) {
+      return [vType, vRoute].filter(Boolean).join(" · ");
+    }
+    return cleanDescFallback || "Armada / Vehicle";
+  }
+
+  if (booking.service === "Visa") {
+    const visaProd = stripServiceCompositionAndPrice(details?.visaProduct || sp.visaProduct || "");
+    return visaProd || cleanDescFallback || "Visa";
+  }
+
+  return cleanDescFallback || `${booking.service}${booking.reference ? ` · ${booking.reference}` : ""}`;
+}
+
 /**
  * Builds a PaymentTenor snapshot representing actual paid tranches + prevailing rates
  * (with optional trailing open balance if not yet settled 100%).
@@ -2302,18 +3980,30 @@ export function buildActualPaymentTenorSnapshot<TPayment extends ActualPaymentTe
   payments: TPayment[]
 ): PaymentTenor {
   const summary = computeActualCashTenorSummary(booking, payments, "in");
-  const milestones: PaymentTenorMilestone[] = summary.entries.map((e) => ({
-    termin: e.termin,
-    name: `${e.label} (${e.paymentNumber})`,
-    dueDate: e.transactionDate || String(booking.invoiceDate || new Date().toISOString().slice(0, 10)),
-    percentage: e.realizedPercentage,
-    amountOriginal: e.realizedOriginAmount,
-    manualRate: e.originRate,
-    amountBaseIdr: e.baseAmountIdr,
-    paymentCurrency: e.paymentCurrency,
-    paymentAmount: e.paymentAmount,
-    prevailingRate: e.prevailingRate,
-  }));
+  const milestones: PaymentTenorMilestone[] = summary.entries.map((e) => {
+    const isCadm = String(e.paymentNumber || "").toUpperCase().startsWith("CADM-");
+    const safeLabel = isCadm
+      ? "Penyesuaian Biaya Admin Pembayaran"
+      : sanitizeExternalText(e.label, "AGENT") || `Pembayaran Aktual Tahap ${e.termin}`;
+    const safePayNum = sanitizeExternalDocumentNumber(
+      e.paymentNumber,
+      (booking as { reference?: string | null }).reference,
+      "PAYMENT",
+      "AGENT"
+    );
+    return {
+      termin: e.termin,
+      name: `${safeLabel} (${safePayNum})`,
+      dueDate: e.transactionDate || String(booking.invoiceDate || new Date().toISOString().slice(0, 10)),
+      percentage: e.realizedPercentage,
+      amountOriginal: e.realizedOriginAmount,
+      manualRate: e.originRate,
+      amountBaseIdr: e.baseAmountIdr,
+      paymentCurrency: e.paymentCurrency,
+      paymentAmount: e.paymentAmount,
+      prevailingRate: e.prevailingRate,
+    };
+  });
 
   if (summary.remainingOrigin > 0.01) {
     milestones.push({
@@ -2350,4 +4040,241 @@ export function buildActualPaymentTenorSnapshot<TPayment extends ActualPaymentTe
   };
 }
 
+export type PaymentAdminRoutingLike = {
+  number?: string | null;
+  method?: string | null;
+  notes?: string | null;
+  direction?: string | null;
+  currency?: string | null;
+  baseAmount?: string | number | null;
+  accountId?: number | null;
+  partyId?: number | null;
+  adminFee?: string | number | null;
+  adminFeeCurrency?: string | null;
+  adminFeeRate?: string | number | null;
+  adminFeeBaseAmount?: string | number | null;
+  adminFeeAllocationAccountId?: number | null;
+  sourceAccountId?: number | null;
+  sourceAccountName?: string | null;
+  destinationAccountId?: number | null;
+  destinationAccountName?: string | null;
+};
+
+export type RoutingAccountLike = {
+  id: number;
+  code?: string | null;
+  name: string;
+  type?: string | null;
+};
+
+export type RoutingPartyLike = {
+  id: number;
+  name: string;
+  bankName?: string | null;
+  bankAccountName?: string | null;
+  bankAccountNumber?: string | null;
+};
+
+export function computePaymentAdminFeeBaseIdr(payment: PaymentAdminRoutingLike | null | undefined): number {
+  if (!payment) return 0;
+  const storedBase = Number(payment.adminFeeBaseAmount);
+  if (Number.isFinite(storedBase) && storedBase !== 0) {
+    return Math.round(storedBase * 100) / 100;
+  }
+  const fee = Number(payment.adminFee || 0);
+  if (!Number.isFinite(fee) || fee === 0) return 0;
+  const cur = String(payment.adminFeeCurrency || "IDR").toUpperCase();
+  const rate = cur === "IDR" ? 1 : (Number(payment.adminFeeRate || 1) || 1);
+  return Math.round(fee * rate * 100) / 100;
+}
+
+export function computeCompanyExpenseAdminFeeBaseIdr(payment: PaymentAdminRoutingLike | null | undefined): number {
+  if (!payment) return 0;
+  if (isPaymentAdminFeeChargedToAgent(payment)) return 0;
+  return isRemittanceAdminFeePayment(payment)
+    ? Math.round(safeNum(payment.baseAmount) * 100) / 100
+    : computePaymentAdminFeeBaseIdr(payment);
+}
+
+/**
+ * Cash/Bank ASSET balance delta for a payment in IDR base currency.
+ * Nominal baseAmount affects cash in/out; any transaction-level adminFeeBaseAmount
+ * reduces the cash/bank ASSET account (or offsets cleanly when negative on REVERSAL)
+ * WITHOUT altering booking Sell/HPP or Invoice/Vendor payment settlement amounts.
+ * Agent admin charge ledger adjustments (CADM-...) do not alter physical Bank Cash (already deducted on parent Pay Out).
+ */
+export function computePaymentCashDeltaIdr(payment: PaymentAdminRoutingLike | null | undefined): number {
+  if (!payment) return 0;
+  if (isAgentAdminFeeChargePayment(payment)) return 0;
+  const base = safeNum(payment.baseAmount);
+  const dir = String(payment.direction || "").toLowerCase();
+  if (dir === "in") {
+    return Math.round(base * 100) / 100;
+  }
+  return Math.round((-base - computePaymentAdminFeeBaseIdr(payment)) * 100) / 100;
+}
+
+export function isAdminFeeExpenseAccountCode(code: string | null | undefined): boolean {
+  const normalized = String(code || "").trim();
+  return normalized === "5910" || normalized === "5920";
+}
+
+export function isRemittancePaymentContext(options?: {
+  isRemittance?: boolean;
+  method?: string | null;
+}): boolean {
+  if (!options) return false;
+  if (options.isRemittance) return true;
+  return /remittance/i.test(String(options.method || "").trim());
+}
+
+export function resolveRemittanceAdminAllocationAccount<T extends RoutingAccountLike>(accounts: T[]): T | undefined {
+  return (
+    accounts.find((a) => String(a.code || "").trim() === "5920") ||
+    accounts.find(
+      (a) =>
+        String(a.type || "").toUpperCase() === "EXPENSE" &&
+        /adm.*remit|remit.*adm/i.test(a.name || "")
+    )
+  );
+}
+
+export function resolveDefaultAdminAllocationAccount<T extends RoutingAccountLike>(
+  accounts: T[],
+  options?: { isRemittance?: boolean; method?: string | null }
+): T | undefined {
+  if (isRemittancePaymentContext(options)) {
+    const remitAcc = resolveRemittanceAdminAllocationAccount(accounts);
+    if (remitAcc) return remitAcc;
+  }
+  return (
+    accounts.find((a) => String(a.code || "").trim() === "5910") ||
+    accounts.find((a) => String(a.type || "").toUpperCase() === "EXPENSE" && /admin/i.test(a.name || "")) ||
+    accounts.find((a) => String(a.code || "").trim() === "5900") ||
+    accounts.find((a) => String(a.type || "").toUpperCase() === "EXPENSE")
+  );
+}
+
+export function sortAdminAllocationAccounts<T extends RoutingAccountLike>(
+  accounts: T[],
+  options?: { preferRemittance?: boolean }
+): T[] {
+  const preferRemit = Boolean(options?.preferRemittance);
+  const rank = (a: T): number => {
+    const code = String(a.code || "").trim();
+    if (code === "5920") return preferRemit ? 0 : 1;
+    if (code === "5910") return preferRemit ? 1 : 0;
+    if (String(a.type || "").toUpperCase() === "EXPENSE") return 2;
+    return 3;
+  };
+  return [...accounts].sort((a, b) => {
+    const diff = rank(a) - rank(b);
+    if (diff !== 0) return diff;
+    return String(a.code || "").localeCompare(String(b.code || ""));
+  });
+}
+
+function formatAccountWithCode(acc: RoutingAccountLike | undefined): string {
+  if (!acc) return "";
+  return acc.code ? `${acc.name} (${acc.code})` : acc.name;
+}
+
+function formatPartyBankFallback(party: RoutingPartyLike | undefined): string {
+  if (!party) return "";
+  if (party.bankName) {
+    return party.bankAccountNumber
+      ? `${party.bankName} · ${party.bankAccountNumber}`
+      : `${party.name} (${party.bankName})`;
+  }
+  return party.name;
+}
+
+function normalizeRoutingMaps(
+  arg1: Map<number, RoutingAccountLike> | RoutingPartyLike[],
+  arg2: Map<number, RoutingPartyLike> | RoutingAccountLike[]
+): { accountById: Map<number, RoutingAccountLike>; partyById: Map<number, RoutingPartyLike> } {
+  if (arg1 instanceof Map && arg2 instanceof Map) {
+    return { accountById: arg1, partyById: arg2 };
+  }
+  const parties = Array.isArray(arg1) ? arg1 : [];
+  const accounts = Array.isArray(arg2) ? arg2 : [];
+  return {
+    accountById: new Map(accounts.map((a) => [a.id, a])),
+    partyById: new Map(parties.map((p) => [p.id, p])),
+  };
+}
+
+export function resolvePaymentSourceLabel(
+  payment: PaymentAdminRoutingLike,
+  accountById: Map<number, RoutingAccountLike>,
+  partyById: Map<number, RoutingPartyLike>
+): string;
+export function resolvePaymentSourceLabel(
+  payment: PaymentAdminRoutingLike,
+  parties: RoutingPartyLike[],
+  accounts: RoutingAccountLike[]
+): string;
+export function resolvePaymentSourceLabel(
+  payment: PaymentAdminRoutingLike,
+  accountsOrParties: Map<number, RoutingAccountLike> | RoutingPartyLike[],
+  partiesOrAccounts: Map<number, RoutingPartyLike> | RoutingAccountLike[]
+): string {
+  const { accountById, partyById } = normalizeRoutingMaps(accountsOrParties, partiesOrAccounts);
+  const manual = String(payment.sourceAccountName || "").trim();
+  if (manual) return manual;
+  if (payment.sourceAccountId != null) {
+    const srcAcc = accountById.get(Number(payment.sourceAccountId));
+    if (srcAcc) return formatAccountWithCode(srcAcc);
+  }
+  const isPayIn = String(payment.direction || "").toLowerCase() === "in";
+  if (!isPayIn && payment.accountId != null) {
+    const mainAcc = accountById.get(Number(payment.accountId));
+    if (mainAcc) return formatAccountWithCode(mainAcc);
+  }
+  if (isPayIn && payment.partyId != null) {
+    const partyLabel = formatPartyBankFallback(partyById.get(Number(payment.partyId)));
+    if (partyLabel) return partyLabel;
+  }
+  return "—";
+}
+
+export function resolvePaymentDestinationLabel(
+  payment: PaymentAdminRoutingLike,
+  accountById: Map<number, RoutingAccountLike>,
+  partyById: Map<number, RoutingPartyLike>,
+  remittanceName?: string | null
+): string;
+export function resolvePaymentDestinationLabel(
+  payment: PaymentAdminRoutingLike,
+  parties: RoutingPartyLike[],
+  accounts: RoutingAccountLike[],
+  remittanceName?: string | null
+): string;
+export function resolvePaymentDestinationLabel(
+  payment: PaymentAdminRoutingLike,
+  accountsOrParties: Map<number, RoutingAccountLike> | RoutingPartyLike[],
+  partiesOrAccounts: Map<number, RoutingPartyLike> | RoutingAccountLike[],
+  remittanceName?: string | null
+): string {
+  const { accountById, partyById } = normalizeRoutingMaps(accountsOrParties, partiesOrAccounts);
+  const manual = String(payment.destinationAccountName || "").trim();
+  if (manual) return manual;
+  if (payment.destinationAccountId != null) {
+    const dstAcc = accountById.get(Number(payment.destinationAccountId));
+    if (dstAcc) return formatAccountWithCode(dstAcc);
+  }
+  const isPayIn = String(payment.direction || "").toLowerCase() === "in";
+  if (isPayIn && payment.accountId != null) {
+    const mainAcc = accountById.get(Number(payment.accountId));
+    if (mainAcc) return formatAccountWithCode(mainAcc);
+  }
+  if (!isPayIn && remittanceName) {
+    return `Remittance: ${remittanceName}`;
+  }
+  if (!isPayIn && payment.partyId != null) {
+    const partyLabel = formatPartyBankFallback(partyById.get(Number(payment.partyId)));
+    if (partyLabel) return partyLabel;
+  }
+  return "—";
+}
 

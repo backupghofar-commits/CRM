@@ -1,22 +1,60 @@
+import "./_test-auth-harness.ts";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   buildActualPaymentTenorSnapshot,
+  buildAgentAdminChargeNoteTag,
+  buildParentChargedToAgentTag,
   computeActualCashTenorSummary,
   computeBookingAverageTransactionRate,
   computeBookingSideProgress,
+  computeCompanyExpenseAdminFeeBaseIdr,
   computeDurationDays,
+  computeHotelRoomQuantityAndPaxSummary,
+  computePaymentAdminFeeBaseIdr,
+  computePaymentCashDeltaIdr,
   computeTenorSchedule,
   convertPaymentToOriginCurrency,
   evaluateVendorPayoutGuard,
+  extractAgentAdminChargeMeta,
+  extractBookingContactPerson,
+  extractBookingEditLogs,
+  extractBookingHcnResv,
+  extractPaymentAdminFeeNote,
   extractPaymentTenorFromBooking,
   formatPaymentPct,
+  getHotelRoomPaxCapacity,
+  hasServiceCompositionOrPrice,
+  isAdminFeeLinkedToBookingRef,
+  isAgentAdminFeeChargePayment,
+  isPaymentAdminFeeChargedToAgent,
+  isPaymentVoidedOrReversal,
   isRemittanceAdminFeePayment,
+  normalizeHcnResvNumber,
   parseEncodedServiceSpecString,
   resolveBookingOriginRate,
   resolveBookingSpecProfile,
+  resolveCleanServiceItemName,
+  resolveDefaultAdminAllocationAccount,
+  resolvePaymentDestinationLabel,
+  resolvePaymentSourceLabel,
+  sanitizeExternalDocumentNumber,
+  sanitizeExternalPaymentMethod,
+  sanitizeExternalText,
+  stripServiceCompositionAndPrice,
+  upsertAdminFeeNoteTag,
 } from "../src/lib/calc.ts";
-import { computeStatementData } from "../src/components/statement-template.tsx";
+import { computeStatementData, StatementPaper } from "../src/components/statement-template.tsx";
+import {
+  CashReceiptPaper,
+  ConfirmationLetterPaper,
+  InvoicePaper,
+  VoucherReservationPaper,
+} from "../src/components/document-templates.tsx";
 import { getCompanyFullBackup, getSettings, isBrandingAssetRef } from "../src/lib/finance.ts";
 import { getBookingTemporalInfo } from "../src/components/booking-helpers.tsx";
 import {
@@ -47,13 +85,17 @@ import {
 } from "../src/lib/table-export.ts";
 import {
   allocateTenorMilestones,
+  applyVoucherAudienceIsolation,
   buildClFromBooking,
   buildInvoiceFromBooking,
   buildInvoiceLinesFromBooking,
   buildReceiptFromBookingOrPayment,
+  buildVoucherFromBooking,
   computeBookingFinancialSummary,
   computeInvoiceTotals,
+  normalizeConfirmationLetter,
   normalizeInvoiceCurrency,
+  normalizeReservationVoucher,
 } from "../src/lib/invoice.ts";
 import {
   DEFAULT_HOTEL_MASTER,
@@ -72,15 +114,180 @@ import { db, pool } from "../src/db/index.ts";
 import {
   bookings as bookingsTable,
   documents as documentsTable,
+  feeLedger as feeLedgerTable,
+  journalEntries as journalEntriesTable,
+  journalLines as journalLinesTable,
   parties as partiesTable,
   payments as paymentsTable,
   remittanceTransfers as remittanceTransfersTable,
 } from "../src/db/schema.ts";
 import { eq, inArray } from "drizzle-orm";
+import {
+  clearWorkspaceOfflineSnapshot,
+  isAllowedExternalUrl,
+  isAndroidUserAgent,
+  isAndroidWebView,
+  isIOSUserAgent,
+  loadWorkspaceOfflineSnapshot,
+  saveWorkspaceOfflineSnapshot,
+  WORKSPACE_OFFLINE_SNAPSHOT_KEY,
+} from "../src/lib/android-app.ts";
+import {
+  AndroidAppSettingsCard,
+  OfflineIndicator,
+  PWAInstallButton,
+} from "../src/components/pwa-install.tsx";
 
 test.after(async () => {
   await pool.end();
 });
+
+async function cleanupTestGraph(opts: {
+  bookingIds?: Array<number | null | undefined>;
+  paymentIds?: Array<number | null | undefined>;
+  documentIds?: Array<number | null | undefined>;
+  partyIds?: Array<number | null | undefined>;
+}) {
+  const bIds = Array.from(new Set((opts.bookingIds || []).filter((v): v is number => typeof v === "number" && v > 0)));
+  const pIdSet = new Set((opts.paymentIds || []).filter((v): v is number => typeof v === "number" && v > 0));
+  const dIdSet = new Set((opts.documentIds || []).filter((v): v is number => typeof v === "number" && v > 0));
+  const ptIds = Array.from(new Set((opts.partyIds || []).filter((v): v is number => typeof v === "number" && v > 0)));
+  const jrnIdSet = new Set<number>();
+
+  if (bIds.length > 0) {
+    const bkRows = await db
+      .select({
+        arJournalEntryId: bookingsTable.arJournalEntryId,
+        apJournalEntryId: bookingsTable.apJournalEntryId,
+      })
+      .from(bookingsTable)
+      .where(inArray(bookingsTable.id, bIds));
+    for (const bk of bkRows) {
+      if (bk.arJournalEntryId) jrnIdSet.add(bk.arJournalEntryId);
+      if (bk.apJournalEntryId) jrnIdSet.add(bk.apJournalEntryId);
+    }
+    const bkPays = await db
+      .select({ id: paymentsTable.id, journalEntryId: paymentsTable.journalEntryId })
+      .from(paymentsTable)
+      .where(inArray(paymentsTable.bookingId, bIds));
+    for (const p of bkPays) {
+      pIdSet.add(p.id);
+      if (p.journalEntryId) jrnIdSet.add(p.journalEntryId);
+    }
+    const bkDocs = await db
+      .select({ id: documentsTable.id })
+      .from(documentsTable)
+      .where(inArray(documentsTable.bookingId, bIds));
+    for (const d of bkDocs) dIdSet.add(d.id);
+
+    const lineJrns = await db
+      .select({ journalEntryId: journalLinesTable.journalEntryId })
+      .from(journalLinesTable)
+      .where(inArray(journalLinesTable.bookingId, bIds));
+    for (const l of lineJrns) jrnIdSet.add(l.journalEntryId);
+  }
+
+  const pIdsBeforeExpand = Array.from(pIdSet);
+  if (pIdsBeforeExpand.length > 0) {
+    const pRows = await db
+      .select({ id: paymentsTable.id, journalEntryId: paymentsTable.journalEntryId })
+      .from(paymentsTable)
+      .where(inArray(paymentsTable.id, pIdsBeforeExpand));
+    for (const p of pRows) {
+      if (p.journalEntryId) jrnIdSet.add(p.journalEntryId);
+    }
+  }
+
+  const allSourceIds = Array.from(new Set([...bIds, ...pIdSet]));
+  if (allSourceIds.length > 0) {
+    const srcJrns = await db
+      .select({ id: journalEntriesTable.id })
+      .from(journalEntriesTable)
+      .where(inArray(journalEntriesTable.sourceId, allSourceIds));
+    for (const j of srcJrns) jrnIdSet.add(j.id);
+  }
+
+  if (bIds.length > 0) {
+    const fRows = await db
+      .select({ journalEntryId: feeLedgerTable.journalEntryId })
+      .from(feeLedgerTable)
+      .where(inArray(feeLedgerTable.bookingId, bIds));
+    for (const f of fRows) if (f.journalEntryId) jrnIdSet.add(f.journalEntryId);
+  }
+  if (pIdsBeforeExpand.length > 0) {
+    const fRows = await db
+      .select({ journalEntryId: feeLedgerTable.journalEntryId })
+      .from(feeLedgerTable)
+      .where(inArray(feeLedgerTable.sourcePaymentId, pIdsBeforeExpand));
+    for (const f of fRows) if (f.journalEntryId) jrnIdSet.add(f.journalEntryId);
+  }
+
+  const initialJrns = Array.from(jrnIdSet);
+  if (initialJrns.length > 0) {
+    const revJrns = await db
+      .select({ id: journalEntriesTable.id })
+      .from(journalEntriesTable)
+      .where(inArray(journalEntriesTable.reversesJournalId, initialJrns));
+    for (const r of revJrns) jrnIdSet.add(r.id);
+  }
+
+  const allPIds = Array.from(pIdSet);
+  const allDIds = Array.from(dIdSet);
+  const allJrnIds = Array.from(jrnIdSet);
+
+  if (allPIds.length > 0) {
+    await db.update(paymentsTable).set({ journalEntryId: null }).where(inArray(paymentsTable.id, allPIds));
+  }
+  if (allJrnIds.length > 0) {
+    await db.update(paymentsTable).set({ journalEntryId: null }).where(inArray(paymentsTable.journalEntryId, allJrnIds));
+  }
+
+  if (bIds.length > 0) {
+    await db.delete(feeLedgerTable).where(inArray(feeLedgerTable.bookingId, bIds));
+  }
+  if (allPIds.length > 0) {
+    await db.delete(feeLedgerTable).where(inArray(feeLedgerTable.sourcePaymentId, allPIds));
+  }
+  if (allDIds.length > 0) {
+    await db.delete(feeLedgerTable).where(inArray(feeLedgerTable.clientInvoiceDocumentId, allDIds));
+  }
+  if (allJrnIds.length > 0) {
+    await db.delete(feeLedgerTable).where(inArray(feeLedgerTable.journalEntryId, allJrnIds));
+  }
+
+  if (allPIds.length > 0) {
+    await db.delete(remittanceTransfersTable).where(inArray(remittanceTransfersTable.paymentId, allPIds));
+  }
+  if (allDIds.length > 0) {
+    await db.delete(documentsTable).where(inArray(documentsTable.id, allDIds));
+  }
+  if (bIds.length > 0) {
+    await db.delete(documentsTable).where(inArray(documentsTable.bookingId, bIds));
+  }
+  if (allPIds.length > 0) {
+    await db.delete(paymentsTable).where(inArray(paymentsTable.id, allPIds));
+  }
+  if (bIds.length > 0) {
+    await db.delete(paymentsTable).where(inArray(paymentsTable.bookingId, bIds));
+  }
+  if (allJrnIds.length > 0) {
+    await db.update(journalEntriesTable).set({ reversesJournalId: null }).where(inArray(journalEntriesTable.id, allJrnIds));
+    await db.update(journalEntriesTable).set({ reversesJournalId: null }).where(inArray(journalEntriesTable.reversesJournalId, allJrnIds));
+    await db.delete(journalLinesTable).where(inArray(journalLinesTable.journalEntryId, allJrnIds));
+    if (bIds.length > 0) {
+      await db.delete(journalLinesTable).where(inArray(journalLinesTable.bookingId, bIds));
+    }
+    await db.delete(journalEntriesTable).where(inArray(journalEntriesTable.id, allJrnIds));
+  } else if (bIds.length > 0) {
+    await db.delete(journalLinesTable).where(inArray(journalLinesTable.bookingId, bIds));
+  }
+  if (bIds.length > 0) {
+    await db.delete(bookingsTable).where(inArray(bookingsTable.id, bIds));
+  }
+  if (ptIds.length > 0) {
+    await db.delete(partiesTable).where(inArray(partiesTable.id, ptIds));
+  }
+}
 
 test("C-02: evaluateVendorPayoutGuard blocks payout when client receipts are only PENDING_APPROVAL", () => {
   const result = evaluateVendorPayoutGuard({
@@ -264,7 +471,7 @@ test("H-03: computeStatementData normalizes mixed currencies to IDR and keeps si
 
 test("C-03: getCompanyFullBackup includes core ERP, documents, and all HHR tables", async () => {
   const backup = (await getCompanyFullBackup()) as Record<string, unknown>;
-  assert.equal(backup.backupVersion, 2);
+  assert.equal(backup.backupVersion, 3);
   const expectedKeys = [
     "settings",
     "parties",
@@ -311,7 +518,7 @@ test("Live Server API regression checks (health, workspace, backup, payout guard
   const backupRes = await fetch(`${baseUrl}/api/settings/backup`);
   assert.equal(backupRes.status, 200);
   const backupJson = (await backupRes.json()) as Record<string, unknown>;
-  assert.equal(backupJson.backupVersion, 2);
+  assert.equal(backupJson.backupVersion, 3);
   assert.ok(Array.isArray(backupJson.documents));
   assert.ok(Array.isArray(backupJson.hhrTickets));
 
@@ -1016,8 +1223,7 @@ test("Integration: POST /api/documents syncs Invoice (IDR), CL, and Receipt with
     assert.equal(listJson.documents.length, 3);
     assert.ok(listJson.documents.every((d) => d.bookingId === bookingId));
   } finally {
-    await db.delete(documentsTable).where(eq(documentsTable.bookingId, bookingId));
-    await db.delete(bookingsTable).where(eq(bookingsTable.id, bookingId));
+    await cleanupTestGraph({ bookingIds: [bookingId] });
   }
 });
 
@@ -1252,7 +1458,7 @@ test("Date Range Picker + Start/ETA & End/ETD: duration calc, temporal extractio
     assert.equal(parsedDetails.startEta, "Jeddah Terminal 1 (ETA 11:00)");
     assert.equal(parsedDetails.endEtd, "Madinah Airport (ETD 23:15)");
   } finally {
-    await db.delete(bookingsTable).where(eq(bookingsTable.id, created.booking.id));
+    await cleanupTestGraph({ bookingIds: [created.booking.id] });
   }
 });
 
@@ -1665,8 +1871,7 @@ test("Cross-Currency Partial Payments: converts IDR/USD/SAR by transaction-time 
     assert.equal(liveOutProg.paidOriginal, 3500);
     assert.equal(liveOutProg.percentage, 43.8);
   } finally {
-    await db.delete(paymentsTable).where(eq(paymentsTable.bookingId, bookingId));
-    await db.delete(bookingsTable).where(eq(bookingsTable.id, bookingId));
+    await cleanupTestGraph({ bookingIds: [bookingId] });
   }
 });
 
@@ -2266,10 +2471,7 @@ test("CORRECTION-02: Live API Void/Reversal, Pindah Buku (Re-allocate), and Book
       "Final cash balance after full void + replace + cancel must match initial baseline with ZERO discrepancy"
     );
   } finally {
-    for (const bId of createdBookingIds) {
-      await db.delete(paymentsTable).where(eq(paymentsTable.bookingId, bId));
-      await db.delete(bookingsTable).where(eq(bookingsTable.id, bId));
-    }
+    await cleanupTestGraph({ bookingIds: createdBookingIds });
   }
 });
 
@@ -2759,13 +2961,7 @@ test("MASTER-BOOKING-02: Live API export/preview/import preserves existing data 
     assert.equal(idempJson.plan.summary.newBookingsCount, 0);
     assert.equal(idempJson.plan.summary.newPaymentsCount, 0);
   } finally {
-    if (createdBookingId) {
-      await db.delete(paymentsTable).where(eq(paymentsTable.bookingId, createdBookingId));
-      await db.delete(bookingsTable).where(eq(bookingsTable.id, createdBookingId));
-    }
-    if (createdPartyId) {
-      await db.delete(partiesTable).where(eq(partiesTable.id, createdPartyId));
-    }
+    await cleanupTestGraph({ bookingIds: [createdBookingId], partyIds: [createdPartyId] });
   }
 });
 
@@ -3359,7 +3555,13 @@ test("CONTRACT-AVG-RATE-01: Temporary initial contract rate auto-updates to Math
 
     const wsAfter3Res = await fetch(`${baseUrl}/api/workspace`);
     const wsAfter3 = (await wsAfter3Res.json()) as {
-      bookings: Array<{ id: number; serviceDetails: string }>;
+      bookings: Array<{
+        id: number;
+        clientContractRate?: string | null;
+        vendorContractRate?: string | null;
+        rateLockedAt?: string | null;
+        serviceDetails: string;
+      }>;
     };
     const updatedBooking3 = wsAfter3.bookings.find((b) => b.id === createdBookingId);
     assert.ok(updatedBooking3);
@@ -3367,43 +3569,36 @@ test("CONTRACT-AVG-RATE-01: Temporary initial contract rate auto-updates to Math
       manualExchangeRate?: number;
       initialContractRate?: number;
       contractRateMode?: string;
-      contractRateHistory?: number[];
       paymentTenor?: { manualExchangeRate?: number };
     };
+    // Rule 13: Historical locked booking contract exchange rate remains immutable after creation (4850)
+    assert.ok(updatedBooking3.rateLockedAt);
+    assert.equal(Number(updatedBooking3.clientContractRate), 4850);
     assert.equal(sdAfter3.initialContractRate, 4850);
-    assert.equal(sdAfter3.manualExchangeRate, 4819);
-    assert.equal(sdAfter3.paymentTenor?.manualExchangeRate, 4819);
-    assert.equal(sdAfter3.contractRateMode, "AVERAGE_ACTUAL_PAYMENTS");
-    assert.deepEqual(sdAfter3.contractRateHistory, [4850, 4830, 4775]);
+    assert.equal(sdAfter3.manualExchangeRate, 4850);
+    assert.equal(sdAfter3.paymentTenor?.manualExchangeRate, 4850);
 
-    // Void the 3rd payment (4775) -> average should recalculate to Math.ceil((4850 + 4830)/2) = 4840
+    // Void the 3rd payment (4775) -> locked contract rate remains immutable at 4850 per Rule 13
     const voidRes = await fetch(`${baseUrl}/api/payments/${createdPaymentIds[2]}/void`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reason: "Uji hitung ulang rata-rata kurs saat void" }),
+      body: JSON.stringify({ reason: "Uji stabilitas kurs kontrak terkunci saat void" }),
     });
     assert.equal(voidRes.status, 200);
 
     const wsAfterVoidRes = await fetch(`${baseUrl}/api/workspace`);
     const wsAfterVoid = (await wsAfterVoidRes.json()) as {
-      bookings: Array<{ id: number; serviceDetails: string }>;
+      bookings: Array<{ id: number; clientContractRate?: string | null; serviceDetails: string }>;
     };
     const updatedBookingVoid = wsAfterVoid.bookings.find((b) => b.id === createdBookingId);
     assert.ok(updatedBookingVoid);
     const sdAfterVoid = JSON.parse(updatedBookingVoid.serviceDetails) as {
       manualExchangeRate?: number;
-      contractRateHistory?: number[];
     };
-    assert.equal(sdAfterVoid.manualExchangeRate, 4840);
-    assert.deepEqual(sdAfterVoid.contractRateHistory, [4850, 4830]);
+    assert.equal(Number(updatedBookingVoid.clientContractRate), 4850);
+    assert.equal(sdAfterVoid.manualExchangeRate, 4850);
   } finally {
-    if (createdBookingId) {
-      await db.delete(paymentsTable).where(eq(paymentsTable.bookingId, createdBookingId));
-      await db.delete(bookingsTable).where(eq(bookingsTable.id, createdBookingId));
-    }
-    if (createdPaymentIds.length > 0) {
-      await db.delete(paymentsTable).where(inArray(paymentsTable.id, createdPaymentIds));
-    }
+    await cleanupTestGraph({ bookingIds: [createdBookingId], paymentIds: createdPaymentIds });
   }
 });
 
@@ -3595,15 +3790,3882 @@ test("REMITTANCE-ADMIN-FEE-01: Remittance admin fee option records non-booking f
     });
     assert.equal(vendorStmt.entries.some((e) => e.documentNumber.startsWith("POUT-ADM-")), false);
   } finally {
-    if (createdPaymentIds.length > 0) {
-      await db.delete(remittanceTransfersTable).where(inArray(remittanceTransfersTable.paymentId, createdPaymentIds));
-      await db.delete(paymentsTable).where(inArray(paymentsTable.id, createdPaymentIds));
-    }
-    if (createdBookingId) {
-      await db.delete(bookingsTable).where(eq(bookingsTable.id, createdBookingId));
-    }
+    await cleanupTestGraph({ bookingIds: [createdBookingId], paymentIds: createdPaymentIds });
   }
 });
 
+test("BOOKING-EDIT-LOG-01: In-place booking item edit enforces editNote, records field diff log, guards over-paid reductions, and auto-syncs Invoice & CL documents", async () => {
+  const baseUrl = "http://127.0.0.1:3000";
+  const wsRes = await fetch(`${baseUrl}/api/workspace`);
+  assert.equal(wsRes.status, 200);
+  const ws = (await wsRes.json()) as {
+    parties: Array<{ id: number; name: string; kind: string }>;
+    accounts: Array<{ id: number; name: string; type: string; currency: string }>;
+  };
+  const client = ws.parties.find((p) => p.kind === "client");
+  const vendor = ws.parties.find((p) => p.kind === "vendor");
+  const account = ws.accounts.find((a) => a.type === "ASSET" && a.currency === "IDR") || ws.accounts[0];
+  assert.ok(client && vendor && account);
 
+  let createdBookingId: number | null = null;
+  const createdDocIds: number[] = [];
+  const createdPaymentIds: number[] = [];
+
+  try {
+    // 1. Create initial Hotel booking: 2 Double rooms x 4 nights, Sell 500 SAR, Cost 400 SAR -> Sell 4000 SAR, HPP 3200 SAR
+    const createRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        clientId: client.id,
+        vendorId: vendor.id,
+        description: "Hotel Awal Salah Input",
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        invoiceDate: "2026-12-01",
+        hotelName: "ANJUM HOTEL MAKKAH",
+        hotelCity: "Makkah",
+        quantities: { rooms: 2, nights: 4 },
+        sellRate: 500,
+        costRate: 400,
+        hotelRoomItems: [
+          { roomType: "Double", rooms: 2, nights: 4, sellRate: 500, costRate: 400 },
+        ],
+        manualExchangeRate: 4850,
+        tenorType: "ACTUAL",
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdJson = (await createRes.json()) as { booking: { id: number; reference: string; sell: string; hpp: string } };
+    createdBookingId = createdJson.booking.id;
+    assert.equal(Number(createdJson.booking.sell), 4000);
+    assert.equal(Number(createdJson.booking.hpp), 3200);
+
+    // 2. Pay In 3000 SAR @ 4850
+    const payRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "in",
+        transactionDate: "2026-12-01",
+        partyId: client.id,
+        bookingId: createdBookingId,
+        description: "DP Hotel",
+        currency: "SAR",
+        amount: 3000,
+        actualRate: 4850,
+        method: "Bank Transfer",
+        accountId: account.id,
+        termin: 1,
+      }),
+    });
+    assert.equal(payRes.status, 201);
+    const payJson = (await payRes.json()) as { payment: { id: number } };
+    createdPaymentIds.push(payJson.payment.id);
+
+    // 3. Issue and save INVOICE + CL linked to booking
+    const invSaveRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bookingId: createdBookingId,
+        partyId: client.id,
+        documentType: "INVOICE",
+        title: `Invoice · ${createdJson.booking.reference}`,
+        issueDate: "2026-12-01",
+        invoiceData: JSON.stringify({ total: 4000, currency: "SAR", deposit: 3000 }),
+      }),
+    });
+    assert.equal(invSaveRes.status, 201);
+    const invDoc = (await invSaveRes.json()) as { document: { id: number } };
+    createdDocIds.push(invDoc.document.id);
+
+    const clSaveRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bookingId: createdBookingId,
+        partyId: client.id,
+        documentType: "CL",
+        title: `Confirmation Letter (CL) · ${createdJson.booking.reference}`,
+        issueDate: "2026-12-01",
+        invoiceData: JSON.stringify({ hotelName: "ANJUM HOTEL MAKKAH", totalSell: 4000 }),
+      }),
+    });
+    assert.equal(clSaveRes.status, 201);
+    const clDoc = (await clSaveRes.json()) as { document: { id: number } };
+    createdDocIds.push(clDoc.document.id);
+
+    // 4. Reject edit without mandatory editNote
+    const noNoteRes = await fetch(`${baseUrl}/api/bookings/${createdBookingId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        description: "Edit tanpa catatan",
+        editNote: "   ",
+      }),
+    });
+    assert.equal(noNoteRes.status, 400);
+
+    // 5. Reject edit shrinking Sell below active Pay In (3000 SAR)
+    const shrinkRes = await fetch(`${baseUrl}/api/bookings/${createdBookingId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        hotelRoomItems: [
+          { roomType: "Double", rooms: 1, nights: 2, sellRate: 500, costRate: 400 },
+        ],
+        editNote: "Uji proteksi nominal di bawah total terbayar",
+      }),
+    });
+    assert.equal(shrinkRes.status, 400);
+
+    // 6. Perform valid in-place edit: change hotel to OLAYAN AL HARAM, 4 Triple rooms x 5 nights @ Sell 600 SAR, Cost 450 SAR -> Sell 12000 SAR, HPP 9000 SAR
+    const editRes = await fetch(`${baseUrl}/api/bookings/${createdBookingId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        description: "Revisi Hotel Olayan Al Haram",
+        hotelName: "OLAYAN AL HARAM",
+        hotelCity: "Makkah",
+        quantities: { rooms: 4, nights: 5 },
+        hotelRoomItems: [
+          { roomType: "Triple", rooms: 4, nights: 5, sellRate: 600, costRate: 450 },
+        ],
+        editNote: "Salah input hotel & jumlah kamar, ubah ke Olayan Al Haram 4 Triple x 5 Malam",
+      }),
+    });
+    assert.equal(editRes.status, 200);
+    const editJson = (await editRes.json()) as {
+      booking: { id: number; description: string; sell: string; hpp: string; serviceDetails: string };
+      editLog: { editNote: string; changes: Array<{ field: string; before: string; after: string }> };
+    };
+    assert.equal(Number(editJson.booking.sell), 12000);
+    assert.equal(Number(editJson.booking.hpp), 9000);
+    assert.equal(editJson.booking.description, "Revisi Hotel Olayan Al Haram");
+    assert.equal(
+      editJson.editLog.editNote,
+      "Salah input hotel & jumlah kamar, ubah ke Olayan Al Haram 4 Triple x 5 Malam"
+    );
+    assert.ok(editJson.editLog.changes.some((c) => c.field === "sell"));
+    assert.ok(editJson.editLog.changes.some((c) => c.field === "hotel"));
+    assert.ok(editJson.editLog.changes.some((c) => c.field === "hotelRoomItems"));
+
+    const logs = extractBookingEditLogs(editJson.booking);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].editNote, editJson.editLog.editNote);
+
+    const parsedSd = JSON.parse(editJson.booking.serviceDetails) as {
+      paymentTenor?: { milestones?: Array<{ amountOriginal?: number }> };
+    };
+    assert.ok(parsedSd.paymentTenor);
+
+    // 7. Verify linked INVOICE and CL documents in PostgreSQL auto-synchronized!
+    const syncedInvRes = await fetch(`${baseUrl}/api/documents/${invDoc.document.id}`);
+    assert.equal(syncedInvRes.status, 200);
+    const syncedInvJson = (await syncedInvRes.json()) as {
+      document: { invoiceData: string };
+    };
+    const syncedInvSnap = JSON.parse(syncedInvJson.document.invoiceData) as {
+      total: number;
+      remaining: number;
+      deposit: number;
+      amountForeign: number;
+      lineItems: Array<{ description: string; lineTotal: number }>;
+    };
+    assert.equal(syncedInvSnap.amountForeign, 12000);
+    assert.equal(syncedInvSnap.total, 12000 * 4850);
+    assert.equal(syncedInvSnap.deposit, 3000 * 4850);
+    assert.equal(syncedInvSnap.remaining, 9000 * 4850);
+    assert.ok(
+      syncedInvSnap.lineItems.some((l) => /OLAYAN AL HARAM/i.test(l.description) && l.lineTotal === 12000)
+    );
+
+    const syncedClRes = await fetch(`${baseUrl}/api/documents/${clDoc.document.id}`);
+    assert.equal(syncedClRes.status, 200);
+    const syncedClJson = (await syncedClRes.json()) as {
+      document: { invoiceData: string };
+    };
+    const syncedClSnap = JSON.parse(syncedClJson.document.invoiceData) as {
+      hotels: Array<{ hotelName: string }>;
+      totalAmount: number;
+      depositAmount: number;
+      balanceDue: number;
+    };
+    assert.equal(syncedClSnap.hotels?.[0]?.hotelName, "OLAYAN AL HARAM");
+    assert.equal(syncedClSnap.totalAmount, 12000);
+    assert.equal(syncedClSnap.depositAmount, 3000);
+    assert.equal(syncedClSnap.balanceDue, 9000);
+  } finally {
+    await cleanupTestGraph({
+      bookingIds: [createdBookingId],
+      paymentIds: createdPaymentIds,
+      documentIds: createdDocIds,
+    });
+  }
+});
+
+test("VOID-ARCHIVE-SYNC-01: Void/Reversal payments stay balanced in cash ledger, move out of docs/prints/downloads/exports, and auto-sync linked Invoice/CL/Receipt", async () => {
+  const baseUrl = "http://127.0.0.1:3000";
+  const wsBeforeRes = await fetch(`${baseUrl}/api/workspace`);
+  assert.equal(wsBeforeRes.status, 200);
+  const wsBefore = (await wsBeforeRes.json()) as {
+    parties: Array<{ id: number; name: string; kind: string }>;
+    accounts: Array<{ id: number; name: string; type: string; currency: string; openingBalance: string }>;
+  };
+  const client = wsBefore.parties.find((p) => p.kind === "client");
+  const vendor = wsBefore.parties.find((p) => p.kind === "vendor");
+  const account = wsBefore.accounts.find((a) => a.type === "ASSET" && a.currency === "IDR") || wsBefore.accounts[0];
+  assert.ok(client && vendor && account);
+
+  let createdBookingId: number | null = null;
+  const createdPaymentIds: number[] = [];
+  const createdDocIds: number[] = [];
+
+  try {
+    const bkRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        clientId: client.id,
+        vendorId: vendor.id,
+        description: "Test Void Archive Sync",
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        invoiceDate: "2026-12-01",
+        quantities: { rooms: 2, nights: 5 },
+        sellRate: 250,
+        costRate: 200,
+        manualExchangeRate: 4850,
+        tenorType: "ACTUAL",
+      }),
+    });
+    assert.equal(bkRes.status, 201);
+    const bkJson = (await bkRes.json()) as { booking: { id: number; reference: string } };
+    createdBookingId = bkJson.booking.id;
+
+    // 1. Record a Pay In (1000 SAR @ 4850) then issue an INVOICE doc
+    const pRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "in",
+        transactionDate: "2026-12-01",
+        partyId: client.id,
+        bookingId: createdBookingId,
+        description: "DP Salah Nominal",
+        currency: "SAR",
+        amount: 1000,
+        actualRate: 4850,
+        method: "Bank Transfer",
+        accountId: account.id,
+        termin: 1,
+      }),
+    });
+    assert.equal(pRes.status, 201);
+    const pJson = (await pRes.json()) as { payment: { id: number; number: string } };
+    createdPaymentIds.push(pJson.payment.id);
+
+    const invRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bookingId: createdBookingId,
+        partyId: client.id,
+        documentType: "INVOICE",
+        title: `Invoice · ${bkJson.booking.reference}`,
+        issueDate: "2026-12-01",
+        invoiceData: JSON.stringify({ total: 2500, deposit: 1000 }),
+      }),
+    });
+    assert.equal(invRes.status, 201);
+    const invDoc = (await invRes.json()) as { document: { id: number } };
+    createdDocIds.push(invDoc.document.id);
+
+    // 2. Void that payment -> creates REVERSAL row and updates original to VOIDED + auto-syncs Invoice doc!
+    const voidRes = await fetch(`${baseUrl}/api/payments/${pJson.payment.id}/void`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "Salah input nominal DP" }),
+    });
+    assert.equal(voidRes.status, 200);
+    const voidJson = (await voidRes.json()) as {
+      voidedPayment: { id: number; number: string; approvalStatus: string };
+      reversalPayment: { id: number; number: string; approvalStatus: string; baseAmount: string };
+    };
+    createdPaymentIds.push(voidJson.reversalPayment.id);
+
+    // 3. Fetch workspace state
+    const wsAfterRes = await fetch(`${baseUrl}/api/workspace`);
+    assert.equal(wsAfterRes.status, 200);
+    const wsAfter = (await wsAfterRes.json()) as {
+      bookings: Parameters<typeof computeStatementData>[0]["bookings"];
+      payments: Parameters<typeof computeStatementData>[0]["payments"];
+      parties: Parameters<typeof computeStatementData>[0]["parties"];
+      accounts: Parameters<typeof computeStatementData>[0]["accounts"];
+      settings: { companyProfile?: Record<string, unknown> };
+    };
+
+    const targetBk = wsAfter.bookings.find((b) => b.id === createdBookingId)!;
+    const bookingPays = wsAfter.payments.filter((p) => p.bookingId === createdBookingId);
+    assert.equal(bookingPays.length, 2); // Both VOIDED & REVERSAL exist in ledger
+    assert.equal(bookingPays.every((p) => isPaymentVoidedOrReversal(p)), true);
+
+    // Accounting ledger net baseAmount across VOIDED (+4,850,000) + REVERSAL (-4,850,000) = 0
+    const netAccountIdr = bookingPays.reduce((s, p) => s + Number(p.baseAmount || 0), 0);
+    assert.equal(netAccountIdr, 0);
+
+    // Synced saved Invoice document reflects deposit = 0, remaining = 2500 * 4850 (IDR)
+    const syncedInvRes = await fetch(`${baseUrl}/api/documents/${invDoc.document.id}`);
+    const syncedInvJson = (await syncedInvRes.json()) as { document: { invoiceData: string } };
+    const syncedInvSnap = JSON.parse(syncedInvJson.document.invoiceData) as { deposit: number; remaining: number; total: number; amountForeign: number };
+    assert.equal(syncedInvSnap.amountForeign, 2500);
+    assert.equal(syncedInvSnap.total, 2500 * 4850);
+    assert.equal(syncedInvSnap.deposit, 0);
+    assert.equal(syncedInvSnap.remaining, 2500 * 4850);
+
+    // Pure helpers exclude void/reversal rows cleanly from Docs, Statements, and Master Booking Export
+    const finSum = computeBookingFinancialSummary(targetBk, bookingPays);
+    assert.equal(finSum.inPayments.length, 0);
+    assert.equal(finSum.paidInOriginal, 0);
+    assert.equal(finSum.remainingOriginal, 2500);
+
+    const invSnap = buildInvoiceFromBooking({
+      booking: targetBk,
+      payments: bookingPays,
+      client: wsAfter.parties.find((p) => p.id === targetBk.clientId) || null,
+      company: (wsAfter.settings?.companyProfile || {}) as never,
+    });
+    assert.equal(invSnap.deposit, 0);
+
+    const clSnap = buildClFromBooking({
+      booking: targetBk,
+      payments: bookingPays,
+      client: wsAfter.parties.find((p) => p.id === targetBk.clientId) || null,
+      company: (wsAfter.settings?.companyProfile || {}) as never,
+    });
+    assert.equal(clSnap.depositAmount, 0);
+
+    const rcSnap = buildReceiptFromBookingOrPayment({
+      booking: targetBk,
+      payments: bookingPays,
+      party: wsAfter.parties.find((p) => p.id === targetBk.clientId) || null,
+      company: (wsAfter.settings?.companyProfile || {}) as never,
+    });
+    assert.equal(rcSnap.amount, 0);
+
+    const stmt = computeStatementData({
+      bookings: [targetBk],
+      payments: bookingPays,
+      parties: wsAfter.parties,
+      accounts: wsAfter.accounts,
+      filters: {
+        tab: "Client",
+        partyId: String(targetBk.clientId),
+        serviceKey: "ALL",
+        bookingId: String(targetBk.id),
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "",
+        dateTo: "",
+        transactionKind: "ALL",
+      },
+    });
+    assert.equal(stmt.entries.filter((e) => e.type === "PAYMENT").length, 0);
+    assert.equal(stmt.filteredPayments.length, 0);
+
+    const internalStmt = computeStatementData({
+      bookings: [targetBk],
+      payments: bookingPays,
+      parties: wsAfter.parties,
+      accounts: wsAfter.accounts,
+      filters: {
+        tab: "Internal",
+        partyId: "all",
+        serviceKey: "ALL",
+        bookingId: String(targetBk.id),
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "",
+        dateTo: "",
+        transactionKind: "ALL",
+      },
+    });
+    assert.equal(internalStmt.filteredPayments.length, 0);
+
+    // Master Booking Export Payment_History sheet excludes VOIDED & REVERSAL
+    const exportedXls = await buildMasterBookingExportFile({
+      format: "xlsx",
+      mode: "data",
+      bookings: [targetBk as never],
+      payments: bookingPays as never[],
+      parties: wsAfter.parties as never[],
+      accounts: wsAfter.accounts as never[],
+    });
+    const parsedExport = await parseMasterUploadBuffer({
+      fileName: exportedXls.filename,
+      buffer: exportedXls.buffer,
+    });
+    assert.equal(parsedExport.payments.length, 0);
+    assert.equal(parsedExport.payments.some((p) => p.paymentNumber === pJson.payment.number), false);
+    assert.equal(parsedExport.payments.some((p) => p.paymentNumber === voidJson.reversalPayment.number), false);
+  } finally {
+    await cleanupTestGraph({
+      bookingIds: [createdBookingId],
+      paymentIds: createdPaymentIds,
+      documentIds: createdDocIds,
+    });
+  }
+});
+
+test("HOTEL-VILLA-CUSTOM-CITY-01: Hotel Room vs Villa toggle, Kota Lainnya manual city, updated room types + Suites manual fill, and max 45 pax/unit Villa validation preserve calc & sync", async () => {
+  const baseUrl = "http://127.0.0.1:3000";
+  const wsRes = await fetch(`${baseUrl}/api/workspace`);
+  assert.equal(wsRes.status, 200);
+  const ws = (await wsRes.json()) as {
+    parties: Array<{ id: number; name: string; kind: string }>;
+  };
+  const client = ws.parties.find((p) => p.kind === "client");
+  const vendor = ws.parties.find((p) => p.kind === "vendor");
+  assert.ok(client && vendor);
+
+  const createdBookingIds: number[] = [];
+  const createdDocIds: number[] = [];
+
+  try {
+    // 1. Hotel Room mode with Kota Lainnya ("Taif"), Single Bed (1 pax), Quint (5 pax), and Suites manual fill ("Royal Suite")
+    const hotelCreateRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        hotelPropertyType: "Hotel Room",
+        hotelName: "InterContinental Taif",
+        hotelCity: "Taif",
+        clientId: client.id,
+        vendorId: vendor.id,
+        description: "Group Taif Hotel Room Test",
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        invoiceDate: "2026-12-01",
+        quantities: { rooms: 4, nights: 3 },
+        sellRate: 875,
+        costRate: 700,
+        hotelRoomItems: [
+          { roomType: "Single Bed (1 pax)", rooms: 1, nights: 3, sellRate: 400, costRate: 300 },
+          { roomType: "Quint (5 pax)", rooms: 2, nights: 3, sellRate: 800, costRate: 650 },
+          { roomType: "Royal Suite", rooms: 1, nights: 3, sellRate: 1500, costRate: 1200 },
+        ],
+        manualExchangeRate: 4850,
+      }),
+    });
+    assert.equal(hotelCreateRes.status, 201);
+    const hotelJson = (await hotelCreateRes.json()) as {
+      booking: {
+        id: number;
+        reference: string;
+        service: string;
+        sell: string;
+        hpp: string;
+        serviceDetails: string;
+      };
+    };
+    createdBookingIds.push(hotelJson.booking.id);
+
+    // Math check: (1*3*400) + (2*3*800) + (1*3*1500) = 1200 + 4800 + 4500 = 10500
+    // HPP check:  (1*3*300) + (2*3*650) + (1*3*1200) = 900 + 3900 + 3600 = 8400
+    assert.equal(Number(hotelJson.booking.sell), 10500);
+    assert.equal(Number(hotelJson.booking.hpp), 8400);
+    const hotelSd = JSON.parse(hotelJson.booking.serviceDetails) as {
+      hotelPropertyType?: string;
+      hotelCity?: string;
+      hotelName?: string;
+      hotelRoomItems?: Array<{ roomType: string; rooms: number; nights?: number }>;
+    };
+    assert.equal(hotelSd.hotelPropertyType, "Hotel Room");
+    assert.equal(hotelSd.hotelCity, "Taif");
+    assert.equal(hotelSd.hotelName, "InterContinental Taif");
+    assert.deepEqual(
+      hotelSd.hotelRoomItems?.map((r) => r.roomType),
+      ["Single Bed (1 pax)", "Quint (5 pax)", "Royal Suite"]
+    );
+
+    const hotelProfile = resolveBookingSpecProfile(hotelJson.booking as never, hotelSd as never);
+    assert.equal(hotelProfile.hotelPropertyType, "Hotel Room");
+    assert.equal(hotelProfile.hotelCity, "Taif");
+    assert.ok((hotelProfile.roomBreakdownText || "").includes("1 Single Bed (1 pax)"));
+    assert.ok((hotelProfile.roomBreakdownText || "").includes("2 Quint (5 pax)"));
+    assert.ok((hotelProfile.roomBreakdownText || "").includes("1 Royal Suite"));
+
+    // 2. Reject Villa booking when pax exceeds 45 pax per unit (e.g., 1 unit with 46 pax)
+    const villaOverRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        hotelPropertyType: "Villa",
+        hotelName: "Villa Taif Sanctuary",
+        hotelCity: "Taif",
+        villaPax: 46,
+        clientId: client.id,
+        vendorId: vendor.id,
+        description: "Villa Over Capacity Test",
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        invoiceDate: "2026-12-01",
+        quantities: { rooms: 1, nights: 2 },
+        sellRate: 3000,
+        costRate: 2400,
+        hotelRoomItems: [{ roomType: "Unit", rooms: 1, nights: 2, sellRate: 3000, costRate: 2400 }],
+      }),
+    });
+    assert.equal(villaOverRes.status, 400);
+
+    // 3. Create valid Villa booking (1 unit, 45 pax, custom city "Al Khobar")
+    const villaRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        hotelPropertyType: "Villa",
+        hotelName: "Private Villa Al Khobar",
+        hotelCity: "Al Khobar",
+        villaPax: 45,
+        clientId: client.id,
+        vendorId: vendor.id,
+        description: "Group Villa Al Khobar",
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        invoiceDate: "2026-12-01",
+        quantities: { rooms: 1, nights: 4 },
+        sellRate: 2500,
+        costRate: 2000,
+        hotelRoomItems: [{ roomType: "Quad", rooms: 1, nights: 4, sellRate: 2500, costRate: 2000 }],
+        manualExchangeRate: 4850,
+      }),
+    });
+    assert.equal(villaRes.status, 201);
+    const villaJson = (await villaRes.json()) as {
+      booking: {
+        id: number;
+        reference: string;
+        service: string;
+        sell: string;
+        hpp: string;
+        clientId: number;
+        clientCurrency: string;
+        vendorCurrency: string;
+        currency: string;
+        invoiceDate: string;
+        status: string;
+        description: string;
+        serviceDetails: string;
+      };
+    };
+    createdBookingIds.push(villaJson.booking.id);
+
+    // Sell = 1 unit * 4 nights * 2500 = 10000; HPP = 1 unit * 4 nights * 2000 = 8000
+    assert.equal(Number(villaJson.booking.sell), 10000);
+    assert.equal(Number(villaJson.booking.hpp), 8000);
+    const villaSd = JSON.parse(villaJson.booking.serviceDetails) as {
+      hotelPropertyType?: string;
+      hotelCity?: string;
+      villaPax?: number;
+      hotelRoomItems?: Array<{ roomType: string; rooms: number; nights?: number }>;
+    };
+    assert.equal(villaSd.hotelPropertyType, "Villa");
+    assert.equal(villaSd.hotelCity, "Al Khobar");
+    assert.equal(villaSd.villaPax, 45);
+    assert.equal(villaSd.hotelRoomItems?.[0]?.roomType, "Unit");
+
+    // Verify Invoice & CL builders emit Villa Unit wording
+    const invLines = buildInvoiceLinesFromBooking(villaJson.booking as never);
+    assert.equal(invLines.length, 1);
+    assert.equal(invLines[0].unit, "unit");
+    assert.ok(/Villa Unit/i.test(invLines[0].description));
+    assert.equal(invLines[0].lineTotal, 10000);
+
+    const clSnap = buildClFromBooking({ booking: villaJson.booking as never, payments: [], client: null, company: {} });
+    assert.ok(/Unit Villa/i.test(clSnap.hotels[0]?.roomType || ""));
+    assert.equal(clSnap.hotels[0].city, "Al Khobar");
+
+    // Issue linked Invoice doc, then PATCH Villa to 2 units / 80 pax and verify auto-sync + 90 pax cap
+    const invDocRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bookingId: villaJson.booking.id,
+        partyId: client.id,
+        documentType: "INVOICE",
+        title: `Invoice · ${villaJson.booking.reference}`,
+        issueDate: "2026-12-01",
+        invoiceData: JSON.stringify({ total: 10000 }),
+      }),
+    });
+    assert.equal(invDocRes.status, 201);
+    const invDoc = (await invDocRes.json()) as { document: { id: number } };
+    createdDocIds.push(invDoc.document.id);
+
+    const patchOverRes = await fetch(`${baseUrl}/api/bookings/${villaJson.booking.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        hotelPropertyType: "Villa",
+        hotelCity: "Al Khobar",
+        villaPax: 91,
+        quantities: { rooms: 2, nights: 4 },
+        hotelRoomItems: [{ roomType: "Unit", rooms: 2, nights: 4, sellRate: 2500, costRate: 2000 }],
+        editNote: "Should reject > 90 pax for 2 units",
+      }),
+    });
+    assert.equal(patchOverRes.status, 400);
+
+    const patchOkRes = await fetch(`${baseUrl}/api/bookings/${villaJson.booking.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        hotelPropertyType: "Villa",
+        hotelName: "Private Villa Al Khobar",
+        hotelCity: "Al Khobar",
+        villaPax: 80,
+        quantities: { rooms: 2, nights: 4 },
+        hotelRoomItems: [{ roomType: "Unit", rooms: 2, nights: 4, sellRate: 2500, costRate: 2000 }],
+        editNote: "Tambah 1 unit villa menjadi 2 unit untuk 80 pax",
+      }),
+    });
+    assert.equal(patchOkRes.status, 200);
+    const patchOkJson = (await patchOkRes.json()) as {
+      booking: { sell: string; hpp: string; serviceDetails: string };
+      editLog: { editNote: string };
+    };
+    assert.equal(Number(patchOkJson.booking.sell), 20000);
+    assert.equal(Number(patchOkJson.booking.hpp), 16000);
+    assert.equal(patchOkJson.editLog.editNote, "Tambah 1 unit villa menjadi 2 unit untuk 80 pax");
+
+    const syncedInvRes = await fetch(`${baseUrl}/api/documents/${invDoc.document.id}`);
+    const syncedInvJson = (await syncedInvRes.json()) as { document: { invoiceData: string } };
+    const syncedInvSnap = JSON.parse(syncedInvJson.document.invoiceData) as {
+      amountForeign: number;
+      lineItems: Array<{ unit: string; quantity: number; lineTotal: number }>;
+    };
+    assert.equal(syncedInvSnap.amountForeign, 20000);
+    assert.equal(syncedInvSnap.lineItems[0]?.unit, "unit");
+    assert.equal(syncedInvSnap.lineItems[0]?.quantity, 2);
+  } finally {
+    await cleanupTestGraph({ bookingIds: createdBookingIds, documentIds: createdDocIds });
+  }
+});
+
+test("ADMIN-FEE-ACCOUNT-ROUTING-01: Transaction admin fee COA allocation, source/destination routing, exact invoice settlement, and void reversal sync", async () => {
+  const sampleAccounts = [
+    { id: 1, code: "1101", name: "BSI Operasional", type: "ASSET", currency: "IDR", openingBalance: "100000000" },
+    { id: 9, code: "5910", name: "Biaya Admin Bank & Transaksi", type: "EXPENSE", currency: "IDR", openingBalance: "0" },
+  ];
+  const sampleParties = [
+    { id: 11, name: "Agen Nusantara", kind: "client", code: "AG-11" },
+    { id: 22, name: "Hotel Makkah Vendor", kind: "vendor", code: "VN-22" },
+  ];
+  const defAdminAcc = resolveDefaultAdminAllocationAccount(sampleAccounts);
+  assert.equal(defAdminAcc?.code, "5910");
+
+  const payInRow = {
+    id: 701,
+    number: "PIN-26-ADM1",
+    bookingId: 88,
+    partyId: 11,
+    direction: "in",
+    transactionDate: "2026-12-03",
+    description: "Termin 1 Transfer Agen",
+    currency: "SAR",
+    amount: "4000",
+    actualRate: "4500",
+    baseAmount: "18000000",
+    originCurrency: "SAR",
+    originRate: "4500",
+    originAmount: "4000",
+    method: "Bank Transfer",
+    accountId: 1,
+    termin: 1,
+    approvalStatus: "APPROVED",
+    adminFee: "50000",
+    adminFeeCurrency: "IDR",
+    adminFeeRate: "1",
+    adminFeeBaseAmount: "50000",
+    adminFeeAllocationAccountId: 9,
+    sourceAccountId: null,
+    sourceAccountName: "BCA Agen Nusantara",
+    destinationAccountId: 1,
+    destinationAccountName: "BSI Operasional",
+    notes: null,
+    attachmentName: null,
+  };
+  const payOutRow = {
+    id: 702,
+    number: "POUT-26-ADM1",
+    bookingId: 88,
+    partyId: 22,
+    direction: "out",
+    transactionDate: "2026-12-03",
+    description: "Bayar Vendor Makkah",
+    currency: "SAR",
+    amount: "3000",
+    actualRate: "4500",
+    baseAmount: "13500000",
+    originCurrency: "SAR",
+    originRate: "4500",
+    originAmount: "3000",
+    method: "Bank Transfer",
+    accountId: 1,
+    termin: 1,
+    approvalStatus: "SENT_TO_VENDOR",
+    adminFee: "25000",
+    adminFeeCurrency: "IDR",
+    adminFeeRate: "1",
+    adminFeeBaseAmount: "25000",
+    adminFeeAllocationAccountId: 9,
+    sourceAccountId: 1,
+    sourceAccountName: "BSI Operasional",
+    destinationAccountId: null,
+    destinationAccountName: "Al Rajhi Vendor Makkah",
+    notes: null,
+    attachmentName: null,
+  };
+
+  // Unit assertions: Pay In counted 100% in full (no admin fee deduction), Pay Out reduces net cash by principal + admin fee
+  assert.equal(computePaymentCashDeltaIdr(payInRow), 18000000); // Pay In counted 100% full (+18,000,000)
+  assert.equal(computePaymentAdminFeeBaseIdr(payOutRow), 25000);
+  assert.equal(computePaymentCashDeltaIdr(payOutRow), -13525000); // -13,500,000 - 25,000 admin
+  assert.equal(resolvePaymentSourceLabel(payInRow, sampleParties, sampleAccounts), "BCA Agen Nusantara");
+  assert.equal(resolvePaymentDestinationLabel(payInRow, sampleParties, sampleAccounts), "BSI Operasional");
+  assert.equal(resolvePaymentSourceLabel(payOutRow, sampleParties, sampleAccounts), "BSI Operasional");
+  assert.equal(resolvePaymentDestinationLabel(payOutRow, sampleParties, sampleAccounts), "Al Rajhi Vendor Makkah");
+
+  // Statement calculator keeps invoice/agent/vendor nominal intact; Pay In (Client) has 0 admin fee while Pay Out (Vendor) includes admin fee
+  const unitBooking = {
+    id: 88,
+    reference: "HTL-ADM-88",
+    service: "Hotel",
+    description: "Swissotel Makkah",
+    clientId: 11,
+    vendorId: 22,
+    currency: "SAR",
+    clientCurrency: "SAR",
+    vendorCurrency: "SAR",
+    sell: "10000",
+    hpp: "8000",
+    invoiceDate: "2026-12-03",
+    status: "Confirmed",
+    serviceDetails: JSON.stringify({ manualExchangeRate: 4500 }),
+  };
+
+  const mappedParties = sampleParties.map((p) => ({
+    ...p,
+    status: "Active",
+    email: null,
+    phone: null,
+    address: null,
+    city: null,
+    country: null,
+    website: null,
+    taxNumber: null,
+    picName: null,
+    picRole: null,
+    picPhone: null,
+    picEmail: null,
+    billingAddress: null,
+    paymentTerms: 14,
+    preferredCurrency: "SAR",
+    bankName: null,
+    bankAccountName: null,
+    bankAccountNumber: null,
+  }));
+
+  const clientStmt = computeStatementData({
+    bookings: [unitBooking],
+    payments: [payInRow, payOutRow],
+    parties: mappedParties,
+    accounts: sampleAccounts,
+    filters: {
+      tab: "Client",
+      partyId: "11",
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-12-01",
+      dateTo: "2026-12-31",
+      transactionKind: "ALL",
+      showRunningBalance: true,
+      showTenorInfo: false,
+    },
+  });
+  assert.equal(clientStmt.summary.totalDebit, 10000);
+  assert.equal(clientStmt.summary.totalCredit, 4000);
+  assert.equal(clientStmt.summary.netBalance, 6000);
+  assert.equal(clientStmt.summary.totalAdminFeeIdr, 0);
+  assert.equal(clientStmt.summary.adminFeeCount, 0);
+  const stmtPayEntry = clientStmt.entries.find((e) => e.type === "PAYMENT");
+  assert.ok(stmtPayEntry);
+  assert.equal(stmtPayEntry.sourceAccountName, "BCA Agen Nusantara");
+  assert.equal(stmtPayEntry.destinationAccountName, "BSI Operasional");
+  assert.equal(stmtPayEntry.adminFeeBaseIdr, 0);
+
+  const vendorStmt = computeStatementData({
+    bookings: [unitBooking],
+    payments: [payInRow, payOutRow],
+    parties: mappedParties,
+    accounts: sampleAccounts,
+    filters: {
+      tab: "Vendor",
+      partyId: "22",
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-12-01",
+      dateTo: "2026-12-31",
+      transactionKind: "ALL",
+      showRunningBalance: true,
+      showTenorInfo: false,
+    },
+  });
+  assert.equal(vendorStmt.summary.totalDebit, 8000);
+  assert.equal(vendorStmt.summary.totalCredit, 3000);
+  assert.equal(vendorStmt.summary.netBalance, 5000);
+  // Strict Phase 4 isolation: Company-borne COA 5910 admin fees must NOT leak into Vendor statement
+  assert.equal(vendorStmt.summary.totalAdminFeeIdr, 0);
+  assert.equal(vendorStmt.summary.adminFeeCount, 0);
+  const vendorPayEntry = vendorStmt.entries.find((e) => e.type === "PAYMENT");
+  assert.ok(vendorPayEntry);
+  assert.equal(vendorPayEntry.adminFeeBaseIdr, 0);
+  assert.equal(vendorPayEntry.adminFeeAllocationAccountName, undefined);
+
+  const internalStmt = computeStatementData({
+    bookings: [unitBooking],
+    payments: [payInRow, payOutRow],
+    parties: mappedParties,
+    accounts: sampleAccounts,
+    filters: {
+      tab: "Internal",
+      partyId: "all",
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-12-01",
+      dateTo: "2026-12-31",
+      transactionKind: "ALL",
+      showRunningBalance: true,
+      showTenorInfo: false,
+    },
+  });
+  assert.equal(internalStmt.summary.totalAdminFeeIdr, 25000);
+  assert.equal(internalStmt.summary.adminFeeCount, 1);
+  const internalOutEntry = internalStmt.entries.find((e) => e.type === "PAYMENT" && e.documentNumber === "POUT-26-ADM1");
+  assert.ok(internalOutEntry);
+  assert.equal(internalOutEntry.adminFeeBaseIdr, 25000);
+  assert.match(internalOutEntry.adminFeeAllocationAccountName || "", /5910/);
+
+  // Live API integration test: POST /api/payments + /void + COA 5910 allocation + exact booking settlement
+  const baseUrl = "http://127.0.0.1:3000";
+  const wsBeforeRes = await fetch(`${baseUrl}/api/workspace`);
+  assert.equal(wsBeforeRes.status, 200);
+  const wsBefore = (await wsBeforeRes.json()) as {
+    parties: Array<{ id: number; kind: string; name: string }>;
+    accounts: Array<{ id: number; code: string; name: string; type: string; currency: string }>;
+    payments: Array<{
+      id: number;
+      accountId: number;
+      direction: string;
+      baseAmount: string;
+      adminFeeBaseAmount?: string | null;
+      adminFeeAllocationAccountId?: number | null;
+      approvalStatus?: string | null;
+    }>;
+  };
+
+  const client = wsBefore.parties.find((p) => p.kind === "client");
+  const vendor = wsBefore.parties.find((p) => p.kind === "vendor");
+  const assetAcc = wsBefore.accounts.find((a) => a.type === "ASSET" && a.currency === "IDR") || wsBefore.accounts.find((a) => a.type === "ASSET");
+  const adminExpenseAcc = resolveDefaultAdminAllocationAccount(wsBefore.accounts);
+  assert.ok(client && vendor && assetAcc && adminExpenseAcc, "Seeded client, vendor, ASSET account, and COA 5910 EXPENSE account required");
+
+  const getAssetCashDelta = (pays: typeof wsBefore.payments, accId: number) =>
+    pays
+      .filter((p) => p.accountId === accId)
+      .reduce((sum, p) => sum + computePaymentCashDeltaIdr(p), 0);
+
+  const getExpenseAllocatedTotal = (pays: typeof wsBefore.payments, expAccId: number) =>
+    pays
+      .filter((p) => (p.adminFeeAllocationAccountId ?? null) === expAccId)
+      .reduce((sum, p) => sum + computePaymentAdminFeeBaseIdr(p), 0);
+
+  const initialAssetCash = getAssetCashDelta(wsBefore.payments, assetAcc.id);
+  const initialExpenseTotal = getExpenseAllocatedTotal(wsBefore.payments, adminExpenseAcc.id);
+
+  let bookingId = 0;
+  try {
+    const createBkRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        description: "Admin Fee & Routing Integration Test",
+        clientId: client.id,
+        vendorId: vendor.id,
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        sellRate: 1000,
+        costRate: 800,
+        manualExchangeRate: 4500,
+        quantities: { rooms: 2, nights: 5 }, // Sell SAR 10,000, HPP SAR 8,000
+        invoiceDate: "2026-12-03",
+      }),
+    });
+    assert.equal(createBkRes.status, 201);
+    const createdBk = (await createBkRes.json()) as { booking: { id: number; sell: string; hpp: string } };
+    bookingId = createdBk.booking.id;
+
+    // 1. Record Pay In (Bank Transfer) with Rp 50,000 admin fee + explicit source/destination
+    const payInRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "in",
+        transactionDate: "2026-12-03",
+        bookingId,
+        partyId: client.id,
+        currency: "SAR",
+        amount: 4000,
+        actualRate: 4500,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        termin: 1,
+        description: "Termin 1 Agen + Adm",
+        sourceAccountName: "Mandiri PT Agen Travel",
+        destinationAccountId: assetAcc.id,
+        destinationAccountName: assetAcc.name,
+        adminFee: 50000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+      }),
+    });
+    assert.equal(payInRes.status, 201);
+    const payInJson = (await payInRes.json()) as {
+      payment: {
+        id: number;
+        amount: string;
+        baseAmount: string;
+        adminFee: string;
+        adminFeeBaseAmount: string;
+        adminFeeAllocationAccountId: number;
+        sourceAccountName: string;
+        destinationAccountId: number;
+        destinationAccountName: string;
+      };
+    };
+    assert.equal(Number(payInJson.payment.amount), 4000);
+    assert.equal(Number(payInJson.payment.baseAmount), 18000000);
+    assert.equal(Number(payInJson.payment.adminFee), 0);
+    assert.equal(Number(payInJson.payment.adminFeeBaseAmount), 0);
+    assert.equal(payInJson.payment.adminFeeAllocationAccountId, null);
+    assert.equal(payInJson.payment.sourceAccountName, "Mandiri PT Agen Travel");
+    assert.equal(payInJson.payment.destinationAccountId, assetAcc.id);
+
+    // 2. Record Pay Out (Bank Transfer) with Rp 25,000 admin fee + explicit source/destination
+    const payOutRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-03",
+        bookingId,
+        partyId: vendor.id,
+        currency: "SAR",
+        amount: 3000,
+        actualRate: 4500,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        termin: 1,
+        description: "Bayar Vendor Termin 1 + Adm",
+        sourceAccountId: assetAcc.id,
+        sourceAccountName: assetAcc.name,
+        destinationAccountName: "SNB Vendor Makkah",
+        adminFee: 25000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+      }),
+    });
+    assert.equal(payOutRes.status, 201);
+    const payOutJson = (await payOutRes.json()) as {
+      payment: {
+        id: number;
+        amount: string;
+        baseAmount: string;
+        adminFeeBaseAmount: string;
+        sourceAccountId: number;
+        destinationAccountName: string;
+      };
+    };
+    assert.equal(Number(payOutJson.payment.amount), 3000);
+    assert.equal(Number(payOutJson.payment.baseAmount), 13500000);
+    assert.equal(Number(payOutJson.payment.adminFeeBaseAmount), 25000);
+    assert.equal(payOutJson.payment.sourceAccountId, assetAcc.id);
+    assert.equal(payOutJson.payment.destinationAccountName, "SNB Vendor Makkah");
+
+    // 3. Verify workspace sync: booking bills unchanged, cash delta = +18M - 13.5M - 25k = +4,475,000, expense 5910 += 25,000
+    const wsMidRes = await fetch(`${baseUrl}/api/workspace`);
+    const wsMid = (await wsMidRes.json()) as typeof wsBefore & {
+      bookings: Array<typeof unitBooking & { id: number }>;
+      payments: Array<typeof payInRow & { id: number }>;
+    };
+    const storedBk = wsMid.bookings.find((b) => b.id === bookingId);
+    assert.ok(storedBk);
+    assert.equal(Number(storedBk.sell), 10000);
+    assert.equal(Number(storedBk.hpp), 8000);
+
+    const midInProg = computeBookingSideProgress(storedBk, wsMid.payments, "in");
+    const midOutProg = computeBookingSideProgress(storedBk, wsMid.payments, "out");
+    assert.equal(midInProg.paidOriginal, 4000);
+    assert.equal(midInProg.remainingOriginal, 6000);
+    assert.equal(midOutProg.paidOriginal, 3000);
+    assert.equal(midOutProg.remainingOriginal, 5000);
+
+    assert.equal(getAssetCashDelta(wsMid.payments, assetAcc.id), initialAssetCash + 4475000);
+    assert.equal(getExpenseAllocatedTotal(wsMid.payments, adminExpenseAcc.id), initialExpenseTotal + 25000);
+
+    // 4. Void Pay Out & Pay In -> REVERSAL rows must negate admin fees too, restoring cash & expense balances to exact baseline
+    const voidOut = await fetch(`${baseUrl}/api/payments/${payOutJson.payment.id}/void`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "Uji reversal admin fee out", correctionDate: "2026-12-03" }),
+    });
+    assert.equal(voidOut.status, 200);
+    const voidOutJson = (await voidOut.json()) as {
+      reversalPayment: { adminFee: string; adminFeeBaseAmount: string };
+    };
+    assert.equal(Number(voidOutJson.reversalPayment.adminFee), -25000);
+    assert.equal(Number(voidOutJson.reversalPayment.adminFeeBaseAmount), -25000);
+
+    const voidIn = await fetch(`${baseUrl}/api/payments/${payInJson.payment.id}/void`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "Uji reversal admin fee in", correctionDate: "2026-12-03" }),
+    });
+    assert.equal(voidIn.status, 200);
+
+    const wsFinal = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as typeof wsBefore;
+    assert.equal(getAssetCashDelta(wsFinal.payments, assetAcc.id), initialAssetCash);
+    assert.equal(getExpenseAllocatedTotal(wsFinal.payments, adminExpenseAcc.id), initialExpenseTotal);
+  } finally {
+    await cleanupTestGraph({ bookingIds: [bookingId] });
+  }
+});
+
+test("REMITTANCE-SAUDI-CASH-DELIVERY-01: Two-stage Saudi cash Riyal exchange & delivery workflow, minimum thresholds, payable auto-reduction, and void rollback", async () => {
+  const baseUrl = "http://127.0.0.1:3000";
+  const wsBeforeRes = await fetch(`${baseUrl}/api/workspace`);
+  assert.equal(wsBeforeRes.status, 200);
+  const wsBefore = (await wsBeforeRes.json()) as {
+    parties: Array<{
+      id: number;
+      kind: string;
+      name: string;
+      code: string;
+      status: string;
+      email: null;
+      phone: null;
+      address: null;
+      city: null;
+      country: null;
+      website: null;
+      taxNumber: null;
+      picName: null;
+      picRole: null;
+      picPhone: null;
+      picEmail: null;
+      billingAddress: null;
+      paymentTerms: number;
+      preferredCurrency: string;
+      bankName: null;
+      bankAccountName: null;
+      bankAccountNumber: null;
+    }>;
+    accounts: Array<{ id: number; code: string; name: string; type: string; currency: string; openingBalance: string }>;
+    remittances: Array<{
+      id: number;
+      code: string;
+      name: string;
+      status: string;
+      defaultRate: string;
+      minAdminFee?: string | null;
+      adminFeeCurrency?: string | null;
+      minExchangeAmountSar?: string | null;
+      bankName?: string | null;
+      bankAccountNumber?: string | null;
+    }>;
+    bookings: Array<{
+      id: number;
+      reference: string;
+      service: string;
+      description: string;
+      clientId: number;
+      vendorId: number;
+      currency: string;
+      clientCurrency: string;
+      vendorCurrency: string;
+      sell: string;
+      hpp: string;
+      invoiceDate: string;
+      status: string;
+      serviceDetails: string | null;
+    }>;
+    payments: Array<{
+      id: number;
+      number: string;
+      bookingId: number | null;
+      partyId: number | null;
+      accountId: number;
+      direction: string;
+      transactionDate: string;
+      description: string;
+      currency: string;
+      amount: string;
+      actualRate: string;
+      baseAmount: string;
+      originCurrency: string | null;
+      originRate: string | null;
+      originAmount: string | null;
+      method: string;
+      termin: number | null;
+      approvalStatus: string;
+      adminFee?: string | null;
+      adminFeeCurrency?: string | null;
+      adminFeeRate?: string | null;
+      adminFeeBaseAmount?: string | null;
+      adminFeeAllocationAccountId?: number | null;
+      sourceAccountId?: number | null;
+      sourceAccountName?: string | null;
+      destinationAccountId?: number | null;
+      destinationAccountName?: string | null;
+      notes: string | null;
+      attachmentName: string | null;
+    }>;
+    transfers: Array<{
+      id: number;
+      paymentId: number;
+      remittanceId: number;
+      status: string;
+      workflowStage?: string | null;
+      requestedSarAmount?: string | null;
+      exchangeRate?: string | null;
+      adminFeeBaseIdr?: string | null;
+      vendorBillingAddress?: string | null;
+      invoiceReference?: string | null;
+      recipientName?: string | null;
+    }>;
+  };
+
+  const client = wsBefore.parties.find((p) => p.kind === "client");
+  const vendor = wsBefore.parties.find((p) => p.kind === "vendor");
+  const assetAcc = wsBefore.accounts.find((a) => a.type === "ASSET" && a.currency === "IDR") || wsBefore.accounts.find((a) => a.type === "ASSET");
+  const adminExpenseAcc = resolveDefaultAdminAllocationAccount(wsBefore.accounts);
+  const asiaRemit = wsBefore.remittances.find((r) => r.status === "Active" && Number(r.minExchangeAmountSar || 0) >= 500)
+    || wsBefore.remittances.find((r) => r.status === "Active");
+  assert.ok(client && vendor && assetAcc && adminExpenseAcc && asiaRemit, "Seeded client, vendor, ASSET account, COA 5910, and active Remittance required");
+
+  const minSar = Math.max(0, Number(asiaRemit.minExchangeAmountSar || 0));
+  const minAdmBase = Math.max(0, Number(asiaRemit.minAdminFee || 0));
+  assert.ok(minSar >= 500, "Seeded RM-001 should enforce minExchangeAmountSar >= 500");
+  assert.ok(minAdmBase >= 75000, "Seeded Remittance should enforce minAdminFee");
+
+  const getAssetCashDelta = (pays: typeof wsBefore.payments, accId: number) =>
+    pays.filter((p) => p.accountId === accId).reduce((sum, p) => sum + computePaymentCashDeltaIdr(p), 0);
+  const getExpenseAllocatedTotal = (pays: typeof wsBefore.payments, expAccId: number) =>
+    pays.filter((p) => (p.adminFeeAllocationAccountId ?? null) === expAccId).reduce((sum, p) => sum + computePaymentAdminFeeBaseIdr(p), 0);
+
+  let bookingId = 0;
+  let savedDocId = 0;
+  try {
+    // Create test booking (Sell SAR 10,000, HPP SAR 4,000)
+    const createBkRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        description: "Saudi Cash Riyal Delivery Test Hotel",
+        clientId: client.id,
+        vendorId: vendor.id,
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        sellRate: 1000,
+        costRate: 400,
+        manualExchangeRate: 4650,
+        quantities: { rooms: 2, nights: 5 },
+        invoiceDate: "2026-12-03",
+      }),
+    });
+    assert.equal(createBkRes.status, 201);
+    const createdBk = (await createBkRes.json()) as { booking: { id: number; reference: string } };
+    bookingId = createdBk.booking.id;
+
+    // Save a Confirmation Letter / Invoice document so we verify auto-sync on delivery confirmation
+    const docRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bookingId,
+        partyId: client.id,
+        documentType: "INVOICE",
+        title: `Invoice · ${createdBk.booking.reference}`,
+        issueDate: "2026-12-03",
+        description: "Saudi Cash Test Invoice",
+        invoiceData: JSON.stringify({
+          currency: "SAR",
+          amountForeign: 10000,
+          exchangeRate: 4650,
+          paidAmountForeign: 0,
+        }),
+      }),
+    });
+    assert.equal(docRes.status, 201);
+    const docJson = (await docRes.json()) as { document: { id: number } };
+    savedDocId = docJson.document.id;
+
+    // Client Pay In SAR 5,000 so vendor payout guard allows payouts up to HPP SAR 4,000
+    const payInRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "in",
+        transactionDate: "2026-12-03",
+        bookingId,
+        partyId: client.id,
+        currency: "SAR",
+        amount: 5000,
+        actualRate: 4650,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        termin: 1,
+        description: "Client deposit for Saudi cash riyal flow",
+      }),
+    });
+    assert.equal(payInRes.status, 201);
+
+    const wsPreRemit = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as typeof wsBefore;
+    const baselineAssetCash = getAssetCashDelta(wsPreRemit.payments, assetAcc.id);
+    const baselineExpenseTotal = getExpenseAllocatedTotal(wsPreRemit.payments, adminExpenseAcc.id);
+
+    // 1a. Reject below minExchangeAmountSar
+    const lowSarRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-03",
+        bookingId,
+        partyId: vendor.id,
+        currency: "SAR",
+        amount: 300,
+        actualRate: 4650,
+        method: "Remittance",
+        remittanceId: asiaRemit.id,
+        remittanceWorkflowMode: "REQUEST_CASH_DELIVERY",
+        accountId: assetAcc.id,
+        termin: 1,
+        description: "Below min SAR check",
+        adminFee: 150000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+      }),
+    });
+    assert.equal(lowSarRes.status, 400);
+
+    // 1b. Reject below minAdminFee
+    const lowAdmRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-03",
+        bookingId,
+        partyId: vendor.id,
+        currency: "SAR",
+        amount: 800,
+        actualRate: 4650,
+        method: "Remittance",
+        remittanceId: asiaRemit.id,
+        remittanceWorkflowMode: "REQUEST_CASH_DELIVERY",
+        accountId: assetAcc.id,
+        termin: 1,
+        description: "Below min Admin Fee check",
+        adminFee: 50000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+      }),
+    });
+    assert.equal(lowAdmRes.status, 400);
+
+    // 2. Direct Remittance Cash Riyal Pay Out: SAR 800 @ 4650 + Admin Rp 120,000 -> auto-settled immediately to SENT_TO_VENDOR + SUCCESS/DELIVERED_TO_VENDOR
+    const reqRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-03",
+        bookingId,
+        partyId: vendor.id,
+        currency: "SAR",
+        amount: 800,
+        actualRate: 4650,
+        method: "Remittance",
+        remittanceId: asiaRemit.id,
+        accountId: assetAcc.id,
+        sourceAccountId: assetAcc.id,
+        termin: 1,
+        description: "Req penukaran & antar cash Riyal Makkah",
+        vendorBillingAddress: "Jarwal Tower Makkah, Saudi Arabia · PIC Finance +96650111222",
+        invoiceReference: "INV-SAUDI-001",
+        deliveryNote: "Antar cash Riyal SAR 800 ke vendor hotel",
+        adminFee: 120000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+      }),
+    });
+    assert.equal(reqRes.status, 201);
+    const reqJson = (await reqRes.json()) as {
+      payment: { id: number; approvalStatus: string; destinationAccountName: string; baseAmount: string; adminFeeBaseAmount: string };
+      transfer: {
+        id: number;
+        status: string;
+        workflowStage: string;
+        requestedSarAmount: string;
+        adminFeeBaseIdr: string;
+        vendorBillingAddress: string;
+        invoiceReference: string;
+        deliveryNote: string;
+        confirmedDate: string | null;
+      };
+    };
+    assert.equal(reqJson.payment.approvalStatus, "SENT_TO_VENDOR");
+    assert.match(reqJson.payment.destinationAccountName, new RegExp(asiaRemit.name.split(" ")[0], "i"));
+    assert.equal(Number(reqJson.payment.baseAmount), 3720000);
+    assert.equal(Number(reqJson.payment.adminFeeBaseAmount), 120000);
+    assert.equal(reqJson.transfer.status, "SUCCESS");
+    assert.equal(reqJson.transfer.workflowStage, "DELIVERED_TO_VENDOR");
+    assert.equal(reqJson.transfer.confirmedDate, "2026-12-03");
+    assert.equal(Number(reqJson.transfer.requestedSarAmount), 800);
+    assert.equal(Number(reqJson.transfer.adminFeeBaseIdr), 120000);
+    assert.equal(reqJson.transfer.vendorBillingAddress, "Jarwal Tower Makkah, Saudi Arabia · PIC Finance +96650111222");
+    assert.equal(reqJson.transfer.invoiceReference, "INV-SAUDI-001");
+
+    // Auto-sync checks: Company Cash, COA 5910, and Vendor Payable all update immediately without manual status buttons
+    const wsDelivered = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as typeof wsBefore;
+    assert.equal(getAssetCashDelta(wsDelivered.payments, assetAcc.id), baselineAssetCash - 3840000); // -(3,720,000 + 120,000)
+    assert.equal(getExpenseAllocatedTotal(wsDelivered.payments, adminExpenseAcc.id), baselineExpenseTotal + 120000);
+
+    const bkDelivered = wsDelivered.bookings.find((b) => b.id === bookingId);
+    assert.ok(bkDelivered);
+    assert.equal(Number(bkDelivered.sell), 10000);
+    assert.equal(Number(bkDelivered.hpp), 4000);
+
+    const deliveredOutProg = computeBookingSideProgress(bkDelivered, wsDelivered.payments, "out");
+    assert.equal(deliveredOutProg.paidOriginal, 800, "Vendor payable must drop immediately by SAR 800 upon Remittance Pay Out");
+    assert.equal(deliveredOutProg.remainingOriginal, 3200);
+
+    const vendorStmtDelivered = computeStatementData({
+      bookings: [bkDelivered],
+      payments: wsDelivered.payments.filter((p) => p.bookingId === bookingId).map((p) => ({ ...p, partyId: p.partyId ?? 0 })),
+      parties: wsDelivered.parties,
+      accounts: wsDelivered.accounts,
+      filters: {
+        tab: "Vendor",
+        partyId: String(vendor.id),
+        serviceKey: "ALL",
+        bookingId: String(bookingId),
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "2026-12-01",
+        dateTo: "2026-12-31",
+        transactionKind: "ALL",
+        showRunningBalance: true,
+        showTenorInfo: false,
+      },
+    });
+    assert.equal(vendorStmtDelivered.summary.totalCredit, 800);
+    assert.equal(vendorStmtDelivered.summary.netBalance, 3200);
+    // Phase 4 strict isolation: Company-borne remittance admin fee (COA 5910) must not leak to Vendor statement
+    assert.equal(vendorStmtDelivered.summary.totalAdminFeeIdr, 0);
+
+    const internalStmtDelivered = computeStatementData({
+      bookings: [bkDelivered],
+      payments: wsDelivered.payments.filter((p) => p.bookingId === bookingId).map((p) => ({ ...p, partyId: p.partyId ?? 0 })),
+      parties: wsDelivered.parties,
+      accounts: wsDelivered.accounts,
+      filters: {
+        tab: "Internal",
+        partyId: "all",
+        serviceKey: "ALL",
+        bookingId: String(bookingId),
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "2026-12-01",
+        dateTo: "2026-12-31",
+        transactionKind: "ALL",
+        showRunningBalance: true,
+        showTenorInfo: false,
+      },
+    });
+    assert.equal(internalStmtDelivered.summary.totalAdminFeeIdr, 120000);
+
+    // Double-spend / HPP cap protection: 800 + 3500 = 4300 > 4000 HPP must be blocked
+    const overHppRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-03",
+        bookingId,
+        partyId: vendor.id,
+        currency: "SAR",
+        amount: 3500,
+        actualRate: 4650,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        termin: 2,
+        description: "Over HPP check after 800 SAR remittance",
+      }),
+    });
+    assert.equal(overHppRes.status, 400);
+
+    const syncedDocRes = await fetch(`${baseUrl}/api/documents/${savedDocId}`);
+    assert.equal(syncedDocRes.status, 200);
+    const syncedDocJson = (await syncedDocRes.json()) as { document: { invoiceData: string } };
+    const syncedInv = JSON.parse(syncedDocJson.document.invoiceData) as { amountForeign?: number; total?: number };
+    assert.equal(syncedInv.amountForeign ?? syncedInv.total, 10000, "Admin fee must not inflate Invoice bill");
+
+    // 3. Voiding a settled Remittance Pay Out restores Asset Cash, COA 5910, Vendor Payable, and marks transfer FAILED/CANCELLED
+    const cashAfterFirstDelivery = getAssetCashDelta(wsDelivered.payments, assetAcc.id);
+    const expenseAfterFirstDelivery = getExpenseAllocatedTotal(wsDelivered.payments, adminExpenseAcc.id);
+
+    const req2Res = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-03",
+        bookingId,
+        partyId: vendor.id,
+        currency: "SAR",
+        amount: 600,
+        actualRate: 4650,
+        method: "Remittance",
+        remittanceId: asiaRemit.id,
+        accountId: assetAcc.id,
+        termin: 2,
+        description: "Second Saudi cash payout to be voided",
+        adminFee: 100000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+      }),
+    });
+    assert.equal(req2Res.status, 201);
+    const req2Json = (await req2Res.json()) as { payment: { id: number; approvalStatus: string }; transfer: { id: number; status: string } };
+    assert.equal(req2Json.payment.approvalStatus, "SENT_TO_VENDOR");
+    assert.equal(req2Json.transfer.status, "SUCCESS");
+
+    const voidReq2Res = await fetch(`${baseUrl}/api/payments/${req2Json.payment.id}/void`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "Batalkan cash riyal kedua", correctionDate: "2026-12-03" }),
+    });
+    assert.equal(voidReq2Res.status, 200);
+
+    const wsAfterVoid = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as typeof wsBefore;
+    assert.equal(getAssetCashDelta(wsAfterVoid.payments, assetAcc.id), cashAfterFirstDelivery);
+    assert.equal(getExpenseAllocatedTotal(wsAfterVoid.payments, adminExpenseAcc.id), expenseAfterFirstDelivery);
+    const cancelledTransfer = wsAfterVoid.transfers.find((t) => t.id === req2Json.transfer.id);
+    assert.ok(cancelledTransfer);
+    assert.equal(cancelledTransfer.status, "FAILED");
+    assert.equal(cancelledTransfer.workflowStage, "CANCELLED");
+
+    const bkFinal = wsAfterVoid.bookings.find((b) => b.id === bookingId);
+    assert.ok(bkFinal);
+    const finalOutProg = computeBookingSideProgress(bkFinal, wsAfterVoid.payments, "out");
+    assert.equal(finalOutProg.paidOriginal, 800);
+    assert.equal(finalOutProg.remainingOriginal, 3200);
+  } finally {
+    await cleanupTestGraph({ bookingIds: [bookingId], documentIds: [savedDocId] });
+  }
+});
+
+test("MC-01: computeStatementData tracks per-currency origin balances, multi-currency totalsByCurrency, cashFlowByCurrency, and internalTotalsByCurrency", () => {
+  const parties = [
+    { id: 101, name: "Agent Al-Fajr", kind: "client", code: "AG-101", status: "Active", email: null, phone: null, address: null, city: null, country: null, website: null, taxNumber: null, picName: null, picRole: null, picPhone: null, picEmail: null, billingAddress: null, paymentTerms: 14, preferredCurrency: "SAR", bankName: null, bankAccountName: null, bankAccountNumber: null },
+    { id: 201, name: "Vendor Makkah", kind: "vendor", code: "VN-201", status: "Active", email: null, phone: null, address: null, city: null, country: null, website: null, taxNumber: null, picName: null, picRole: null, picPhone: null, picEmail: null, billingAddress: null, paymentTerms: 14, preferredCurrency: "SAR", bankName: null, bankAccountName: null, bankAccountNumber: null },
+  ];
+  const accounts = [
+    { id: 1, code: "1101", name: "Bank Mandiri IDR", type: "ASSET", currency: "IDR" },
+    { id: 2, code: "1102", name: "Bank Riyal SAR", type: "ASSET", currency: "SAR" },
+    { id: 3, code: "5910", name: "Biaya Admin Transfer Bank", type: "EXPENSE", currency: "IDR" },
+  ];
+  const bookings = [
+    {
+      id: 901,
+      reference: "BK-MC-SAR",
+      service: "Hotel",
+      description: "Hotel Makkah Multi-Currency",
+      clientId: 101,
+      vendorId: 201,
+      currency: "SAR",
+      clientCurrency: "SAR",
+      vendorCurrency: "SAR",
+      sell: "1000",
+      hpp: "700",
+      serviceDetails: JSON.stringify({ manualExchangeRate: 4650, vendorExchangeRate: 4650 }),
+      invoiceDate: "2026-12-01",
+      status: "Active",
+    },
+    {
+      id: 902,
+      reference: "BK-MC-USD",
+      service: "Visa",
+      description: "Visa Umrah USD",
+      clientId: 101,
+      vendorId: 201,
+      currency: "USD",
+      clientCurrency: "USD",
+      vendorCurrency: "USD",
+      sell: "500",
+      hpp: "350",
+      serviceDetails: JSON.stringify({ manualExchangeRate: 16200, vendorExchangeRate: 16200 }),
+      invoiceDate: "2026-12-02",
+      status: "Active",
+    },
+  ];
+  // Pay In for SAR booking in flexible currencies:
+  // 1) USD 100 @ 16200 = IDR 1,620,000; originRate SAR 4650 -> ~348.39 SAR equivalent
+  // 2) IDR 1,400,000 @ 1 = IDR 1,400,000; originRate SAR 4700 -> ~297.87 SAR equivalent
+  // Total paid SAR eq = 646.26 SAR, remaining = 353.74 SAR
+  // Pay In for USD booking in IDR: IDR 3,240,000 @ 1; originRate USD 16200 -> 200 USD equivalent, remaining = 300 USD
+  const payments = [
+    {
+      id: 7001,
+      number: "PAY-MC-01",
+      direction: "in",
+      transactionDate: "2026-12-03",
+      partyId: 101,
+      bookingId: 901,
+      description: "Flexible Pay In USD for SAR booking",
+      currency: "USD",
+      amount: "100",
+      actualRate: "16200",
+      baseAmount: "1620000",
+      originCurrency: "SAR",
+      originRate: "4650",
+      originAmount: null,
+      method: "Bank Transfer",
+      accountId: 1,
+      termin: 1,
+      approvalStatus: "APPROVED",
+      notes: null,
+      attachmentName: null,
+    },
+    {
+      id: 7002,
+      number: "PAY-MC-02",
+      direction: "in",
+      transactionDate: "2026-12-04",
+      partyId: 101,
+      bookingId: 901,
+      description: "Flexible Pay In IDR for SAR booking",
+      currency: "IDR",
+      amount: "1400000",
+      actualRate: "1",
+      baseAmount: "1400000",
+      originCurrency: "SAR",
+      originRate: "4700",
+      originAmount: null,
+      method: "Bank Transfer",
+      accountId: 1,
+      termin: 2,
+      approvalStatus: "APPROVED",
+      notes: null,
+      attachmentName: null,
+    },
+    {
+      id: 7003,
+      number: "PAY-MC-03",
+      direction: "in",
+      transactionDate: "2026-12-04",
+      partyId: 101,
+      bookingId: 902,
+      description: "Flexible Pay In IDR for USD booking",
+      currency: "IDR",
+      amount: "3240000",
+      actualRate: "1",
+      baseAmount: "3240000",
+      originCurrency: "USD",
+      originRate: "16200",
+      originAmount: null,
+      method: "Bank Transfer",
+      accountId: 1,
+      termin: 1,
+      approvalStatus: "APPROVED",
+      notes: null,
+      attachmentName: null,
+    },
+    {
+      id: 7004,
+      number: "PAY-MC-04",
+      direction: "out",
+      transactionDate: "2026-12-04",
+      partyId: 201,
+      bookingId: 901,
+      description: "Vendor payout SAR with Admin Fee IDR",
+      currency: "SAR",
+      amount: "400",
+      actualRate: "4650",
+      baseAmount: "1860000",
+      originCurrency: "SAR",
+      originRate: "4650",
+      originAmount: "400",
+      method: "Bank Transfer",
+      accountId: 2,
+      adminFee: "25000",
+      adminFeeCurrency: "IDR",
+      adminFeeRate: "1",
+      adminFeeBaseAmount: "25000",
+      adminFeeAllocationAccountId: 3,
+      termin: 1,
+      approvalStatus: "SENT_TO_VENDOR",
+      notes: null,
+      attachmentName: null,
+    },
+  ];
+
+  // Verify flexible Pay In conversion & progress on SAR booking
+  const sarInProgress = computeBookingSideProgress(bookings[0], payments, "in");
+  assert.equal(sarInProgress.originCurrency, "SAR");
+  assert.equal(sarInProgress.totalBill, 1000);
+  assert.equal(sarInProgress.paidOriginal, 646.26);
+  assert.equal(sarInProgress.remainingOriginal, 353.74);
+  assert.equal(sarInProgress.paidIdr, 3020000);
+
+  const sarAvgRate = computeBookingAverageTransactionRate(bookings[0], payments, "in");
+  assert.equal(sarAvgRate.transactionCount, 2);
+  assert.deepEqual(sarAvgRate.rates, [4650, 4700]);
+  assert.equal(sarAvgRate.averageRate, 4675);
+
+  const sarTenorSummary = computeActualCashTenorSummary(bookings[0], payments, "in");
+  assert.equal(sarTenorSummary.entries.length, 2);
+  assert.equal(sarTenorSummary.entries[0].paymentCurrency, "USD");
+  assert.equal(sarTenorSummary.entries[0].prevailingRate, 16200);
+  assert.equal(sarTenorSummary.entries[0].realizedOriginAmount, 348.39);
+  assert.equal(sarTenorSummary.entries[0].remainingAfterOrigin, 651.61);
+  assert.equal(sarTenorSummary.entries[1].paymentCurrency, "IDR");
+  assert.equal(sarTenorSummary.entries[1].realizedOriginAmount, 297.87);
+  assert.equal(sarTenorSummary.entries[1].remainingAfterOrigin, 353.74);
+
+  // Client Statement (ALL) -> multi-currency breakdown + chronological originRemainingAfter
+  const clientAll = computeStatementData({
+    bookings,
+    payments,
+    parties,
+    accounts,
+    filters: {
+      tab: "Client",
+      partyId: "all",
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-12-01",
+      dateTo: "2026-12-31",
+      transactionKind: "ALL",
+      showRunningBalance: true,
+      showTenorInfo: true,
+    },
+  });
+
+  assert.equal(clientAll.summary.hasMixedCurrencies, true);
+  assert.equal(clientAll.summary.primaryCurrency, "IDR");
+  const sarBreakdown = clientAll.summary.totalsByCurrency?.find((c) => c.currency === "SAR");
+  const usdBreakdown = clientAll.summary.totalsByCurrency?.find((c) => c.currency === "USD");
+  assert.ok(sarBreakdown && usdBreakdown);
+  assert.equal(sarBreakdown.totalDebit, 1000);
+  assert.equal(sarBreakdown.totalCredit, 646.26);
+  assert.equal(sarBreakdown.netBalance, 353.74);
+  assert.equal(usdBreakdown.totalDebit, 500);
+  assert.equal(usdBreakdown.totalCredit, 200);
+  assert.equal(usdBreakdown.netBalance, 300);
+
+  const cfUsd = clientAll.summary.cashFlowByCurrency?.find((c) => c.currency === "USD");
+  const cfIdr = clientAll.summary.cashFlowByCurrency?.find((c) => c.currency === "IDR");
+  assert.ok(cfUsd && cfIdr);
+  assert.equal(cfUsd.cashIn, 100);
+  assert.equal(cfIdr.cashIn, 4640000);
+
+  const pay1Row = clientAll.entries.find((r) => r.documentNumber === "PAY-MC-01");
+  const pay2Row = clientAll.entries.find((r) => r.documentNumber === "PAY-MC-02");
+  const pay3Row = clientAll.entries.find((r) => r.documentNumber === "PAY-MC-03");
+  assert.equal(pay1Row?.originTotalBill, 1000);
+  assert.equal(pay1Row?.originRemainingAfter, 651.61);
+  assert.equal(pay2Row?.originRemainingAfter, 353.74);
+  assert.equal(pay3Row?.originTotalBill, 500);
+  assert.equal(pay3Row?.originRemainingAfter, 300);
+
+  // PAYMENT_ONLY filter preserves chronological originTotalBill & originRemainingAfter even when BOOKING rows are hidden
+  const clientPayOnly = computeStatementData({
+    bookings,
+    payments,
+    parties,
+    accounts,
+    filters: {
+      tab: "Client",
+      partyId: "all",
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-12-01",
+      dateTo: "2026-12-31",
+      transactionKind: "PAYMENT_ONLY",
+      showRunningBalance: true,
+    },
+  });
+  const payOnly2 = clientPayOnly.entries.find((r) => r.documentNumber === "PAY-MC-02");
+  assert.equal(payOnly2?.originTotalBill, 1000);
+  assert.equal(payOnly2?.originRemainingAfter, 353.74);
+
+  // Internal Statement -> internalTotalsByCurrency & Pay Out Biaya Admin IDR
+  const internalStmt = computeStatementData({
+    bookings,
+    payments,
+    parties,
+    accounts,
+    filters: {
+      tab: "Internal",
+      partyId: "all",
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-12-01",
+      dateTo: "2026-12-31",
+      transactionKind: "ALL",
+    },
+  });
+  const intSar = internalStmt.summary.internalTotalsByCurrency?.find((c) => c.currency === "SAR");
+  const intUsd = internalStmt.summary.internalTotalsByCurrency?.find((c) => c.currency === "USD");
+  assert.ok(intSar && intUsd);
+  assert.equal(intSar.sell, 1000);
+  assert.equal(intSar.hpp, 700);
+  assert.equal(intSar.cashIn, 646.26);
+  assert.equal(intSar.cashOut, 400);
+  assert.equal(intSar.receivable, 353.74);
+  assert.equal(intSar.payable, 300);
+  assert.equal(intSar.grossProfit, 300);
+  assert.equal(intUsd.sell, 500);
+  assert.equal(intUsd.hpp, 350);
+  assert.equal(intUsd.receivable, 300);
+  assert.equal(intUsd.payable, 350);
+  assert.equal(internalStmt.summary.totalAdminFeeIdr, 25000);
+
+  // Formula-injection safety on spreadsheet exports
+  assert.equal(sanitizeSpreadsheetCell("=SUM(A1:A2)").raw, "'=SUM(A1:A2)");
+  const xml = buildExcelXmlContent({
+    filename: "multi-kurs",
+    sheetName: "MultiKurs",
+    headers: ["Ref", "Note"],
+    rows: [["BK-MC-SAR", "+1234"]],
+  });
+  assert.match(xml, /&apos;\+1234/);
+});
+
+test("MC-02: Live API flexible Pay In currency (USD and IDR on SAR booking) records prevailing rate, converts to origin SAR balance, and auto-syncs statements", async () => {
+  const baseUrl = "http://127.0.0.1:3000";
+  const wsBefore = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as {
+    parties: Array<{ id: number; kind: string; name: string }>;
+    accounts: Array<{ id: number; type: string; currency: string; name: string }>;
+  };
+  const client = wsBefore.parties.find((p) => p.kind === "client");
+  const vendor = wsBefore.parties.find((p) => p.kind === "vendor");
+  const idrAcc = wsBefore.accounts.find((a) => a.type === "ASSET" && a.currency === "IDR") || wsBefore.accounts.find((a) => a.type === "ASSET");
+  assert.ok(client && vendor && idrAcc);
+
+  let bookingId = 0;
+  try {
+    const bkRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        description: "Multi-Currency Flexible Pay In Test",
+        clientId: client.id,
+        vendorId: vendor.id,
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        sellRate: 1000,
+        costRate: 700,
+        manualExchangeRate: 4650,
+        quantities: { rooms: 1, nights: 1 },
+        invoiceDate: "2026-12-04",
+      }),
+    });
+    assert.equal(bkRes.status, 201);
+    const bkJson = (await bkRes.json()) as { booking: { id: number; reference: string } };
+    bookingId = bkJson.booking.id;
+
+    // Flexible Pay In #1: USD 100 @ 16200 against SAR booking (originRate = 4650)
+    const payUsdRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "in",
+        transactionDate: "2026-12-04",
+        bookingId,
+        partyId: client.id,
+        currency: "USD",
+        amount: 100,
+        actualRate: 16200,
+        originRate: 4650,
+        method: "Bank Transfer",
+        accountId: idrAcc.id,
+        termin: 1,
+        description: "Pay In USD untuk tagihan SAR",
+      }),
+    });
+    assert.equal(payUsdRes.status, 201);
+    const payUsdJson = (await payUsdRes.json()) as {
+      payment: { currency: string; originCurrency: string; originRate: string; originAmount: string; baseAmount: string };
+    };
+    assert.equal(payUsdJson.payment.currency, "USD");
+    assert.equal(payUsdJson.payment.originCurrency, "SAR");
+    assert.equal(Number(payUsdJson.payment.originRate), 4650);
+    assert.equal(Number(payUsdJson.payment.baseAmount), 1620000);
+    assert.equal(Number(payUsdJson.payment.originAmount), 348.39);
+
+    // Flexible Pay In #2: IDR 1,410,000 @ 1 against SAR booking (originRate = 4700 -> 300.00 SAR)
+    const payIdrRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "in",
+        transactionDate: "2026-12-04",
+        bookingId,
+        partyId: client.id,
+        currency: "IDR",
+        amount: 1410000,
+        actualRate: 1,
+        originRate: 4700,
+        method: "Bank Transfer",
+        accountId: idrAcc.id,
+        termin: 2,
+        description: "Pay In IDR untuk tagihan SAR",
+      }),
+    });
+    assert.equal(payIdrRes.status, 201);
+
+    const wsAfter = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as {
+      bookings: Array<{ id: number; reference: string; service: string; description: string; clientId: number; vendorId: number; currency: string; clientCurrency: string; vendorCurrency: string; sell: string; hpp: string; serviceDetails: string | null; invoiceDate: string; status: string }>;
+      payments: Array<{ id: number; number: string; bookingId: number | null; partyId: number | null; accountId: number; direction: string; transactionDate: string; description: string; currency: string; amount: string; actualRate: string; baseAmount: string; originCurrency: string | null; originRate: string | null; originAmount: string | null; method: string; termin: number | null; approvalStatus: string; notes: string | null; attachmentName: string | null }>;
+      parties: typeof wsBefore.parties;
+      accounts: typeof wsBefore.accounts;
+    };
+    const bkAfter = wsAfter.bookings.find((b) => b.id === bookingId);
+    assert.ok(bkAfter);
+    const prog = computeBookingSideProgress(bkAfter, wsAfter.payments, "in");
+    assert.equal(prog.originCurrency, "SAR");
+    assert.equal(prog.totalBill, 1000);
+    assert.equal(prog.paidOriginal, 648.39);
+    assert.equal(prog.remainingOriginal, 351.61);
+
+    const avgRate = computeBookingAverageTransactionRate(bkAfter, wsAfter.payments, "in");
+    assert.equal(avgRate.transactionCount, 2);
+    assert.equal(avgRate.averageRate, 4675);
+
+    const stmt = computeStatementData({
+      bookings: [bkAfter],
+      payments: wsAfter.payments.filter((p) => p.bookingId === bookingId).map((p) => ({ ...p, partyId: p.partyId ?? 0 })),
+      parties: wsAfter.parties as never[],
+      accounts: wsAfter.accounts,
+      filters: {
+        tab: "Client",
+        partyId: String(client.id),
+        serviceKey: "ALL",
+        bookingId: String(bookingId),
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "2026-12-01",
+        dateTo: "2026-12-31",
+        transactionKind: "ALL",
+        showRunningBalance: true,
+        showTenorInfo: true,
+      },
+    });
+    const sarTotal = stmt.summary.totalsByCurrency?.find((c) => c.currency === "SAR");
+    assert.ok(sarTotal);
+    assert.equal(sarTotal.totalDebit, 1000);
+    assert.equal(sarTotal.totalCredit, 648.39);
+    assert.equal(sarTotal.netBalance, 351.61);
+    const cfUsd = stmt.summary.cashFlowByCurrency?.find((c) => c.currency === "USD");
+    const cfIdr = stmt.summary.cashFlowByCurrency?.find((c) => c.currency === "IDR");
+    assert.equal(cfUsd?.cashIn, 100);
+    assert.equal(cfIdr?.cashIn, 1410000);
+  } finally {
+    await cleanupTestGraph({ bookingIds: [bookingId] });
+  }
+});
+
+test("ADMIN-FEE-CHECKBOX-NOTE-SYNC-01: Booking/Payment standalone admin fees, paired Pay In slips, and inline PATCH admin-fee checkbox+note sync", async () => {
+  // Pure helper unit assertions
+  assert.equal(upsertAdminFeeNoteTag("Memo umum", "Admin transfer BI-Fast"), "Memo umum [ADMIN_FEE_NOTE:Admin transfer BI-Fast]");
+  assert.equal(
+    extractPaymentAdminFeeNote("Memo umum [ADMIN_FEE_NOTE:Admin transfer BI-Fast] [BOOKING_ADMIN_FEE|REF:BK-999]"),
+    "Admin transfer BI-Fast"
+  );
+  assert.equal(
+    upsertAdminFeeNoteTag("Memo umum [ADMIN_FEE_NOTE:Lama]", ""),
+    "Memo umum"
+  );
+  assert.equal(
+    isAdminFeeLinkedToBookingRef(
+      { number: "POUT-ADM-2026-001", method: "Bank Transfer", notes: "[BOOKING_ADMIN_FEE|REF:BK-TEST-99]" },
+      "BK-TEST-99"
+    ),
+    true
+  );
+
+  const baseUrl = "http://127.0.0.1:3000";
+  const wsBeforeRes = await fetch(`${baseUrl}/api/workspace`);
+  assert.equal(wsBeforeRes.status, 200);
+  const wsBefore = (await wsBeforeRes.json()) as {
+    parties: Array<{ id: number; kind: string; name: string }>;
+    accounts: Array<{ id: number; code: string; name: string; type: string; currency: string; openingBalance: string }>;
+    payments: Array<{
+      id: number;
+      number: string;
+      accountId: number;
+      direction: string;
+      method: string;
+      baseAmount: string;
+      adminFeeBaseAmount?: string | null;
+      adminFeeAllocationAccountId?: number | null;
+      approvalStatus?: string | null;
+      notes?: string | null;
+      bookingId?: number | null;
+      partyId?: number | null;
+      amount?: string;
+      actualRate?: string;
+      currency?: string;
+      transactionDate?: string;
+      description?: string;
+      termin?: number | null;
+      attachmentName?: string | null;
+    }>;
+  };
+  const client = wsBefore.parties.find((p) => p.kind === "client" || p.kind === "both");
+  const vendor = wsBefore.parties.find((p) => p.kind === "vendor" || p.kind === "both");
+  const assetAcc = wsBefore.accounts.find((a) => a.type === "ASSET" && a.currency === "IDR") || wsBefore.accounts.find((a) => a.type === "ASSET");
+  const adminExpenseAcc = resolveDefaultAdminAllocationAccount(wsBefore.accounts);
+  assert.ok(client && vendor && assetAcc && adminExpenseAcc);
+
+  const getAssetCashDelta = (pays: typeof wsBefore.payments, accId: number) =>
+    pays
+      .filter((p) => p.accountId === accId)
+      .reduce((sum, p) => sum + computePaymentCashDeltaIdr(p), 0);
+
+  const getExpenseAllocatedTotal = (pays: typeof wsBefore.payments, expAccId: number) =>
+    pays
+      .filter((p) => (p.adminFeeAllocationAccountId ?? null) === expAccId && !isPaymentVoidedOrReversal(p))
+      .reduce(
+        (sum, p) =>
+          sum + (isRemittanceAdminFeePayment(p) ? Number(p.baseAmount || 0) : computePaymentAdminFeeBaseIdr(p)),
+        0
+      );
+
+  const initialAssetCash = getAssetCashDelta(wsBefore.payments, assetAcc.id);
+  const initialExpenseTotal = getExpenseAllocatedTotal(wsBefore.payments, adminExpenseAcc.id);
+
+  let bookingId = 0;
+  let bookingRef = "";
+  const createdPaymentIds: number[] = [];
+
+  try {
+    // 1. Create booking (Sell SAR 2,000, HPP SAR 1,500)
+    const createBkRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        description: "Biaya Admin Sync Regression",
+        clientId: client.id,
+        vendorId: vendor.id,
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        sellRate: 1000,
+        costRate: 750,
+        manualExchangeRate: 4500,
+        quantities: { rooms: 1, nights: 2 },
+        invoiceDate: "2026-12-04",
+      }),
+    });
+    assert.equal(createBkRes.status, 201);
+    const createdBk = (await createBkRes.json()) as { booking: { id: number; reference: string } };
+    bookingId = createdBk.booking.id;
+    bookingRef = createdBk.booking.reference;
+
+    // 2. Standalone Booking Admin Fee (Bank Transfer, linked to booking ref, IDR 35,000)
+    const bookingAdmRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        adminFeeMode: "BOOKING_ADMIN_FEE",
+        bookingId,
+        partyId: vendor.id,
+        accountId: assetAcc.id,
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+        method: "Bank Transfer",
+        currency: "IDR",
+        amount: 35000,
+        actualRate: 1,
+        transactionDate: "2026-12-04",
+        description: `Biaya Admin Booking ${bookingRef}`,
+        adminFeeNote: "Adm RTGS bank pengirim",
+      }),
+    });
+    assert.equal(bookingAdmRes.status, 201);
+    const bookingAdmJson = (await bookingAdmRes.json()) as {
+      payment: { id: number; number: string; bookingId: number | null; baseAmount: string; notes: string | null; method: string; adminFeeAllocationAccountId: number | null };
+    };
+    createdPaymentIds.push(bookingAdmJson.payment.id);
+    assert.ok(bookingAdmJson.payment.number.startsWith("POUT-ADM-"));
+    assert.equal(bookingAdmJson.payment.bookingId, null);
+    assert.equal(Number(bookingAdmJson.payment.baseAmount), 35000);
+    assert.equal(bookingAdmJson.payment.adminFeeAllocationAccountId, adminExpenseAcc.id);
+    assert.equal(extractPaymentAdminFeeNote(bookingAdmJson.payment.notes), "Adm RTGS bank pengirim");
+    assert.equal(isAdminFeeLinkedToBookingRef(bookingAdmJson.payment, bookingRef), true);
+
+    // 3. Pay In (SAR 1,000 @ 4500 = Rp 4,500,000) + paired recordBookingAdminFee (Rp 15,000)
+    const payInPairedRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "in",
+        transactionDate: "2026-12-04",
+        bookingId,
+        partyId: client.id,
+        currency: "SAR",
+        amount: 1000,
+        actualRate: 4500,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        termin: 1,
+        description: "Pay In Termin 1 + Paired Adm",
+        recordBookingAdminFee: true,
+        adminFee: 15000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeNote: "Adm kliring penerimaan",
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+      }),
+    });
+    assert.equal(payInPairedRes.status, 201);
+    const payInPairedJson = (await payInPairedRes.json()) as {
+      payment: { id: number; baseAmount: string; adminFee: string; adminFeeBaseAmount: string };
+      adminFeePayment: { id: number; number: string; baseAmount: string; notes: string | null } | null;
+    };
+    createdPaymentIds.push(payInPairedJson.payment.id);
+    assert.equal(Number(payInPairedJson.payment.baseAmount), 4500000);
+    assert.equal(Number(payInPairedJson.payment.adminFee), 0);
+    assert.equal(Number(payInPairedJson.payment.adminFeeBaseAmount), 0);
+    assert.ok(payInPairedJson.adminFeePayment);
+    createdPaymentIds.push(payInPairedJson.adminFeePayment.id);
+    assert.ok(payInPairedJson.adminFeePayment.number.startsWith("POUT-ADM-"));
+    assert.equal(Number(payInPairedJson.adminFeePayment.baseAmount), 15000);
+    assert.equal(extractPaymentAdminFeeNote(payInPairedJson.adminFeePayment.notes), "Adm kliring penerimaan");
+    assert.equal(isAdminFeeLinkedToBookingRef(payInPairedJson.adminFeePayment, bookingRef), true);
+
+    // 4. Pay Out (SAR 500 @ 4500 = Rp 2,250,000) without admin fee, then PATCH /api/payments/:id/admin-fee with Rp 20,000 + note
+    const payOutRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-04",
+        bookingId,
+        partyId: vendor.id,
+        currency: "SAR",
+        amount: 500,
+        actualRate: 4500,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        termin: 1,
+        description: "Pay Out Vendor Termin 1",
+      }),
+    });
+    assert.equal(payOutRes.status, 201);
+    const payOutJson = (await payOutRes.json()) as { payment: { id: number } };
+    createdPaymentIds.push(payOutJson.payment.id);
+
+    const patchAdmRes = await fetch(`${baseUrl}/api/payments/${payOutJson.payment.id}/admin-fee`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        adminFee: 20000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeNote: "Biaya SWIFT vendor Saudi",
+        adminFeeAllocationAccountId: adminExpenseAcc.id,
+      }),
+    });
+    assert.equal(patchAdmRes.status, 200);
+    const patchAdmJson = (await patchAdmRes.json()) as {
+      payment: { adminFee: string; adminFeeBaseAmount: string; adminFeeAllocationAccountId: number | null; notes: string | null };
+    };
+    assert.equal(Number(patchAdmJson.payment.adminFee), 20000);
+    assert.equal(Number(patchAdmJson.payment.adminFeeBaseAmount), 20000);
+    assert.equal(patchAdmJson.payment.adminFeeAllocationAccountId, adminExpenseAcc.id);
+    assert.equal(extractPaymentAdminFeeNote(patchAdmJson.payment.notes), "Biaya SWIFT vendor Saudi");
+
+    // 5. Verify workspace auto-sync:
+    //    - Booking Sell & HPP progress untouched by all 3 admin fees (35k + 15k + 20k = 70k total)
+    //    - Cash delta = +4,500,000 - 2,250,000 - 35,000 - 15,000 - 20,000 = +2,180,000
+    //    - Expense 5910 allocated += 70,000
+    const wsMid = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as typeof wsBefore & {
+      bookings: Array<{ id: number; reference: string; service: string; description: string; clientId: number; vendorId: number; currency: string; clientCurrency: string; vendorCurrency: string; sell: string; hpp: string; serviceDetails: string | null; invoiceDate: string; status: string }>;
+    };
+    const storedBk = wsMid.bookings.find((b) => b.id === bookingId);
+    assert.ok(storedBk);
+    assert.equal(Number(storedBk.sell), 2000);
+    assert.equal(Number(storedBk.hpp), 1500);
+    const inProg = computeBookingSideProgress(storedBk, wsMid.payments as never[], "in");
+    const outProg = computeBookingSideProgress(storedBk, wsMid.payments as never[], "out");
+    assert.equal(inProg.paidOriginal, 1000);
+    assert.equal(inProg.remainingOriginal, 1000);
+    assert.equal(outProg.paidOriginal, 500);
+    assert.equal(outProg.remainingOriginal, 1000);
+    assert.equal(getAssetCashDelta(wsMid.payments, assetAcc.id), initialAssetCash + 2180000);
+    assert.equal(getExpenseAllocatedTotal(wsMid.payments, adminExpenseAcc.id), initialExpenseTotal + 70000);
+
+    // 6. Uncheck admin fee via PATCH -> sets adminFee=0 and clears note, restoring 20k cash & 20k expense
+    const uncheckAdmRes = await fetch(`${baseUrl}/api/payments/${payOutJson.payment.id}/admin-fee`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        adminFee: 0,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeNote: "",
+      }),
+    });
+    assert.equal(uncheckAdmRes.status, 200);
+    const uncheckJson = (await uncheckAdmRes.json()) as { payment: { adminFeeBaseAmount: string; notes: string | null } };
+    assert.equal(Number(uncheckJson.payment.adminFeeBaseAmount), 0);
+    assert.equal(extractPaymentAdminFeeNote(uncheckJson.payment.notes), "");
+  } finally {
+    await cleanupTestGraph({ bookingIds: [bookingId], paymentIds: createdPaymentIds });
+  }
+});
+
+test("BOOKING-HCN-RESV-PDF-01: optional empty HCN/RESV field persists on booking, survives direct edit, and propagates to PDF builders & statement", async () => {
+  const baseUrl = process.env.TEST_BASE_URL || "http://127.0.0.1:3000";
+  const wsBefore = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as {
+    parties: Array<{ id: number; kind: string; name: string; code: string }>;
+    accounts: Array<{ id: number; name: string; type: string; currency: string }>;
+    settings?: { companyProfile?: Record<string, unknown> };
+  };
+  const client = wsBefore.parties.find((p) => p.kind === "client");
+  const vendor = wsBefore.parties.find((p) => p.kind === "vendor");
+  assert.ok(client && vendor, "Expected seed client and vendor");
+
+  let bookingId = 0;
+  const createdDocIds: number[] = [];
+
+  try {
+    // 1. Create a booking without hcnResvNumber -> defaults cleanly to empty ""
+    const createRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        description: "Test HCN RESV Hotel Makkah",
+        invoiceDate: "2026-12-10",
+        startDate: "2026-12-15",
+        endDate: "2026-12-19",
+        clientId: client.id,
+        vendorId: vendor.id,
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        manualExchangeRate: 4500,
+        hotelName: "Swissotel Makkah",
+        hotelCity: "Makkah",
+        hotelPropertyType: "Hotel Room",
+        hotelRoomItems: [
+          { roomType: "Quad", rooms: 2, nights: 4, sellRate: 500, costRate: 420 },
+        ],
+        quantities: { rooms: 2, nights: 4 },
+        sellRate: 500,
+        costRate: 420,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const { booking } = (await createRes.json()) as {
+      booking: {
+        id: number;
+        reference: string;
+        service: string;
+        description: string;
+        clientId: number;
+        vendorId: number;
+        currency: string;
+        clientCurrency: string;
+        vendorCurrency: string;
+        sell: string;
+        hpp: string;
+        serviceDetails: string | null;
+        invoiceDate: string;
+        status: string;
+      };
+    };
+    bookingId = booking.id;
+    assert.equal(extractBookingHcnResv(booking), "");
+    assert.equal(resolveBookingSpecProfile(booking).hcnResvNumber, undefined);
+
+    // 2. Create linked Invoice document while HCN/RESV is empty
+    const invDocRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        documentType: "INVOICE",
+        bookingId,
+        issueDate: "2026-12-10",
+      }),
+    });
+    assert.equal(invDocRes.status, 201);
+    const invDocJson = (await invDocRes.json()) as { document: { id: number; invoiceData?: string } };
+    createdDocIds.push(invDocJson.document.id);
+
+    // 3. Invalid & non-existent booking ID validation on PATCH /api/bookings/:id/hcn
+    const badIdRes = await fetch(`${baseUrl}/api/bookings/abc/hcn`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hcnResvNumber: "HCN-1" }),
+    });
+    assert.equal(badIdRes.status, 400);
+
+    const missingIdRes = await fetch(`${baseUrl}/api/bookings/99999999/hcn`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hcnResvNumber: "HCN-1" }),
+    });
+    assert.equal(missingIdRes.status, 404);
+
+    // 4. Fill inline HCN / RESV via lightweight PATCH /api/bookings/:id/hcn
+    const setHcnRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/hcn`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hcnResvNumber: "  HCN-88421-MAK  " }),
+    });
+    assert.equal(setHcnRes.status, 200);
+    const setHcnJson = (await setHcnRes.json()) as {
+      ok: boolean;
+      hcnResvNumber: string;
+      syncedDocumentsCount: number;
+      booking: typeof booking;
+    };
+    assert.equal(setHcnJson.ok, true);
+    assert.equal(setHcnJson.hcnResvNumber, "HCN-88421-MAK");
+    assert.equal(setHcnJson.syncedDocumentsCount, 1);
+    assert.equal(extractBookingHcnResv(setHcnJson.booking), "HCN-88421-MAK");
+
+    // Verify linked Invoice PDF snapshot auto-synced with HCN/RESV
+    const [syncedDocRow] = await db
+      .select()
+      .from(documentsTable)
+      .where(eq(documentsTable.id, invDocJson.document.id));
+    assert.ok(syncedDocRow?.invoiceData);
+    const syncedInvSnap = JSON.parse(syncedDocRow.invoiceData) as { hcnResvNumber?: string };
+    assert.equal(syncedInvSnap.hcnResvNumber, "HCN-88421-MAK");
+
+    // 5. Clearing back to empty "" works cleanly
+    const clearRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/hcn`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hcnResvNumber: "" }),
+    });
+    assert.equal(clearRes.status, 200);
+    const clearJson = (await clearRes.json()) as { hcnResvNumber: string; booking: typeof booking };
+    assert.equal(clearJson.hcnResvNumber, "");
+    assert.equal(extractBookingHcnResv(clearJson.booking), "");
+
+    // 6. Direct booking edit (PATCH /api/bookings/:id) can set RESV number and persists cleanly
+    const editRes = await fetch(`${baseUrl}/api/bookings/${bookingId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        description: "Test HCN RESV Hotel Makkah Updated",
+        invoiceDate: "2026-12-10",
+        status: "Confirmed",
+        clientId: client.id,
+        vendorId: vendor.id,
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        startDate: "2026-12-15",
+        endDate: "2026-12-19",
+        manualExchangeRate: 4500,
+        vendorExchangeRate: 4500,
+        hotelPropertyType: "Hotel Room",
+        hotelName: "Swissotel Makkah",
+        hotelCity: "Makkah",
+        hotelRoomItems: [
+          { roomType: "Quad", rooms: 2, nights: 4, sellRate: 500, costRate: 420 },
+        ],
+        quantities: { rooms: 2, nights: 4 },
+        sellRate: 500,
+        costRate: 420,
+        hcnResvNumber: "RESV-99102-A",
+        editNote: "Tambahkan nomor RESV dari hotel",
+      }),
+    });
+    assert.equal(editRes.status, 200);
+    const editJson = (await editRes.json()) as { booking: typeof booking };
+    assert.equal(extractBookingHcnResv(editJson.booking), "RESV-99102-A");
+
+    // 7. Verify workspace persistence & all PDF/Statement builders contain RESV-99102-A
+    const wsAfter = (await (await fetch(`${baseUrl}/api/workspace`)).json()) as {
+      bookings: Array<typeof booking>;
+      payments: Array<never>;
+      parties: Array<typeof client & { kind: string }>;
+      accounts: Array<{ id: number; name: string; code: string; type: string; currency: string; openingBalance: string }>;
+    };
+    const stored = wsAfter.bookings.find((b) => b.id === bookingId);
+    assert.ok(stored);
+    assert.equal(extractBookingHcnResv(stored), "RESV-99102-A");
+
+    const invSnap = buildInvoiceFromBooking({ booking: stored, payments: [], client });
+    assert.equal(invSnap.hcnResvNumber, "RESV-99102-A");
+
+    const clSnap = buildClFromBooking({ booking: stored, payments: [], client });
+    assert.equal(clSnap.hcnResvNumber, "RESV-99102-A");
+
+    const rcSnap = buildReceiptFromBookingOrPayment({ booking: stored, payments: [], party: client });
+    assert.equal(rcSnap.hcnResvNumber, "RESV-99102-A");
+
+    const stmtData = computeStatementData({
+      bookings: [stored],
+      payments: [],
+      parties: wsAfter.parties as never[],
+      accounts: wsAfter.accounts,
+      filters: {
+        tab: "Client",
+        partyId: "all",
+        serviceKey: "ALL",
+        bookingId: String(bookingId),
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "",
+        dateTo: "",
+        transactionKind: "ALL",
+      },
+    });
+    const stmtRow = stmtData.entries.find((e) => e.bookingId === bookingId);
+    assert.ok(stmtRow);
+    assert.equal(stmtRow.hcnResvNumber, "RESV-99102-A");
+    assert.equal(normalizeHcnResvNumber("  A \n B  "), "A B");
+  } finally {
+    await cleanupTestGraph({ bookingIds: [bookingId], documentIds: createdDocIds });
+  }
+});
+
+test("BOOKING-VOUCHER-NO-PRICE-01: Voucher Reservasi exports HCN/RESV and Contact Person with zero price or financial fields and auto-syncs on update", async () => {
+  const baseUrl = process.env.TEST_BASE_URL || "http://127.0.0.1:3000";
+  const createdDocIds: number[] = [];
+  let bookingId = 0;
+
+  try {
+    const wsRes = await fetch(`${baseUrl}/api/workspace`);
+    assert.equal(wsRes.status, 200);
+    const wsData = (await wsRes.json()) as {
+      parties: Array<{ id: number; kind: string; name: string; picName?: string; picPhone?: string; phone?: string; preferredCurrency?: string; paymentTerms?: number }>;
+    };
+    const client = wsData.parties.find((p) => p.kind === "client");
+    const vendor = wsData.parties.find((p) => p.kind === "vendor");
+    assert.ok(client && vendor);
+
+    const uniqueSuffix = `VCH-${Date.now()}`;
+    const createRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        clientId: client.id,
+        vendorId: vendor.id,
+        description: `Hotel Voucher Test ${uniqueSuffix}`,
+        hcnResvNumber: "HCN-77401-MAD",
+        contactPersonName: "Ustadz Ahmad Fauzi",
+        contactPersonPhone: "+62 812-3344-5566",
+        invoiceDate: "2026-06-15",
+        startDate: "2026-06-20",
+        endDate: "2026-06-24",
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        hotelPropertyType: "Hotel Room",
+        hotelName: "Anwar Al Madinah Movenpick",
+        hotelCity: "Madinah",
+        hotelRoomItems: [
+          { roomType: "Quad", rooms: 3, nights: 4, sellRate: 743, costRate: 589 },
+        ],
+        quantities: { rooms: 3, nights: 4 },
+        sellRate: 743,
+        costRate: 589,
+        manualExchangeRate: 4500,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createJson = (await createRes.json()) as {
+      booking: {
+        id: number;
+        reference: string;
+        service: string;
+        clientId: number;
+        vendorId: number;
+        invoiceDate: string;
+        sell: string;
+        hpp: string;
+        currency: string;
+        clientCurrency: string;
+        vendorCurrency: string;
+        status: string;
+        description: string;
+        serviceDetails: string | null;
+      };
+    };
+    const booking = createJson.booking;
+    bookingId = booking.id;
+
+    // 1. Contact person extraction from created booking
+    const cp = extractBookingContactPerson(booking);
+    assert.equal(cp.name, "Ustadz Ahmad Fauzi");
+    assert.equal(cp.phone, "+62 812-3344-5566");
+    assert.equal(extractBookingHcnResv(booking), "HCN-77401-MAD");
+
+    // 2. Build non-financial voucher snapshot & verify zero financial keys/values
+    const voucherSnap = buildVoucherFromBooking({ booking, client, vendor });
+    assert.equal(voucherSnap.hcnResvNumber, "HCN-77401-MAD");
+    assert.equal(voucherSnap.contactPersonName, "Ustadz Ahmad Fauzi");
+    assert.equal(voucherSnap.contactPersonPhone, "+62 812-3344-5566");
+    assert.equal(voucherSnap.hotels.length, 1);
+    assert.equal(voucherSnap.hotels[0].hotelName, "Anwar Al Madinah Movenpick");
+
+    const forbiddenKeys = [
+      "sell",
+      "hpp",
+      "total",
+      "totalAmount",
+      "totalBill",
+      "deposit",
+      "depositAmount",
+      "balanceDue",
+      "fxRate",
+      "manualExchangeRate",
+      "paymentTenor",
+      "unitPrice",
+      "sellRate",
+      "costRate",
+      "price",
+      "discount",
+    ];
+    const assertVoucherHasNoPrice = (snap: ReturnType<typeof normalizeReservationVoucher>, label: string) => {
+      for (const k of forbiddenKeys) {
+        assert.equal(k in (snap as unknown as Record<string, unknown>), false, `${label} should not contain key ${k}`);
+      }
+      const { logoData: _l, stampData: _s, signatureData: _sig, signedAt: _sa, ...businessFields } = snap;
+      void _l;
+      void _s;
+      void _sig;
+      void _sa;
+      const cleanJson = JSON.stringify(businessFields);
+      assert.equal(cleanJson.includes("743"), false, `${label} must not include sellRate 743`);
+      assert.equal(cleanJson.includes("589"), false, `${label} must not include costRate 589`);
+      assert.equal(cleanJson.includes("8916"), false, `${label} must not include totalSell 8916`);
+      assert.equal(cleanJson.includes("7068"), false, `${label} must not include totalHpp 7068`);
+    };
+    assertVoucherHasNoPrice(voucherSnap, "Initial Voucher");
+
+    // 3. Save template VOUCHER document via API
+    const saveDocRes = await fetch(`${baseUrl}/api/documents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        documentType: "VOUCHER",
+        bookingId,
+        issueDate: "2026-06-15",
+        voucherData: voucherSnap,
+      }),
+    });
+    assert.equal(saveDocRes.status, 201);
+    const saveDocJson = (await saveDocRes.json()) as {
+      document: { id: number; documentNumber: string; documentType: string; invoiceData: string | null };
+    };
+    createdDocIds.push(saveDocJson.document.id);
+    assert.equal(saveDocJson.document.documentType, "VOUCHER");
+    assert.ok(saveDocJson.document.documentNumber.startsWith("VCH-"));
+    assert.ok(saveDocJson.document.invoiceData);
+
+    // 4. Verify GET /api/documents returns hasInvoiceData=true and null financial summary
+    const listRes = await fetch(`${baseUrl}/api/documents?bookingId=${bookingId}&pageSize=10`);
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as {
+      documents: Array<{
+        id: number;
+        documentType: string;
+        hasInvoiceData?: boolean;
+        invoiceTotal?: number | null;
+        invoiceCurrency?: string | null;
+      }>;
+    };
+    const listedVoucher = listJson.documents.find((d) => d.id === saveDocJson.document.id);
+    assert.ok(listedVoucher);
+    assert.equal(listedVoucher.hasInvoiceData, true);
+    assert.equal(listedVoucher.invoiceTotal, null);
+    assert.equal(listedVoucher.invoiceCurrency, null);
+
+    // 5. Update HCN/RESV & Contact Person via PATCH /api/bookings/:id/hcn -> verify auto-sync to saved VOUCHER doc
+    const patchRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/hcn`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        hcnResvNumber: "RESV-88520-UPD",
+        contactPersonName: "Hj. Siti Rahmawati",
+        contactPersonPhone: "+62 811-7700-8899",
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchJson = (await patchRes.json()) as {
+      hcnResvNumber: string;
+      contactPersonName: string;
+      contactPersonPhone: string;
+      syncedDocumentsCount: number;
+    };
+    assert.equal(patchJson.hcnResvNumber, "RESV-88520-UPD");
+    assert.equal(patchJson.contactPersonName, "Hj. Siti Rahmawati");
+    assert.equal(patchJson.contactPersonPhone, "+62 811-7700-8899");
+    assert.ok(patchJson.syncedDocumentsCount >= 1);
+
+    const docDetailRes = await fetch(`${baseUrl}/api/documents/${saveDocJson.document.id}`);
+    assert.equal(docDetailRes.status, 200);
+    const docDetailJson = (await docDetailRes.json()) as {
+      document: { invoiceData: string | null };
+    };
+    assert.ok(docDetailJson.document.invoiceData);
+    const syncedVoucher = normalizeReservationVoucher(JSON.parse(docDetailJson.document.invoiceData));
+    assert.equal(syncedVoucher.hcnResvNumber, "RESV-88520-UPD");
+    assert.equal(syncedVoucher.contactPersonName, "Hj. Siti Rahmawati");
+    assert.equal(syncedVoucher.contactPersonPhone, "+62 811-7700-8899");
+    assertVoucherHasNoPrice(syncedVoucher, "Synced Voucher");
+  } finally {
+    await cleanupTestGraph({ bookingIds: [bookingId], documentIds: createdDocIds });
+  }
+});
+
+test("ADMIN-CHARGE-AGENT-01: Vendor/Remittance admin fee charged to Agent reduces Agent paid balance, preserves physical cash & excludes COA 5910 expense", () => {
+  const booking = {
+    id: 901,
+    reference: "BK-ADM-TEST",
+    clientId: 11,
+    vendorId: 22,
+    service: "Hotel",
+    description: "Hotel Makkah Test Agent Admin Charge",
+    invoiceDate: "2026-12-01",
+    currency: "SAR",
+    clientCurrency: "SAR",
+    vendorCurrency: "SAR",
+    sell: "1000.00",
+    hpp: "800.00",
+    status: "Confirmed",
+    serviceDetails: JSON.stringify({ manualExchangeRate: 4600, vendorExchangeRate: 4600 }),
+  };
+
+  const payIn = {
+    id: 1001,
+    number: "PAY-26-0001",
+    direction: "in" as const,
+    transactionDate: "2026-12-02",
+    partyId: 11,
+    bookingId: 901,
+    description: "Pembayaran Agen Tahap 1",
+    currency: "SAR",
+    amount: "1000.00",
+    actualRate: "4600.0000",
+    baseAmount: "4600000.00",
+    originCurrency: "SAR",
+    originRate: "4600.0000",
+    originAmount: "1000.00",
+    method: "Bank Transfer",
+    accountId: 1,
+    adminFee: "0.00",
+    adminFeeCurrency: "IDR",
+    adminFeeRate: "1.0000",
+    adminFeeBaseAmount: "0.00",
+    adminFeeAllocationAccountId: null,
+    termin: 1,
+    approvalStatus: "APPROVED",
+    notes: "",
+    attachmentName: null,
+  };
+
+  const parentTag = buildParentChargedToAgentTag({
+    cadmNumber: "CADM-26-000001",
+    feeClientAmount: 20,
+    clientCurrency: "SAR",
+    feeIdr: 92000,
+  });
+
+  const payOut = {
+    id: 1002,
+    number: "POUT-26-0001",
+    direction: "out" as const,
+    transactionDate: "2026-12-03",
+    partyId: 22,
+    bookingId: 901,
+    description: "Bayar Vendor + Biaya Admin Bank",
+    currency: "SAR",
+    amount: "800.00",
+    actualRate: "4600.0000",
+    baseAmount: "3680000.00",
+    originCurrency: "SAR",
+    originRate: "4600.0000",
+    originAmount: "800.00",
+    method: "Bank Transfer",
+    accountId: 1,
+    adminFee: "92000.00",
+    adminFeeCurrency: "IDR",
+    adminFeeRate: "1.0000",
+    adminFeeBaseAmount: "92000.00",
+    adminFeeAllocationAccountId: null,
+    termin: 1,
+    approvalStatus: "APPROVED",
+    notes: parentTag,
+    attachmentName: null,
+  };
+
+  const cadmTag = buildAgentAdminChargeNoteTag({
+    parentId: 1002,
+    parentNumber: "POUT-26-0001",
+    bookingRef: "BK-ADM-TEST",
+  });
+
+  const cadmPayment = {
+    id: 1003,
+    number: "CADM-26-000001",
+    direction: "in" as const,
+    transactionDate: "2026-12-03",
+    partyId: 11,
+    bookingId: 901,
+    description: "Potongan Biaya Admin Vendor / Remittance (POUT-26-0001)",
+    currency: "IDR",
+    amount: "92000.00",
+    actualRate: "1.0000",
+    baseAmount: "92000.00",
+    originCurrency: "SAR",
+    originRate: "4600.0000",
+    originAmount: "20.00",
+    method: "Admin Fee Charge",
+    accountId: 1,
+    adminFee: "0.00",
+    adminFeeCurrency: "IDR",
+    adminFeeRate: "1.0000",
+    adminFeeBaseAmount: "0.00",
+    adminFeeAllocationAccountId: null,
+    termin: null,
+    approvalStatus: "APPROVED",
+    notes: `${cadmTag} Biaya admin dibebankan ke pembayaran Agent`,
+    attachmentName: null,
+  };
+
+  const allPayments = [payIn, payOut, cadmPayment];
+
+  // 1. Tagging & classification checks
+  assert.equal(isAgentAdminFeeChargePayment(cadmPayment), true);
+  assert.equal(isAgentAdminFeeChargePayment(payIn), false);
+  assert.equal(isPaymentAdminFeeChargedToAgent(payOut), true);
+  const meta = extractAgentAdminChargeMeta(cadmPayment.notes);
+  assert.equal(meta.parentNumber, "POUT-26-0001");
+  assert.equal(meta.parentId, 1002);
+  assert.equal(meta.bookingRef, "BK-ADM-TEST");
+
+  // 2. Physical Bank/Cash ASSET delta & Expense 5910 checks
+  assert.equal(computePaymentCashDeltaIdr(cadmPayment), 0);
+  assert.equal(computePaymentCashDeltaIdr(payOut), -3772000);
+  assert.equal(computeCompanyExpenseAdminFeeBaseIdr(payOut), 0);
+
+  // 3. Booking side progress subtracts CADM from Agent paid and increases Sisa Piutang
+  const inProgress = computeBookingSideProgress(booking, allPayments, "in");
+  assert.equal(inProgress.grossPaidOriginal, 1000);
+  assert.equal(inProgress.agentAdminChargeOriginal, 20);
+  assert.equal(inProgress.paidOriginal, 980);
+  assert.equal(inProgress.remainingOriginal, 20);
+  assert.equal(inProgress.percentage, 98);
+  assert.equal(inProgress.paidIdr, 4508000);
+
+  // 4. Average FX rate ignores CADM adjustment
+  const avgRate = computeBookingAverageTransactionRate(booking, allPayments, "in");
+  assert.equal(avgRate.effectiveRate, 4600);
+
+  // 5. Vendor payout guard respects CADM deduction against approvedIn
+  const guard = evaluateVendorPayoutGuard({
+    bookingPayments: allPayments,
+    sellCurrency: "SAR",
+    costCurrency: "SAR",
+    payoutAmount: 190,
+    payoutRate: 4600,
+    payoutCurrency: "SAR",
+  });
+  assert.equal(guard.unitLabel, "IDR");
+  assert.equal(guard.approvedIn, 4508000);
+  assert.equal(guard.existingOut, 3680000);
+  assert.equal(guard.allowed, false);
+
+  // 6. Actual Cash Tenor summary includes negative CADM row and nets to 980 SAR
+  const tenorSummary = computeActualCashTenorSummary(booking, allPayments, "in");
+  assert.equal(tenorSummary.totalPaidOrigin, 980);
+  assert.equal(tenorSummary.totalPaidIdr, 4508000);
+  const cadmTenorRow = tenorSummary.entries.find((e) => e.paymentNumber === "CADM-26-000001");
+  assert.ok(cadmTenorRow);
+  assert.equal(cadmTenorRow.realizedOriginAmount, -20);
+  assert.equal(cadmTenorRow.baseAmountIdr, -92000);
+
+  // 7. Statement (Client & Internal) reflects CADM on Agent balance while keeping physical bank cash unchanged
+  const stmtParties = [
+    { id: 11, kind: "client", name: "Agent Test" },
+    { id: 22, kind: "vendor", name: "Vendor Test" },
+  ];
+  const stmtAccounts = [
+    { id: 1, name: "Bank IDR", code: "1101", type: "ASSET", currency: "IDR", openingBalance: "0" },
+  ];
+  const clientStmt = computeStatementData({
+    bookings: [booking],
+    payments: allPayments,
+    parties: stmtParties as never[],
+    accounts: stmtAccounts,
+    filters: {
+      tab: "Client",
+      partyId: "11",
+      serviceKey: "ALL",
+      bookingId: "901",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "",
+      dateTo: "",
+      transactionKind: "ALL",
+    },
+  });
+  assert.equal(clientStmt.summary.totalDebit, 1000);
+  assert.equal(clientStmt.summary.totalCredit, 980);
+  assert.equal(clientStmt.summary.netBalance, 20);
+  const cadmLedgerRow = clientStmt.entries.find((r) => r.documentNumber === "CADM-26-000001");
+  assert.ok(cadmLedgerRow);
+  assert.equal(cadmLedgerRow.creditAmount, -20);
+  assert.equal(cadmLedgerRow.baseAmountIdr, -92000);
+  assert.equal(cadmLedgerRow.method, "Admin Fee Charge");
+
+  const internalStmt = computeStatementData({
+    bookings: [booking],
+    payments: allPayments,
+    parties: stmtParties as never[],
+    accounts: stmtAccounts,
+    filters: {
+      tab: "Internal",
+      partyId: "all",
+      serviceKey: "ALL",
+      bookingId: "901",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "",
+      dateTo: "",
+      transactionKind: "ALL",
+    },
+  });
+  assert.equal(internalStmt.summary.internalCashInIdr, 4600000);
+  assert.equal(internalStmt.summary.internalCashOutIdr, 3680000);
+  assert.equal(internalStmt.summary.totalAdminFeeIdr, 92000);
+  assert.equal(internalStmt.summary.cashFlowByCurrency?.find((c) => c.currency === "SAR")?.cashIn, 1000);
+
+  // 8. Receipt reflects remaining balance due of 20 SAR after CADM charge
+  const receipt = buildReceiptFromBookingOrPayment({
+    booking,
+    payments: allPayments,
+    party: stmtParties[0] as never,
+    payment: payIn,
+  });
+  assert.equal(receipt.paidAmount, 980);
+  assert.equal(receipt.balanceDue, 20);
+});
+
+test("ADMIN-CHARGE-AGENT-API-01: Blocks automatic CADM client charging, requires explicit client fee authorization, and reverses GL/fee cleanly on void", async () => {
+  const baseUrl = process.env.TEST_BASE_URL || "http://127.0.0.1:3000";
+  let bookingId = 0;
+
+  try {
+    const wsRes = await fetch(`${baseUrl}/api/workspace`);
+    assert.equal(wsRes.status, 200);
+    const wsData = (await wsRes.json()) as {
+      parties: Array<{ id: number; kind: string; name: string }>;
+      accounts: Array<{ id: number; name: string; code: string; type: string; currency: string }>;
+    };
+    const client = wsData.parties.find((p) => p.kind === "client");
+    const vendor = wsData.parties.find((p) => p.kind === "vendor");
+    const assetAcc = wsData.accounts.find((a) => a.type === "ASSET");
+    assert.ok(client && vendor && assetAcc);
+
+    // 1. Create booking (Sell 1,000 SAR, Cost 800 SAR @ 4,600 IDR)
+    const createBkRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        service: "Hotel",
+        clientId: client.id,
+        vendorId: vendor.id,
+        description: `Phase 4 Explicit Client Fee API Test ${Date.now()}`,
+        invoiceDate: "2026-12-10",
+        startDate: "2026-12-15",
+        endDate: "2026-12-18",
+        clientCurrency: "SAR",
+        vendorCurrency: "SAR",
+        hotelPropertyType: "Hotel Room",
+        hotelName: "Hilton Suites Makkah",
+        hotelCity: "Makkah",
+        hotelRoomItems: [{ roomType: "Quad", rooms: 1, nights: 4, sellRate: 250, costRate: 200 }],
+        quantities: { rooms: 1, nights: 4 },
+        sellRate: 250,
+        costRate: 200,
+        manualExchangeRate: 4600,
+        vendorExchangeRate: 4600,
+      }),
+    });
+    assert.equal(createBkRes.status, 201);
+    const createBkJson = (await createBkRes.json()) as { booking: { id: number; reference: string } };
+    bookingId = createBkJson.booking.id;
+
+    // 2. Post full Agent Pay In (1,000 SAR @ 4,600 = Rp 4,600,000)
+    const payInRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "in",
+        transactionDate: "2026-12-10",
+        partyId: client.id,
+        bookingId,
+        description: "Pelunasan Agent Awal 1,000 SAR",
+        currency: "SAR",
+        amount: 1000,
+        actualRate: 4600,
+        originRate: 4600,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        approvalStatus: "APPROVED",
+      }),
+    });
+    assert.equal(payInRes.status, 201);
+
+    // 3. Attempting Vendor Pay Out with chargeAdminFeeToAgent: true OR feeBearer: 'CLIENT' MUST be rejected
+    const forbiddenAutoChargeRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-11",
+        partyId: vendor.id,
+        bookingId,
+        description: "Auto charge attempt",
+        currency: "SAR",
+        amount: 500,
+        actualRate: 4600,
+        originRate: 4600,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        adminFee: 92000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        adminFeeNote: "Biaya transfer SWIFT vendor",
+        chargeAdminFeeToAgent: true,
+      }),
+    });
+    assert.equal(forbiddenAutoChargeRes.status, 400);
+    const forbiddenJson = (await forbiddenAutoChargeRes.json()) as { code?: string };
+    assert.equal(forbiddenJson.code, "AUTO_CLIENT_FEE_FORBIDDEN");
+
+    // 4. Post clean Vendor Pay Out (500 SAR) + IDR 92,000 fee borne by VENDOR (WITHHELD_NET_WIRE) with evidenceRef
+    const payOutRes = await fetch(`${baseUrl}/api/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        direction: "out",
+        transactionDate: "2026-12-11",
+        partyId: vendor.id,
+        bookingId,
+        description: "Bayar Vendor 500 SAR + Biaya Admin Potongan Vendor",
+        currency: "SAR",
+        amount: 500,
+        actualRate: 4600,
+        originRate: 4600,
+        method: "Bank Transfer",
+        accountId: assetAcc.id,
+        adminFee: 92000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        feeBearer: "VENDOR",
+        vendorSettlementModel: "WITHHELD_NET_WIRE",
+        evidenceRef: "MT103-SWIFT-001",
+        requireFeeEvidence: true,
+        adminFeeNote: "Biaya transfer SWIFT vendor",
+      }),
+    });
+    assert.equal(payOutRes.status, 201);
+    const payOutJson = (await payOutRes.json()) as {
+      payment: { id: number; number: string; feeBearer: string; journalEntryId: number | null };
+      agentChargePayment: null;
+      feeEntry: { id: number; feeBearer: string; evidenceRef: string } | null;
+      journalEntry: { id: number; journalNumber: string } | null;
+    };
+    assert.equal(payOutJson.agentChargePayment, null);
+    assert.equal(payOutJson.payment.feeBearer, "VENDOR");
+    assert.ok(payOutJson.journalEntry?.journalNumber?.startsWith("JRN-"));
+    assert.equal(payOutJson.feeEntry?.feeBearer, "VENDOR");
+    assert.equal(payOutJson.feeEntry?.evidenceRef, "MT103-SWIFT-001");
+
+    // 5. PATCH /api/payments/:id/admin-fee with chargeAdminFeeToAgent: true or feeBearer: 'CLIENT' is ALSO forbidden
+    const patchForbiddenRes = await fetch(`${baseUrl}/api/payments/${payOutJson.payment.id}/admin-fee`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        adminFee: 92000,
+        adminFeeCurrency: "IDR",
+        adminFeeRate: 1,
+        chargeAdminFeeToAgent: true,
+      }),
+    });
+    assert.equal(patchForbiddenRes.status, 400);
+    const patchForbiddenJson = (await patchForbiddenRes.json()) as { code?: string };
+    assert.equal(patchForbiddenJson.code, "AUTO_CLIENT_FEE_FORBIDDEN");
+
+    // 6. Explicit Client Fee Authorization succeeds with evidenceRef + clientAuthRef + unique idempotencyKey
+    const authClientFeeRes = await fetch(`${baseUrl}/api/fees/authorize-client-charge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bookingId,
+        amount: 46000,
+        currency: "IDR",
+        fxRate: 1,
+        clientAuthRef: "ADDENDUM-CLT-2026-01",
+        evidenceRef: "BANK-SLIP-CLT-01",
+        description: "Authorized wire administration surcharge",
+        idempotencyKey: `TEST-CLIENT-FEE-${bookingId}`,
+      }),
+    });
+    assert.equal(authClientFeeRes.status, 201);
+    const authJson = (await authClientFeeRes.json()) as {
+      feeEntry: { feeBearer: string; clientAuthRef: string };
+      journalEntry: { journalNumber: string };
+    };
+    assert.equal(authJson.feeEntry.feeBearer, "CLIENT");
+    assert.equal(authJson.feeEntry.clientAuthRef, "ADDENDUM-CLT-2026-01");
+    assert.ok(authJson.journalEntry.journalNumber.startsWith("JRN-"));
+
+    // 7. Voiding parent Pay Out posts reversal payment and reversal GL entry
+    const voidPoutRes = await fetch(`${baseUrl}/api/payments/${payOutJson.payment.id}/void`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "Batalkan Pay Out vendor" }),
+    });
+    assert.equal(voidPoutRes.status, 200);
+    const rowsAfterVoid = await db.select().from(paymentsTable).where(eq(paymentsTable.bookingId, bookingId));
+    const poutAfterVoid = rowsAfterVoid.find((r) => r.id === payOutJson.payment.id);
+    assert.equal(poutAfterVoid?.approvalStatus, "VOIDED");
+    assert.ok(rowsAfterVoid.some((r) => r.approvalStatus === "REVERSAL" && r.number.startsWith("REV-")));
+
+    const jrnRowsAfterVoid = await db
+      .select()
+      .from(journalEntriesTable)
+      .where(eq(journalEntriesTable.reversesJournalId, payOutJson.journalEntry!.id));
+    assert.ok(jrnRowsAfterVoid.length >= 1);
+  } finally {
+    await cleanupTestGraph({ bookingIds: [bookingId] });
+  }
+});
+
+test("PDF-CONFIDENTIALITY-ISOLATION-01: Agent PDFs hide vendor/COA/HPP/margin, Vendor PDFs hide agent/sell/INV/COA, Internal preserves all", () => {
+  const clientParty = {
+    id: 101,
+    kind: "CLIENT",
+    type: "CLIENT",
+    status: "ACTIVE",
+    code: "AGT-901",
+    name: "PT Travel Agen Rahasia",
+    picName: "Budi Agent PIC",
+    picRole: "Tour Director",
+    picPhone: "+628111222333",
+    picEmail: "budi@agent.example",
+    phone: "+628111222333",
+    email: "budi@agent.example",
+    website: "",
+    address: "Jl. Sudirman No. 1",
+    billingAddress: "Jl. Sudirman No. 1",
+    taxNumber: "01.000.000.1-000.000",
+    city: "Jakarta",
+    country: "Indonesia",
+    bankName: "",
+    bankAccountName: "",
+    bankAccountNumber: "",
+    paymentTerms: 14,
+    preferredCurrency: "SAR",
+  };
+  const vendorParty = {
+    id: 202,
+    kind: "VENDOR",
+    type: "VENDOR",
+    status: "ACTIVE",
+    code: "VND-902",
+    name: "Al-Qassim Confidential Hotel Co",
+    picName: "Tariq Vendor PIC",
+    picRole: "Reservation Manager",
+    picPhone: "+966551112233",
+    picEmail: "tariq@vendor.example",
+    phone: "+966551112233",
+    email: "tariq@vendor.example",
+    website: "",
+    address: "King Abdulaziz Rd",
+    billingAddress: "King Abdulaziz Rd",
+    taxNumber: "SA-TAX-902",
+    city: "Makkah",
+    country: "Saudi Arabia",
+    bankName: "Al Rajhi Bank",
+    bankAccountName: "Al-Qassim Confidential Hotel Co",
+    bankAccountNumber: "SA9900001234567890",
+    paymentTerms: 7,
+    preferredCurrency: "SAR",
+  };
+  const accounts = [
+    { id: 1, code: "1101", name: "Bank Internal Tamima BCA", type: "ASSET", currency: "IDR" },
+    { id: 2, code: "1105", name: "Kas SAR Internal", type: "ASSET", currency: "SAR" },
+    { id: 3, code: "5910", name: "Biaya Admin Bank Internal", type: "EXPENSE", currency: "IDR" },
+  ];
+  const companyProfile = {
+    name: "PT Tamima Wisata",
+    companyName: "PT Tamima Wisata",
+    legalName: "PT Tamima Tour & Travel",
+    tagline: "Umrah & Hajj Operator",
+    address: "Jl. Raya Casablanca",
+    city: "Jakarta",
+    phone: "+62215550000",
+    email: "finance@tamima.example",
+    bankName: "Bank Internal Tamima BCA",
+    bankAccountName: "PT Tamima Wisata",
+    bankAccountNumber: "8880009991",
+    signatureName: "Direktur Tamima",
+    signatureTitle: "Finance Manager",
+  };
+
+  const booking = {
+    id: 5001,
+    reference: "TM-CONF-5001",
+    date: "2026-10-01",
+    bookingDate: "2026-10-01",
+    invoiceDate: "2026-10-01",
+    checkInDate: "2026-11-10",
+    checkOutDate: "2026-11-15",
+    service: "Hotel Makkah",
+    serviceKey: "hotel_makkah",
+    serviceType: "Hotel Makkah",
+    currency: "SAR",
+    sell: "25000",
+    hpp: "20000",
+    description: "Pullman Zamzam Suite · Margin 15% [HCN_RESV:HCN-CONF-9988]",
+    status: "Confirmed",
+    clientId: clientParty.id,
+    vendorId: vendorParty.id,
+    pax: 40,
+    totalSell: 118750000, // 25,000 SAR @ 4,750
+    totalHpp: 93000000,   // 20,000 SAR @ 4,650
+    margin: 25750000,
+    originCurrency: "SAR",
+    originSellAmount: 25000,
+    originHppAmount: 20000,
+    manualExchangeRate: 4750,
+    vendorManualExchangeRate: 4650,
+    clientCurrency: "SAR",
+    vendorCurrency: "SAR",
+    serviceDetails: JSON.stringify({
+      packageName: "Paket Quad Makkah",
+      hcnResvNumber: "HCN-CONF-9988",
+      contactPersonName: "Ustadz Ahmad CP",
+      contactPersonPhone: "+628199887766",
+      hotels: [
+        {
+          city: "Makkah",
+          hotelName: "Pullman Zamzam Makkah",
+          propertyType: "HOTEL",
+          roomType: "QUAD",
+          checkIn: "2026-11-10",
+          checkOut: "2026-11-15",
+          roomCount: 10,
+        },
+      ],
+    }),
+  };
+
+  const payInAgent = {
+    id: 7001,
+    number: "PAY-IN-CONF-01",
+    direction: "in",
+    bookingId: booking.id,
+    partyId: clientParty.id,
+    accountId: 1,
+    transactionDate: "2026-10-02",
+    currency: "IDR",
+    amount: "47500000",
+    actualRate: "4750",
+    originCurrency: "SAR",
+    originAmount: "10000",
+    baseAmount: "47500000",
+    termin: 1,
+    approvalStatus: "APPROVED",
+    attachmentName: "",
+    method: "Bank Transfer (Bank Internal Tamima BCA)",
+    description: "DP Paket Hotel",
+    notes: "Pembayaran agen tahap 1 [ADM_NOTE:Catatan internal rahasia agen]",
+  };
+  const payOutVendor = {
+    id: 7002,
+    number: "POUT-CONF-01",
+    direction: "out",
+    bookingId: booking.id,
+    partyId: vendorParty.id,
+    accountId: 2,
+    transactionDate: "2026-10-03",
+    currency: "SAR",
+    amount: "10000",
+    actualRate: "4650",
+    originCurrency: "SAR",
+    originAmount: "10000",
+    baseAmount: "46500000",
+    termin: 1,
+    approvalStatus: "APPROVED",
+    attachmentName: "",
+    adminFee: 93000,
+    adminFeeCurrency: "IDR",
+    adminFeeRate: 1,
+    adminFeeBaseIdr: 93000,
+    adminFeeAllocationAccountId: 3,
+    method: "Remittance Internal #REM-88",
+    description: "Pay Out Vendor Al-Qassim [PARENT_CHARGED_TO_AGENT:CADM-CONF-01]",
+    notes: "Transfer vendor ke Al Rajhi [ADM_NOTE:Fee internal 93rb masuk COA 5910]",
+  };
+  const cadmPayment = {
+    id: 7003,
+    number: "CADM-CONF-01",
+    direction: "in",
+    bookingId: booking.id,
+    partyId: clientParty.id,
+    accountId: 1,
+    transactionDate: "2026-10-03",
+    currency: "IDR",
+    amount: "95000",
+    actualRate: "4750",
+    originCurrency: "SAR",
+    originAmount: "20",
+    baseAmount: "95000",
+    termin: 2,
+    approvalStatus: "APPROVED",
+    attachmentName: "",
+    method: "Admin Fee Charge",
+    description: "Potongan Biaya Admin Remittance Vendor POUT-CONF-01",
+    notes: buildAgentAdminChargeNoteTag({
+      parentId: payOutVendor.id,
+      parentNumber: payOutVendor.number,
+      bookingRef: booking.reference,
+    }),
+  };
+
+  const payments = [payInAgent, payOutVendor, cadmPayment];
+
+  // 1. AGENT PDFs
+  const invoiceSnap = buildInvoiceFromBooking({ booking, payments, client: clientParty, company: companyProfile });
+  const clSnap = buildClFromBooking({ booking, payments, client: clientParty, company: companyProfile });
+  const agentReceiptSnap = buildReceiptFromBookingOrPayment({
+    booking,
+    payment: payInAgent,
+    payments,
+    party: clientParty,
+    company: companyProfile,
+  });
+  const agentVoucherSnap = buildVoucherFromBooking({
+    booking,
+    client: clientParty,
+    vendor: vendorParty,
+    company: companyProfile,
+    audience: "AGENT",
+  });
+  const clientStmt = computeStatementData({
+    bookings: [booking],
+    payments,
+    parties: [clientParty, vendorParty],
+    accounts,
+    filters: {
+      tab: "Client",
+      partyId: String(clientParty.id),
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-01-01",
+      dateTo: "2026-12-31",
+      transactionKind: "ALL",
+      showRunningBalance: true,
+      showTenorInfo: true,
+    },
+  });
+
+  const agentInvoiceHtml = renderToStaticMarkup(
+    React.createElement(InvoicePaper, { invoice: invoiceSnap, documentNumber: "INV-CONF-01" })
+  );
+  const agentClHtml = renderToStaticMarkup(
+    React.createElement(ConfirmationLetterPaper, { letter: clSnap, documentNumber: "CL-CONF-01" })
+  );
+  const agentReceiptHtml = renderToStaticMarkup(
+    React.createElement(CashReceiptPaper, { receipt: agentReceiptSnap, documentNumber: "KWT-IN-01" })
+  );
+  const agentVoucherHtml = renderToStaticMarkup(
+    React.createElement(VoucherReservationPaper, { voucher: agentVoucherSnap, documentNumber: "VCH-AGT-01" })
+  );
+  const clientStatementHtml = renderToStaticMarkup(
+    React.createElement(StatementPaper, {
+      filters: {
+        tab: "Client",
+        partyId: String(clientParty.id),
+        serviceKey: "ALL",
+        bookingId: "all",
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "2026-01-01",
+        dateTo: "2026-12-31",
+        transactionKind: "ALL",
+        showRunningBalance: true,
+        showTenorInfo: true,
+      },
+      entries: clientStmt.entries,
+      summary: clientStmt.summary,
+      party: clientParty,
+      companyProfile,
+    })
+  );
+
+  const agentForbidden = [
+    vendorParty.name,
+    "Penyedia:",
+    "Al-Qassim",
+    "POUT-",
+    "Remittance",
+    "5910",
+    "(1101)",
+    "Alokasi Biaya Admin Terintegrasi",
+    "Biaya Admin Bank Internal",
+    "Sumber → Tujuan",
+    "AGENT_ADMIN_CHARGE",
+    "PARENT_CHARGED_TO_AGENT",
+    "totalHpp",
+    "93.000.000",
+    "93,000,000",
+    "CADM-CONF-01",
+  ];
+  for (const [label, html] of [
+    ["InvoicePaper", agentInvoiceHtml],
+    ["ConfirmationLetterPaper", agentClHtml],
+    ["CashReceiptPaper(IN)", agentReceiptHtml],
+    ["VoucherReservationPaper(AGENT)", agentVoucherHtml],
+    ["StatementPaper(Client)", clientStatementHtml],
+  ] as const) {
+    for (const secret of agentForbidden) {
+      assert.equal(
+        html.includes(secret),
+        false,
+        `${label} must NOT leak "${secret}" to Agent/Client PDF`
+      );
+    }
+  }
+  assert.equal(clientStatementHtml.includes(clientParty.name), true);
+  assert.equal(clientStatementHtml.includes("ADJ-CONF-01"), true);
+  assert.equal(agentVoucherHtml.includes("HCN-CONF-9988"), true);
+  assert.equal(agentVoucherHtml.includes(clientParty.name), true);
+  assert.equal(agentInvoiceHtml.includes("Penyesuaian Biaya Admin Pembayaran"), true);
+
+  // 2. VENDOR PDFs
+  const vendorReceiptSnap = buildReceiptFromBookingOrPayment({
+    booking,
+    payment: payOutVendor,
+    payments,
+    party: vendorParty,
+    company: companyProfile,
+  });
+  assert.equal(vendorReceiptSnap.receiptDirection, "out");
+  assert.equal(vendorReceiptSnap.bookingManualRate, 4650, "Vendor receipt must use vendor origin FX rate, not agent sell rate");
+  assert.equal(vendorReceiptSnap.bankAccountNumber, "", "Vendor disbursement receipt must not display company collection account number");
+
+  const vendorVoucherSnap = buildVoucherFromBooking({
+    booking,
+    client: clientParty,
+    vendor: vendorParty,
+    company: companyProfile,
+    audience: "VENDOR",
+  });
+  const vendorStmt = computeStatementData({
+    bookings: [booking],
+    payments,
+    parties: [clientParty, vendorParty],
+    accounts,
+    filters: {
+      tab: "Vendor",
+      partyId: String(vendorParty.id),
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-01-01",
+      dateTo: "2026-12-31",
+      transactionKind: "ALL",
+      showRunningBalance: true,
+      showTenorInfo: true,
+    },
+  });
+
+  const vendorReceiptHtml = renderToStaticMarkup(
+    React.createElement(CashReceiptPaper, { receipt: vendorReceiptSnap, documentNumber: "KWT-OUT-01" })
+  );
+  const vendorVoucherHtml = renderToStaticMarkup(
+    React.createElement(VoucherReservationPaper, { voucher: vendorVoucherSnap, documentNumber: "VCH-VND-01" })
+  );
+  const vendorStatementHtml = renderToStaticMarkup(
+    React.createElement(StatementPaper, {
+      filters: {
+        tab: "Vendor",
+        partyId: String(vendorParty.id),
+        serviceKey: "ALL",
+        bookingId: "all",
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "2026-01-01",
+        dateTo: "2026-12-31",
+        transactionKind: "ALL",
+        showRunningBalance: true,
+        showTenorInfo: true,
+      },
+      entries: vendorStmt.entries,
+      summary: vendorStmt.summary,
+      party: vendorParty,
+      companyProfile,
+    })
+  );
+
+  const vendorForbidden = [
+    clientParty.name,
+    clientParty.picName,
+    "INV-",
+    "5910",
+    "(1101)",
+    "Alokasi Biaya Admin Terintegrasi",
+    "Sumber → Tujuan",
+    "Biaya Admin Bank Internal",
+    "PARENT_CHARGED_TO_AGENT",
+    "8880009991", // company collection bank account
+    "118.750.000",
+    "118,750,000",
+    "Margin 15%",
+  ];
+  for (const [label, html] of [
+    ["CashReceiptPaper(OUT)", vendorReceiptHtml],
+    ["VoucherReservationPaper(VENDOR)", vendorVoucherHtml],
+    ["StatementPaper(Vendor)", vendorStatementHtml],
+  ] as const) {
+    for (const secret of vendorForbidden) {
+      assert.equal(
+        html.includes(secret),
+        false,
+        `${label} must NOT leak "${secret}" to Vendor PDF`
+      );
+    }
+  }
+  assert.equal(vendorReceiptHtml.includes("Dibayarkan Kepada"), true);
+  assert.equal(vendorVoucherHtml.includes(vendorParty.name), true);
+  assert.equal(vendorVoucherHtml.includes("HCN-CONF-9988"), true);
+  assert.equal(vendorStatementHtml.includes(vendorParty.name), true);
+  assert.equal(vendorStatementHtml.includes("Informasi Disbursement"), true);
+
+  // 3. Voucher Audience Toggle & Helper Checks
+  const toggledToVendor = applyVoucherAudienceIsolation(agentVoucherSnap, "VENDOR", {
+    name: vendorParty.name,
+    city: vendorParty.city,
+  });
+  assert.equal(toggledToVendor.recipientAudience, "VENDOR");
+  assert.equal(toggledToVendor.supplierName, vendorParty.name);
+  assert.equal(toggledToVendor.guestOrAgencyCompany, companyProfile.companyName);
+  assert.notEqual(toggledToVendor.guestOrAgencyCompany, clientParty.name);
+
+  const toggledBackToAgent = applyVoucherAudienceIsolation(toggledToVendor, "AGENT", {
+    name: vendorParty.name,
+    city: vendorParty.city,
+  });
+  assert.equal(toggledBackToAgent.recipientAudience, "AGENT");
+  assert.equal(toggledBackToAgent.supplierName, undefined);
+
+  assert.equal(sanitizeExternalDocumentNumber("INV-2026-001", "BK-01", "BOOKING", "VENDOR"), "REF-BK-01");
+  assert.equal(sanitizeExternalDocumentNumber("CADM-2026-001", "BK-01", "PAYMENT", "AGENT"), "ADJ-2026-001");
+  assert.equal(sanitizeExternalPaymentMethod("Remittance", "AGENT"), "Bank Transfer");
+  assert.equal(
+    sanitizeExternalText("Fee vendor Al-Qassim via POUT-100 [ADM_NOTE:rahasia]", "AGENT").includes("POUT-100"),
+    false
+  );
+
+  // 4. Internal Statement keeps full audit visibility
+  const internalStmt = computeStatementData({
+    bookings: [booking],
+    payments,
+    parties: [clientParty, vendorParty],
+    accounts,
+    filters: {
+      tab: "Internal",
+      partyId: "all",
+      serviceKey: "ALL",
+      bookingId: "all",
+      paymentStatus: "ALL",
+      datePreset: "ALL",
+      dateFrom: "2026-01-01",
+      dateTo: "2026-12-31",
+      transactionKind: "ALL",
+      showRunningBalance: true,
+      showTenorInfo: true,
+    },
+  });
+  const internalHtml = renderToStaticMarkup(
+    React.createElement(StatementPaper, {
+      filters: {
+        tab: "Internal",
+        partyId: "all",
+        serviceKey: "ALL",
+        bookingId: "all",
+        paymentStatus: "ALL",
+        datePreset: "ALL",
+        dateFrom: "2026-01-01",
+        dateTo: "2026-12-31",
+        transactionKind: "ALL",
+        showRunningBalance: true,
+        showTenorInfo: true,
+      },
+      entries: internalStmt.entries,
+      summary: internalStmt.summary,
+      party: null,
+      companyProfile,
+    })
+  );
+  assert.equal(internalHtml.includes("Alokasi Biaya Admin Terintegrasi"), true);
+  assert.equal(internalHtml.includes("Sumber → Tujuan"), true);
+  assert.equal(internalHtml.includes("Biaya Admin"), true);
+  assert.equal(internalHtml.includes("POUT-CONF-01"), true);
+});
+
+test("HOTEL-QTY-PAX-SUMMARY-01: Kuantitas / Peserta displays total rooms and total pax directly without calculation formula", () => {
+  assert.equal(getHotelRoomPaxCapacity("Single Bed (1 pax)"), 1);
+  assert.equal(getHotelRoomPaxCapacity("Double"), 2);
+  assert.equal(getHotelRoomPaxCapacity("Triple"), 3);
+  assert.equal(getHotelRoomPaxCapacity("Quad"), 4);
+  assert.equal(getHotelRoomPaxCapacity("Quint (5 pax)"), 5);
+  assert.equal(getHotelRoomPaxCapacity("Royal Suite (6 pax)"), 6);
+  assert.equal(getHotelRoomPaxCapacity("Suites"), null);
+
+  const singleTriple = computeHotelRoomQuantityAndPaxSummary({
+    hotelRoomItems: [{ roomType: "Triple", rooms: 2, nights: 5, sellRate: 500, costRate: 400 }],
+  });
+  assert.equal(singleTriple.totalRooms, 2);
+  assert.equal(singleTriple.totalPax, 6);
+  assert.equal(singleTriple.summary, "2 Kamar / 6 pax");
+
+  const multiTypes = computeHotelRoomQuantityAndPaxSummary({
+    hotelRoomItems: [
+      { roomType: "Double", rooms: 1, nights: 4, sellRate: 400, costRate: 300 },
+      { roomType: "Quad", rooms: 1, nights: 4, sellRate: 600, costRate: 500 },
+      { roomType: "Quint (5 pax)", rooms: 1, nights: 4, sellRate: 700, costRate: 600 },
+    ],
+  });
+  assert.equal(multiTypes.totalRooms, 3);
+  assert.equal(multiTypes.totalPax, 11);
+  assert.equal(multiTypes.summary, "3 Kamar / 11 pax");
+
+  const villaRes = computeHotelRoomQuantityAndPaxSummary({
+    hotelPropertyType: "Villa",
+    hotelRoomItems: [{ roomType: "Villa", rooms: 1, nights: 5, sellRate: 2000, costRate: 1500 }],
+    villaPax: 30,
+  });
+  assert.equal(villaRes.totalRooms, 1);
+  assert.equal(villaRes.totalPax, 30);
+  assert.equal(villaRes.summary, "1 Unit Villa / 30 pax");
+
+  const booking = {
+    id: 8801,
+    reference: "TM-HTL-8801",
+    service: "Hotel",
+    description: "Anjum Hotel Makkah · 1 Double, 1 Quad, 1 Quint",
+    clientId: 1,
+    vendorId: 2,
+    invoiceDate: "2026-11-01",
+    currency: "SAR",
+    clientCurrency: "SAR",
+    vendorCurrency: "SAR",
+    sell: "5000",
+    hpp: "4000",
+    manualExchangeRate: 4750,
+    serviceDetails: JSON.stringify({
+      hotelName: "Anjum Hotel Makkah",
+      hotelCity: "Makkah",
+      hotelPropertyType: "Hotel Room",
+      hcnResvNumber: "HCN-TRIPLE-02",
+      contactPersonName: "Ustadz Hasan",
+      contactPersonPhone: "+628123456789",
+      quantities: { rooms: 3, nights: 5 },
+      hotelRoomItems: [
+        { roomType: "Double", rooms: 1, nights: 5, sellRate: 400, costRate: 300 },
+        { roomType: "Quad", rooms: 1, nights: 5, sellRate: 600, costRate: 500 },
+        { roomType: "Quint (5 pax)", rooms: 1, nights: 5, sellRate: 700, costRate: 600 },
+      ],
+    }),
+  };
+
+  const sp = resolveBookingSpecProfile(booking);
+  assert.equal(sp.hotelTotalRooms, 3);
+  assert.equal(sp.hotelTotalPax, 11);
+  assert.equal(sp.hotelQuantitySummary, "3 Kamar / 11 pax");
+
+  const clSnap = buildClFromBooking({ booking, payments: [] });
+  assert.equal(clSnap.paxCount, 11);
+  assert.equal(clSnap.quantitySummary, "3 Kamar / 11 pax");
+
+  const voucherSnap = buildVoucherFromBooking({ booking, audience: "AGENT" });
+  assert.equal(voucherSnap.paxCount, 11);
+  assert.equal(voucherSnap.quantitySummary, "3 Kamar / 11 pax");
+
+  const clHtml = renderToStaticMarkup(
+    React.createElement(ConfirmationLetterPaper, { letter: clSnap, documentNumber: "CL-8801" })
+  );
+  const voucherHtml = renderToStaticMarkup(
+    React.createElement(VoucherReservationPaper, { voucher: voucherSnap, documentNumber: "VCH-8801" })
+  );
+  assert.equal(clHtml.includes("3 Kamar / 11 pax"), true);
+  assert.equal(voucherHtml.includes("3 Kamar / 11 pax"), true);
+  assert.equal(clHtml.includes("1x2=2"), false);
+  assert.equal(voucherHtml.includes("1x2=2"), false);
+  assert.equal(voucherHtml.includes("5,000"), false, "Voucher must still hide price values");
+  assert.equal(voucherHtml.includes("5.000"), false, "Voucher must still hide price values");
+});
+
+test("SERVICE-GROUP-NAME-NO-PRICE-01: Nama Layanan / Grup displays only clean service/item name without prices or order composition", () => {
+  assert.equal(
+    stripServiceCompositionAndPrice("Hotel MAKKAH TOWER (Makkah) · 2 Quad rate SAR 1410 (4 malam)"),
+    "Hotel MAKKAH TOWER (Makkah)"
+  );
+  assert.equal(
+    stripServiceCompositionAndPrice("Villa Al-Noor (Makkah) · 1 Unit (30 Pax · Max 45 Pax) rate SAR 5000 (4 malam)"),
+    "Villa Al-Noor (Makkah)"
+  );
+  assert.equal(
+    stripServiceCompositionAndPrice("Paket Umrah Gold Reguler (35 Pax / 9 Hari)"),
+    "Paket Umrah Gold Reguler"
+  );
+  assert.equal(hasServiceCompositionOrPrice("Hotel MAKKAH TOWER (Makkah) · 2 Quad rate SAR 1410 (4 malam)"), true);
+  assert.equal(hasServiceCompositionOrPrice("Hotel MAKKAH TOWER (Makkah)"), false);
+
+  // Hotel example directly from user prompt:
+  const makkahTowerBooking = {
+    id: 8901,
+    reference: "TM-HTL-8901",
+    service: "Hotel",
+    description: "Hotel MAKKAH TOWER (Makkah) · 2 Quad rate SAR 1410 (4 malam)",
+    clientId: 1,
+    vendorId: 2,
+    invoiceDate: "2026-11-10",
+    currency: "SAR",
+    clientCurrency: "SAR",
+    vendorCurrency: "SAR",
+    sell: "11280",
+    hpp: "8800",
+    manualExchangeRate: 4750,
+    serviceDetails: JSON.stringify({
+      hotelName: "MAKKAH TOWER",
+      hotelCity: "Makkah",
+      hotelPropertyType: "Hotel Room",
+      hcnResvNumber: "HCN-MKT-8901",
+      contactPersonName: "Ustadz Salman",
+      contactPersonPhone: "+628129990001",
+      quantities: { rooms: 2, nights: 4 },
+      hotelRoomItems: [{ roomType: "Quad", rooms: 2, nights: 4, sellRate: 1410, costRate: 1100 }],
+    }),
+  };
+
+  assert.equal(resolveCleanServiceItemName(makkahTowerBooking), "Hotel MAKKAH TOWER (Makkah)");
+
+  // Prevent double "Hotel Hotel ..." when user already included "Hotel" in hotelName
+  assert.equal(
+    resolveCleanServiceItemName({
+      ...makkahTowerBooking,
+      serviceDetails: JSON.stringify({
+        hotelName: "Hotel MAKKAH TOWER",
+        hotelCity: "Makkah",
+        hotelPropertyType: "Hotel Room",
+        quantities: { rooms: 2, nights: 4 },
+        hotelRoomItems: [{ roomType: "Quad", rooms: 2, nights: 4, sellRate: 1410, costRate: 1100 }],
+      }),
+    }),
+    "Hotel MAKKAH TOWER (Makkah)"
+  );
+
+  // Legacy hotel booking without serviceDetails JSON
+  assert.equal(
+    resolveCleanServiceItemName({
+      service: "Hotel",
+      reference: "TM-LEGACY-01",
+      description: "Hotel MAKKAH TOWER (Makkah) · 2 Quad rate SAR 1410 (4 malam)",
+      sell: 11280,
+      hpp: 8800,
+    }),
+    "Hotel MAKKAH TOWER (Makkah)"
+  );
+
+  // Villa, LA B2B, Ticket, Haramain, Vehicle, Visa
+  assert.equal(
+    resolveCleanServiceItemName({
+      service: "Hotel",
+      description: "Villa Al-Noor (Makkah) · 1 Unit (30 Pax · Max 45 Pax) rate SAR 5000 (4 malam)",
+      serviceDetails: JSON.stringify({
+        hotelPropertyType: "Villa",
+        hotelName: "Al-Noor",
+        hotelCity: "Makkah",
+        villaPax: 30,
+        quantities: { rooms: 1, nights: 4 },
+      }),
+    }),
+    "Villa Al-Noor (Makkah)"
+  );
+  assert.equal(
+    resolveCleanServiceItemName({
+      service: "LA B2B",
+      description: "Paket Umrah VIP Desember (35 Pax / 9 Hari)",
+      serviceDetails: JSON.stringify({
+        isLaB2B: true,
+        packageName: "Paket Umrah VIP Desember",
+        quantities: { pax: 35, days: 9 },
+      }),
+    }),
+    "Paket Umrah VIP Desember"
+  );
+  assert.equal(
+    resolveCleanServiceItemName({
+      service: "Ticket",
+      description: "Tiket Pesawat CGK - JED - CGK",
+      serviceDetails: JSON.stringify({
+        airline: "Saudia",
+        route: "CGK - JED - CGK",
+        quantities: { pax: 40 },
+      }),
+    }),
+    "[Saudia] Tiket Pesawat CGK - JED - CGK"
+  );
+  assert.equal(
+    resolveCleanServiceItemName({
+      service: "Haramain",
+      description: "Kereta Cepat Haramain (Makkah - Madinah)",
+      serviceDetails: JSON.stringify({
+        route: "Makkah - Madinah",
+        quantities: { pax: 25 },
+      }),
+    }),
+    "Kereta Cepat Haramain (Makkah - Madinah)"
+  );
+  assert.equal(
+    resolveCleanServiceItemName({
+      service: "Vehicle",
+      description: "Armada / Sewa: Makkah → Madinah",
+      serviceDetails: JSON.stringify({
+        vehicleType: "Bus VIP 49 Seat",
+        armadaRoute: "Makkah → Madinah",
+        quantities: { units: 2, days: 5 },
+      }),
+    }),
+    "Bus VIP 49 Seat · Makkah → Madinah"
+  );
+  assert.equal(
+    resolveCleanServiceItemName({
+      service: "Visa",
+      description: "Visa Group",
+      serviceDetails: JSON.stringify({
+        visaProduct: "Visa Group",
+        quantities: { pax: 35 },
+      }),
+    }),
+    "Visa Group"
+  );
+
+  // CL and Voucher snapshots + rendered HTML
+  const clSnap = buildClFromBooking({ booking: makkahTowerBooking, payments: [] });
+  assert.equal(clSnap.groupName, "Hotel MAKKAH TOWER (Makkah)");
+  assert.equal(clSnap.quantitySummary, "2 Kamar / 8 pax");
+
+  const voucherSnap = buildVoucherFromBooking({ booking: makkahTowerBooking, audience: "AGENT" });
+  assert.equal(voucherSnap.groupName, "Hotel MAKKAH TOWER (Makkah)");
+  assert.equal(voucherSnap.description, "Hotel MAKKAH TOWER (Makkah)");
+  assert.equal(voucherSnap.quantitySummary, "2 Kamar / 8 pax");
+
+  // Normalizers auto-heal previously persisted docs containing rate/composition in groupName
+  const upgradedCl = normalizeConfirmationLetter({
+    ...clSnap,
+    groupName: "Hotel MAKKAH TOWER (Makkah) · 2 Quad rate SAR 1410 (4 malam)",
+  });
+  assert.equal(upgradedCl.groupName, "Hotel MAKKAH TOWER (Makkah)");
+
+  const upgradedVoucher = normalizeReservationVoucher({
+    ...voucherSnap,
+    groupName: "Hotel MAKKAH TOWER (Makkah) · 2 Quad rate SAR 1410 (4 malam)",
+  });
+  assert.equal(upgradedVoucher.groupName, "Hotel MAKKAH TOWER (Makkah)");
+
+  const clHtml = renderToStaticMarkup(
+    React.createElement(ConfirmationLetterPaper, { letter: clSnap, documentNumber: "CL-8901" })
+  );
+  const voucherHtml = renderToStaticMarkup(
+    React.createElement(VoucherReservationPaper, { voucher: voucherSnap, documentNumber: "VCH-8901" })
+  );
+
+  assert.match(clHtml, /Nama Layanan \/ Grup:<\/span><strong[^>]*>Hotel MAKKAH TOWER \(Makkah\)<\/strong>/);
+  assert.match(voucherHtml, /Nama Layanan \/ Grup:<\/span><strong[^>]*>Hotel MAKKAH TOWER \(Makkah\)<\/strong>/);
+  assert.equal(voucherHtml.includes("rate SAR"), false);
+  assert.equal(voucherHtml.includes("1410"), false);
+  assert.equal(clHtml.includes("rate SAR 1410"), false);
+  assert.equal(clHtml.includes("2 Quad rate"), false);
+});
+
+test("ANDROID-PWA-SYSTEM-01: Android PWA manifest, icons, assetlinks, offline snapshot, intent safety, and SSR UI", async () => {
+  // 1. Generated icons & HTML meta checks
+  const publicDir = path.resolve(process.cwd(), "public");
+  const requiredAssets = [
+    "icon.svg",
+    "pwa-192x192.png",
+    "pwa-512x512.png",
+    "pwa-maskable-512x512.png",
+    "apple-touch-icon.png",
+  ];
+  for (const asset of requiredAssets) {
+    const filePath = path.join(publicDir, asset);
+    assert.equal(fs.existsSync(filePath), true, `Missing PWA icon ${asset}`);
+    const stat = fs.statSync(filePath);
+    assert.ok(stat.size > 100, `PWA asset ${asset} should not be empty`);
+  }
+
+  const indexHtml = fs.readFileSync(path.resolve(process.cwd(), "index.html"), "utf8");
+  assert.match(indexHtml, /viewport-fit=cover/);
+  assert.match(indexHtml, /apple-mobile-web-app-capable/);
+  assert.match(indexHtml, /mobile-web-app-capable/);
+  assert.match(indexHtml, /apple-touch-icon\.png/);
+
+  // 2. Android/WebView UA & URL safety checks
+  assert.equal(
+    isAndroidUserAgent("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"),
+    true
+  );
+  assert.equal(
+    isAndroidWebView("Mozilla/5.0 (Linux; Android 14; SM-S918B; wv) AppleWebKit/537.36 Version/4.0 Chrome/126.0 Mobile Safari/537.36"),
+    true
+  );
+  assert.equal(isIOSUserAgent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)"), true);
+
+  assert.equal(isAllowedExternalUrl("https://wa.me/628123456789?text=Halo"), true);
+  assert.equal(isAllowedExternalUrl("mailto:ops@tamima.co.id?subject=Invoice"), true);
+  assert.equal(isAllowedExternalUrl("tel:+628123456789"), true);
+  assert.equal(isAllowedExternalUrl("javascript:alert(1)"), false);
+  assert.equal(isAllowedExternalUrl("data:text/html,<script>alert(1)</script>"), false);
+
+  // 3. Offline workspace snapshot persistence round-trip
+  const memMap = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => memMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      memMap.set(k, v);
+    },
+    removeItem: (k: string) => {
+      memMap.delete(k);
+    },
+  };
+  const saved = saveWorkspaceOfflineSnapshot({ bookings: [{ id: 1, reference: "BK-OFFLINE-01" }] }, mockStorage);
+  assert.ok(saved && saved.version === 1);
+  assert.ok(memMap.has(WORKSPACE_OFFLINE_SNAPSHOT_KEY));
+  const loaded = loadWorkspaceOfflineSnapshot<{ bookings: Array<{ id: number; reference: string }> }>(mockStorage);
+  assert.ok(loaded);
+  assert.equal(loaded.data.bookings[0].reference, "BK-OFFLINE-01");
+  clearWorkspaceOfflineSnapshot(mockStorage);
+  assert.equal(loadWorkspaceOfflineSnapshot(mockStorage), null);
+
+  // 4. SSR component checks
+  const settingsCardHtml = renderToStaticMarkup(
+    React.createElement(AndroidAppSettingsCard, {
+      snapshotSavedAt: saved.savedAt,
+      onRefreshSync: () => {},
+      onClearOfflineCache: () => {},
+    })
+  );
+  assert.match(settingsCardHtml, /Aplikasi Android/);
+  assert.match(settingsCardHtml, /Sinkronkan Cache Offline/);
+  assert.doesNotThrow(() => renderToStaticMarkup(React.createElement(OfflineIndicator)));
+  assert.doesNotThrow(() => renderToStaticMarkup(React.createElement(PWAInstallButton, { variant: "full" })));
+
+  // 5. Live server Android & PWA HTTP checks
+  const baseUrl = "http://127.0.0.1:3000";
+  const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
+  assert.equal(manifestRes.status, 200);
+  const permHeader = manifestRes.headers.get("permissions-policy") || "";
+  assert.match(permHeader, /camera=\(self\)/);
+
+  const manifest = (await manifestRes.json()) as {
+    name: string;
+    short_name: string;
+    display: string;
+    icons: Array<{ src: string; purpose?: string; sizes?: string }>;
+    shortcuts?: Array<{ url: string }>;
+  };
+  assert.equal(manifest.short_name, "TAMIMA");
+  assert.equal(manifest.display, "standalone");
+  assert.ok(manifest.icons.some((i) => i.purpose === "any"));
+  assert.ok(manifest.icons.some((i) => i.purpose === "maskable"));
+  assert.ok(manifest.shortcuts?.some((s) => s.url === "/bookings"));
+  assert.ok(manifest.shortcuts?.some((s) => s.url === "/ticket/hhr-scan"));
+
+  for (const asset of requiredAssets) {
+    const assetRes = await fetch(`${baseUrl}/${asset}`);
+    assert.equal(assetRes.status, 200, `Expected HTTP 200 for /${asset}`);
+  }
+
+  const assetLinksRes = await fetch(`${baseUrl}/.well-known/assetlinks.json`);
+  assert.equal(assetLinksRes.status, 200);
+  const assetLinks = await assetLinksRes.json();
+  assert.equal(Array.isArray(assetLinks), true);
+});
 

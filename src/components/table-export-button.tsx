@@ -73,9 +73,9 @@ export function TableExportButton({
         aria-haspopup="menu"
         aria-expanded={open}
         title="Ekspor data tabel yang sedang tampil ke CSV atau Excel"
-        className={`inline-flex items-center border border-slate-300 bg-white font-bold text-[#0B1F3A] shadow-xs transition hover:border-[#F97316] hover:bg-[#FFF7ED] disabled:cursor-not-allowed disabled:opacity-45 ${sizeClasses}`}
+        className={`inline-flex items-center border border-slate-300 bg-white font-bold text-[#002B8F] shadow-xs transition hover:border-[#FF5A00] hover:bg-[#FFF7ED] disabled:cursor-not-allowed disabled:opacity-45 ${sizeClasses}`}
       >
-        <Download size={size === "xs" ? 12 : 13} className="text-[#F97316]" />
+        <Download size={size === "xs" ? 12 : 13} className="text-[#FF5A00]" />
         <span>{label}</span>
         <ChevronDown
           size={size === "xs" ? 11 : 12}
@@ -97,7 +97,7 @@ export function TableExportButton({
             type="button"
             role="menuitem"
             onClick={() => handleExport("csv")}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[#0B1F3A] transition hover:bg-slate-100"
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[#002B8F] transition hover:bg-slate-100"
           >
             <FileText size={14} className="shrink-0 text-slate-600" />
             <span>Export CSV (.csv)</span>
@@ -106,7 +106,7 @@ export function TableExportButton({
             type="button"
             role="menuitem"
             onClick={() => handleExport("xls")}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[#0B1F3A] transition hover:bg-[#FFF7ED]"
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-semibold text-[#002B8F] transition hover:bg-[#FFF7ED]"
           >
             <FileSpreadsheet size={14} className="shrink-0 text-emerald-700" />
             <span>Export Excel (.xls)</span>

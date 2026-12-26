@@ -124,6 +124,61 @@ export const QR_MATCH_LABEL: Record<QrMatchKind, string> = {
   PAGE: "Terkait hanya dari halaman yang sama",
 };
 
+const QR_MATCH_RANK: Record<string, number> = {
+  BOTH: 3,
+  TICKET_NUMBER: 2,
+  BOOKING_CODE: 1,
+  PAGE: 0,
+};
+
+export type DeduplicableQrAsset = {
+  id: number;
+  payloadChecksum?: string | null;
+  payload?: string | null;
+  payloadBase64?: string | null;
+  imageChecksum?: string | null;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
+  verified?: boolean | null;
+  match?: QrMatchKind | string | null;
+};
+
+function qrAssetQualityScore(asset: DeduplicableQrAsset): number {
+  const verifiedScore = asset.verified === true ? 1_000_000_000 : 0;
+  const matchScore = (asset.match ? (QR_MATCH_RANK[asset.match] ?? 0) : 0) * 100_000_000;
+  const w = asset.imageWidth ?? 0;
+  const h = asset.imageHeight ?? 0;
+  const aspectPenalty = w > 0 && h > 0 ? Math.abs(w - h) * 1_000 : 0;
+  const areaScore = Math.min(10_000_000, w * h);
+  return verifiedScore + matchScore + areaScore - aspectPenalty;
+}
+
+/**
+ * Collapses duplicate QR assets that carry the exact same payload on a page,
+ * keeping the strongest verified candidate while preserving first-seen order.
+ */
+export function deduplicateQrAssets<T extends DeduplicableQrAsset>(assets: readonly T[]): T[] {
+  const indexByKey = new Map<string, number>();
+  const result: T[] = [];
+  for (const asset of assets) {
+    const key = (
+      asset.payloadChecksum ||
+      asset.payload ||
+      asset.payloadBase64 ||
+      asset.imageChecksum ||
+      String(asset.id)
+    ).trim();
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, result.length);
+      result.push(asset);
+    } else if (qrAssetQualityScore(asset) > qrAssetQualityScore(result[existingIdx])) {
+      result[existingIdx] = asset;
+    }
+  }
+  return result;
+}
+
 /* ------------------------------ display rows ------------------------------ */
 
 export function buildDisplayRows(fields: FieldMap): DisplayRow[] {
@@ -191,3 +246,180 @@ export function routeLabel(fields: FieldMap): string | null {
   if (!o && !d) return null;
   return `${o ? String(o.value) : "—"} → ${d ? String(d.value) : "—"}`;
 }
+
+export type StationEndpoint = {
+  /** Short airport, rail station, or zone code (e.g. MAK, MED, JED, KAIA, KAEC, CGK). */
+  code: string;
+  /** Human-readable city / station name. */
+  name: string;
+  /** Optional concise qualifier line (e.g. Makkah Station, King Abdulaziz Airport). */
+  subLabel: string;
+  /** True when no origin/destination value was extracted or entered. */
+  missing: boolean;
+};
+
+const KNOWN_ENDPOINTS: Array<{ re: RegExp; code: string; name: string; subLabel: string }> = [
+  {
+    re: /king\s*abdul\s*aziz\s*(?:int\w*\s*)?airport|\bkaia\b|jeddah\s*(?:int\w*\s*)?airport|bandara\s*jeddah/i,
+    code: "KAIA",
+    name: "Jeddah Airport",
+    subLabel: "King Abdulaziz Int'l Airport",
+  },
+  {
+    re: /king\s*abdullah\s*economic\s*city|\bkaec\b|rabigh/i,
+    code: "KAEC",
+    name: "King Abdullah EC",
+    subLabel: "Rabigh Station",
+  },
+  {
+    re: /sul[ae]?i?ma?niyah|sulaymaniyah/i,
+    code: "JED",
+    name: "Jeddah",
+    subLabel: "Al-Sulaymaniyah Station",
+  },
+  {
+    re: /\bmak+ah\b|\bmecca\b|\bmakka\b|\bmak\b|\bmkh\b/i,
+    code: "MAK",
+    name: "Makkah",
+    subLabel: "Makkah Station",
+  },
+  {
+    re: /\bmadin(?:ah|a)\b|\bmedina\b|\bmed\b|\bmdn\b/i,
+    code: "MED",
+    name: "Madinah",
+    subLabel: "Madinah Station",
+  },
+  {
+    re: /\bjed(?:dah|da)?\b|\bjiddah\b/i,
+    code: "JED",
+    name: "Jeddah",
+    subLabel: "Jeddah Station",
+  },
+  { re: /soekarno|cengkareng|\bjakarta\b|\bcgk\b/i, code: "CGK", name: "Jakarta", subLabel: "Soekarno-Hatta Int'l Airport" },
+  { re: /\bjuanda\b|\bsurabaya\b|\bsub\b/i, code: "SUB", name: "Surabaya", subLabel: "Juanda Int'l Airport" },
+  { re: /kualanamu|\bmedan\b|\bkno\b/i, code: "KNO", name: "Medan", subLabel: "Kualanamu Int'l Airport" },
+  { re: /hasanuddin|\bmakassar\b|\bupg\b/i, code: "UPG", name: "Makassar", subLabel: "Sultan Hasanuddin Airport" },
+  { re: /kuala\s*lumpur|\bklia\b|\bkul\b/i, code: "KUL", name: "Kuala Lumpur", subLabel: "KLIA Airport" },
+  { re: /\bchangi\b|\bsingapore\b|\bsin\b/i, code: "SIN", name: "Singapore", subLabel: "Changi Airport" },
+  { re: /\bdubai\b|\bdxb\b/i, code: "DXB", name: "Dubai", subLabel: "Dubai Int'l Airport" },
+  { re: /abu\s*dhabi|\bauh\b/i, code: "AUH", name: "Abu Dhabi", subLabel: "Zayed Int'l Airport" },
+  { re: /\bdoha\b|\bdoh\b/i, code: "DOH", name: "Doha", subLabel: "Hamad Int'l Airport" },
+  { re: /\bistanbul\b|\bist\b/i, code: "IST", name: "Istanbul", subLabel: "Istanbul Airport" },
+  { re: /\bcairo\b|\bcai\b/i, code: "CAI", name: "Cairo", subLabel: "Cairo Int'l Airport" },
+  { re: /\briyadh\b|\bruh\b/i, code: "RUH", name: "Riyadh", subLabel: "King Khalid Int'l Airport" },
+  { re: /\bdammam\b|\bdmm\b/i, code: "DMM", name: "Dammam", subLabel: "King Fahd Int'l Airport" },
+  { re: /\btaif\b|\btif\b/i, code: "TIF", name: "Taif", subLabel: "Taif Int'l Airport" },
+  { re: /\byanbu\b|\bynb\b/i, code: "YNB", name: "Yanbu", subLabel: "Yanbu Airport" },
+  { re: /\bamman\b|\bamm\b/i, code: "AMM", name: "Amman", subLabel: "Queen Alia Airport" },
+];
+
+/**
+ * Resolves a free-text station, airport, or zone name into a glanceable
+ * uppercase code (3–4 letters) plus clean display name and qualifier line.
+ */
+export function resolveStationEndpoint(raw?: string | null): StationEndpoint {
+  const cleaned = String(raw ?? "").trim();
+  if (!cleaned || cleaned === "—" || cleaned === "-") {
+    return { code: "—", name: "—", subLabel: "", missing: true };
+  }
+  for (const entry of KNOWN_ENDPOINTS) {
+    if (entry.re.test(cleaned)) {
+      return {
+        code: entry.code,
+        name: entry.name,
+        subLabel: entry.subLabel,
+        missing: false,
+      };
+    }
+  }
+  // If the input already looks like a 3–4 character airport/zone code, show it directly.
+  const codeOnly = cleaned.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (/^[A-Z]{3,4}$/.test(cleaned.trim().toUpperCase())) {
+    return {
+      code: codeOnly,
+      name: codeOnly,
+      subLabel: "Airport / Station Code",
+      missing: false,
+    };
+  }
+  // Otherwise derive a crisp 3-letter uppercase code while keeping the full name underneath.
+  const words = cleaned
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  const derived =
+    words.length >= 3
+      ? words
+          .slice(0, 3)
+          .map((w) => w[0])
+          .join("")
+      : codeOnly.slice(0, 3) || "—";
+  const prettyName = cleaned
+    .replace(/\s+/g, " ")
+    .replace(/\b([a-z])/g, (c) => c.toUpperCase());
+  return {
+    code: derived,
+    name: prettyName,
+    subLabel: "Station / Zone",
+    missing: false,
+  };
+}
+
+function parseClockMinutes(raw?: string | null): number | null {
+  const text = String(raw ?? "").trim();
+  const m = /(?:^|[\sT\-/])([01]?\d|2[0-3])[:.]([0-5]\d)(?:$|[\sZ+\-:,])/.exec(text);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/** Extracts a clean HH:MM clock time when present so times read crisply at arm's length. */
+export function formatTimeDisplay(raw?: string | null): string {
+  const text = String(raw ?? "").trim();
+  if (!text || text === "—" || text === "-") return "—";
+  const m = /(?:^|[\sT\-/])([01]?\d|2[0-3])[:.]([0-5]\d)(?:$|[\sZ+\-:,])/.exec(text);
+  if (m) return `${m[1].padStart(2, "0")}:${m[2]}`;
+  return text;
+}
+
+/** Computes a compact journey duration label (e.g. "2h 20m") from departure & arrival times. */
+export function computeJourneyDuration(dep?: string | null, arr?: string | null): string | null {
+  const d = parseClockMinutes(dep);
+  const a = parseClockMinutes(arr);
+  if (d === null || a === null) return null;
+  let diff = a - d;
+  if (diff < 0) diff += 24 * 60;
+  if (diff === 0 || diff >= 24 * 60) return null;
+  const hrs = Math.floor(diff / 60);
+  const mins = diff % 60;
+  if (hrs > 0 && mins > 0) return `${hrs}h ${mins}m`;
+  if (hrs > 0) return `${hrs}h`;
+  return `${mins}m`;
+}
+
+/**
+ * Splits any route text (e.g. "BLR → BOM", "Makkah - Madinah",
+ * "JED - MAK - MED - JED", "Jeddah to Makkah") into ordered StationEndpoints.
+ */
+export function parseRouteSegments(raw?: string | null): StationEndpoint[] {
+  const cleaned = String(raw ?? "").trim();
+  if (!cleaned || cleaned === "—" || cleaned === "-") return [];
+  const parts = cleaned
+    .split(/\s*(?:→|⟶|➜|⇒|->|–|—|\s+-\s+|\s*\/\s*|\s+to\s+|\s*,\s*)\s*/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) {
+    // Also handle compact hyphenated IATA codes like "CGK-JED" or "BLR-BOM"
+    const compact = cleaned
+      .split(/\s*-\s*/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (compact.length >= 2) {
+      return compact.map((part) => resolveStationEndpoint(part)).filter((e) => !e.missing);
+    }
+    return [];
+  }
+  return parts.map((part) => resolveStationEndpoint(part)).filter((e) => !e.missing);
+}
+
+

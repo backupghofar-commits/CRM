@@ -1,5 +1,6 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -56,6 +57,7 @@ export function HhrGroupPrint({
   const [passLayout, setPassLayout] = useState<"1-per-page" | "2-per-page">("1-per-page");
   const [showFare, setShowFare] = useState(true);
   const [showQrMeta, setShowQrMeta] = useState(true);
+  const [agentTitle, setAgentTitle] = useState("");
   const [paperSize, setPaperSize] = useState<PaperSize>("A4");
   const [orientationMode, setOrientationMode] = useState<PrintOrientationMode>("auto");
   const [outputMode, setOutputMode] = useState<"print" | "pdf">("print");
@@ -64,6 +66,8 @@ export function HhrGroupPrint({
   useEffect(() => {
     setMounted(true);
     setOperator(window.localStorage.getItem("tamima-hhr-operator") || "Petugas Tamima");
+    setAgentTitle(window.localStorage.getItem("tamima-hhr-agent-title") || "");
+    setShowFare(window.localStorage.getItem("tamima-hhr-show-fare") !== "0");
   }, []);
 
   useEffect(() => {
@@ -78,7 +82,7 @@ export function HhrGroupPrint({
     setLoading(true);
     setError("");
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/hhr/tickets/group/${encodeURIComponent(bookingCode.trim())}`,
         { cache: "no-store" }
       );
@@ -154,7 +158,7 @@ export function HhrGroupPrint({
         ? "OFFICIAL-TICKETS"
         : "GROUP-BUNDLE";
 
-    void fetch("/api/hhr/audit", {
+    void apiFetch("/api/hhr/audit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -182,12 +186,13 @@ export function HhrGroupPrint({
     setExportingPdf(true);
     onToast?.(`Menyiapkan PDF ${activeTickets.length} tiket rombongan...`);
     try {
-      const res = await fetch("/api/hhr/tickets/batch-pdf", {
+      const res = await apiFetch("/api/hhr/tickets/batch-pdf", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ticketIds: activeTickets.map((t) => t.id),
           hideFare: !showFare,
+          customTitle: agentTitle.trim() || undefined,
           actor: operator.trim() || "Operator Tamima",
         }),
       });
@@ -290,7 +295,7 @@ export function HhrGroupPrint({
               type="button"
               onClick={() => setOutputMode("print")}
               className={`rounded-md px-2.5 py-1 font-bold transition ${
-                outputMode === "print" ? "bg-[#0B1F3A] text-white shadow-xs" : "text-slate-600 hover:text-slate-900"
+                outputMode === "print" ? "bg-[#002B8F] text-white shadow-xs" : "text-slate-600 hover:text-slate-900"
               }`}
             >
               Mode Print
@@ -299,7 +304,7 @@ export function HhrGroupPrint({
               type="button"
               onClick={() => setOutputMode("pdf")}
               className={`rounded-md px-2.5 py-1 font-bold transition ${
-                outputMode === "pdf" ? "bg-[#F97316] text-white shadow-xs" : "text-slate-600 hover:text-slate-900"
+                outputMode === "pdf" ? "bg-[#FF5A00] text-white shadow-xs" : "text-slate-600 hover:text-slate-900"
               }`}
             >
               Mode Export PDF
@@ -312,8 +317,8 @@ export function HhrGroupPrint({
             disabled={activeTickets.length === 0 || exportingPdf}
             className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-black shadow-md transition disabled:opacity-50 active:scale-95 ${
               outputMode === "pdf"
-                ? "bg-[#F97316] text-white hover:bg-[#EA580C]"
-                : "bg-[#0B1F3A] text-[#FFE01B] hover:bg-slate-800"
+                ? "bg-[#FF5A00] text-white hover:bg-[#E04E00]"
+                : "bg-[#002B8F] text-[#FFE01B] hover:bg-slate-800"
             }`}
           >
             {exportingPdf ? (
@@ -375,7 +380,7 @@ export function HhrGroupPrint({
               type="checkbox"
               checked={dedup}
               onChange={(e) => setDedup(e.target.checked)}
-              className="accent-[#F97316]"
+              className="accent-[#FF5A00]"
             />
             <span>Saring Duplikat ({displayedTickets.length})</span>
           </label>
@@ -384,8 +389,11 @@ export function HhrGroupPrint({
             <input
               type="checkbox"
               checked={showFare}
-              onChange={(e) => setShowFare(e.target.checked)}
-              className="accent-[#F97316]"
+              onChange={(e) => {
+                setShowFare(e.target.checked);
+                window.localStorage.setItem("tamima-hhr-show-fare", e.target.checked ? "1" : "0");
+              }}
+              className="accent-[#FF5A00]"
             />
             <span>Tampilkan Harga &amp; VAT</span>
           </label>
@@ -395,9 +403,37 @@ export function HhrGroupPrint({
               type="checkbox"
               checked={showQrMeta}
               onChange={(e) => setShowQrMeta(e.target.checked)}
-              className="accent-[#F97316]"
+              className="accent-[#FF5A00]"
             />
             <span>Tampilkan Info QR Asli</span>
+          </label>
+
+          <label className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-500">
+            <span className="font-bold uppercase tracking-wider text-[10px]">Judul Agen</span>
+            <input
+              type="text"
+              value={agentTitle}
+              onChange={(e) => {
+                setAgentTitle(e.target.value);
+                window.localStorage.setItem("tamima-hhr-agent-title", e.target.value);
+              }}
+              maxLength={120}
+              placeholder="Nama produk agent..."
+              className="h-6 w-40 bg-transparent text-[11px] font-bold text-slate-900 outline-none placeholder:font-normal placeholder:text-slate-400"
+            />
+            {agentTitle && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAgentTitle("");
+                  window.localStorage.setItem("tamima-hhr-agent-title", "");
+                }}
+                className="text-slate-400 hover:text-slate-700"
+                title="Reset ke judul default"
+              >
+                <X size={11} />
+              </button>
+            )}
           </label>
         </div>
 
@@ -533,6 +569,7 @@ export function HhrGroupPrint({
                     tickets={activeTickets}
                     operator={operator}
                     showFare={showFare}
+                    customTitle={agentTitle}
                   />
                 </div>
               )}
@@ -559,6 +596,7 @@ export function HhrGroupPrint({
                         hideActions={true}
                         showFare={showFare}
                         showQrMeta={showQrMeta}
+                        customTitle={agentTitle}
                         className="w-full my-0 print:my-0 shadow-lg print:shadow-none"
                       />
                     </div>
@@ -575,6 +613,7 @@ export function HhrGroupPrint({
                         showFare={showFare}
                         showQrMeta={showQrMeta}
                         hideEditButtons={true}
+                        customTitle={agentTitle}
                       />
                     </div>
                   ))}
@@ -589,6 +628,7 @@ export function HhrGroupPrint({
                       tickets={activeTickets}
                       operator={operator}
                       showFare={showFare}
+                      customTitle={agentTitle}
                     />
                   </div>
 
@@ -613,6 +653,7 @@ export function HhrGroupPrint({
                           hideActions={true}
                           showFare={showFare}
                           showQrMeta={showQrMeta}
+                          customTitle={agentTitle}
                           className="w-full my-0 print:my-0 shadow-lg print:shadow-none"
                         />
                       </div>

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { lazy, Suspense, useMemo, useState, useEffect } from "react";
+import { apiFetch } from "@/lib/api-auth";
+import React, { lazy, Suspense, useCallback, useMemo, useState, useEffect } from "react";
 import {
   Calendar,
   CalendarDays,
@@ -17,6 +18,7 @@ import {
   X,
   FileText,
   Eye,
+  EyeOff,
   ArrowDownLeft,
   ArrowUpRight,
   Building2,
@@ -31,6 +33,7 @@ import {
   Layers,
   Sparkles,
   ArrowRight,
+  Smartphone,
   Receipt,
   BedDouble,
   Tag,
@@ -55,34 +58,70 @@ import {
   Loader2,
   Trash2,
   Ban,
+  History,
+  PencilLine,
+  ChevronDown,
+  ChevronUp,
+  Link2,
 } from "lucide-react";
 import {
   SERVICE_KEYS,
   isServiceKey,
+  getServiceDisplayLabel,
+  isOtherService,
   LA_COMPONENT_TYPE_LABELS,
+  extractBookingContactPerson,
+  extractBookingEditLogs,
   extractPaymentTenorFromBooking,
+  extractBookingHcnResv,
+  extractLaB2bLink,
   computeTenorSchedule,
   computeActualCashTenorSummary,
   getDefaultManualRate,
   DEFAULT_MANUAL_KURS,
   computeBookingSideProgress,
   computeBookingAverageTransactionRate,
+  computeCompanyExpenseAdminFeeBaseIdr,
+  computePaymentAdminFeeBaseIdr,
+  computePaymentCashDeltaIdr,
   convertPaymentToOriginCurrency,
+  extractAgentAdminChargeMeta,
+  extractPaymentAdminFeeNote,
   resolveBookingOriginRate,
+  resolveDefaultAdminAllocationAccount,
+  sortAdminAllocationAccounts,
+  resolvePaymentDestinationLabel,
+  resolvePaymentSourceLabel,
   formatPaymentPct,
+  isAdminFeeLinkedToBookingRef,
+  isAgentAdminFeeChargePayment,
   isBookingCancelled,
+  isPaymentAdminFeeChargedToAgent,
   isPaymentVoided,
   isPaymentReversal,
   isPaymentVoidedOrReversal,
+  isRemittanceAdminFeePayment,
+  isLaSummaryMode,
+  sumLaSummaryItemsDecimal,
+  normalizeHcnResvNumber,
+  formatTripTypeLabel,
+  formatSeatClassLabel,
   resolveBookingSpecProfile,
+  type LaBookingMode,
   type LaComponentItem,
   type LaComponentType,
+  type LaSummaryLineItem,
   type ServiceDetails,
   type ServiceKey,
   type PaymentTenor,
 } from "@/lib/calc";
+import {
+  getProductCapabilities,
+  isRouteRelevantForBooking,
+} from "@/lib/product-components";
 import PaymentCorrectionModal from "@/components/payment-correction-modal";
 import BookingCorrectionModal from "@/components/booking-correction-modal";
+import BookingEditModal from "@/components/booking-edit-modal";
 import {
   computeStatementData,
   type StatementFilterState,
@@ -92,6 +131,7 @@ import {
   FloatingPrintPreviewModal,
   type PreviewExportFormat,
 } from "@/components/print-preview-modal";
+import { buildGenericPreviewWhatsAppContext } from "@/lib/whatsapp-draft";
 import { TableExportButton } from "@/components/table-export-button";
 import type { User } from "firebase/auth";
 import type { BookingDocumentRef, JamaahManifestEntry } from "@/lib/firebase";
@@ -160,7 +200,7 @@ interface BookingModuleProps {
   onSelectBooking?: (id: number | null) => void;
   onOpenReceipt?: (payment: Payment) => void;
   onOpenBookingDocument?: (
-    type: "INVOICE" | "CL" | "RECEIPT",
+    type: "INVOICE" | "CL" | "RECEIPT" | "VOUCHER",
     booking: Booking,
     payment?: Payment,
     existingDoc?: { documentNumber: string; invoiceData?: string | null }
@@ -174,6 +214,7 @@ interface BookingModuleProps {
   firebaseUser?: User | null;
   onSignInFirebase?: () => Promise<void> | void;
   onOpenStorageVault?: (bookingId: number) => void;
+  onOpenMobilePass?: (booking: Booking) => void;
 }
 
 const formatDmy = (d?: string | null) => {
@@ -224,7 +265,7 @@ interface BookingDetailFullscreenModalProps {
   onNavigate: (path: string) => void;
   onOpenReceipt?: (payment: Payment) => void;
   onOpenBookingDocument?: (
-    type: "INVOICE" | "CL" | "RECEIPT",
+    type: "INVOICE" | "CL" | "RECEIPT" | "VOUCHER",
     booking: Booking,
     payment?: Payment,
     existingDoc?: { documentNumber: string; invoiceData?: string | null }
@@ -239,6 +280,10 @@ interface BookingDetailFullscreenModalProps {
   onRefresh?: () => Promise<void> | void;
   onSelectBookingId?: (id: number) => void;
   onToast?: (message: string) => void;
+  onOpenMobilePass?: (booking: Booking) => void;
+  navPosition?: { index: number; total: number } | null;
+  onPrevBooking?: () => void;
+  onNextBooking?: () => void;
 }
 
 function BookingDetailFullscreenModal({
@@ -260,6 +305,7 @@ function BookingDetailFullscreenModal({
   onNavigate,
   onOpenReceipt,
   onOpenBookingDocument,
+  onOpenMobilePass,
   handleCloseDetail,
   firebaseDocs = [],
   jamaahManifests = [],
@@ -270,13 +316,68 @@ function BookingDetailFullscreenModal({
   onRefresh,
   onSelectBookingId,
   onToast,
+  navPosition,
+  onPrevBooking,
+  onNextBooking,
 }: BookingDetailFullscreenModalProps) {
-  // ACTUAL PAYMENTS RECORDED IN SYSTEM (NO ESTIMATIONS OR PRESENTATION FIGURES)
-  const allActualPayments = useMemo(() => {
+  // ALL BOOKING PAYMENTS (split between active settlement payments & Void/Reversal audit archive)
+  const bookingAllPayments = useMemo(() => {
     return (data.payments || [])
-      .filter((p) => Number(p.bookingId) === Number(selectedBooking.id))
+      .filter((p) => Number(p.bookingId) === Number(selectedBooking.id) && !isRemittanceAdminFeePayment(p))
       .sort((a, b) => (b.transactionDate || "").localeCompare(a.transactionDate || ""));
   }, [data.payments, selectedBooking.id]);
+
+  // LA B2B parent/child integration metadata (prevents double-entry of revenue/booking)
+  const laLinkInfo = useMemo(() => extractLaB2bLink(selectedBooking), [selectedBooking]);
+  const laParentBooking = useMemo(
+    () =>
+      laLinkInfo.isPartOfLaB2b && laLinkInfo.parentBookingId
+        ? (data.bookings || []).find((b) => Number(b.id) === Number(laLinkInfo.parentBookingId)) || null
+        : null,
+    [data.bookings, laLinkInfo]
+  );
+  const laChildBookings = useMemo(() => {
+    if (selectedBooking.service !== "LA B2B") return [];
+    return (data.bookings || []).filter((b) => {
+      if (Number(b.id) === Number(selectedBooking.id)) return false;
+      const link = extractLaB2bLink(b);
+      return link.isPartOfLaB2b && Number(link.parentBookingId) === Number(selectedBooking.id);
+    });
+  }, [data.bookings, selectedBooking.id, selectedBooking.service]);
+  const laChildHppByCur = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const c of laChildBookings) {
+      const cur = costCur(c);
+      map[cur] = (map[cur] || 0) + Number(c.hpp || 0);
+    }
+    return Object.entries(map);
+  }, [laChildBookings]);
+
+  // Linked standalone Biaya Admin slips (POUT-ADM-...) referencing this booking via [BOOKING_ADMIN_FEE|REF:...] / [REMITTANCE_ADMIN_FEE|REF:...]
+  const linkedBookingAdminSlipsAll = useMemo(() => {
+    return (data.payments || [])
+      .filter((p) => isAdminFeeLinkedToBookingRef(p, selectedBooking.reference))
+      .sort((a, b) => (b.transactionDate || "").localeCompare(a.transactionDate || ""));
+  }, [data.payments, selectedBooking.reference]);
+
+  const linkedBookingAdminSlips = useMemo(
+    () => linkedBookingAdminSlipsAll.filter((p) => !isPaymentVoidedOrReversal(p)),
+    [linkedBookingAdminSlipsAll]
+  );
+
+  const archivedVoidPayments = useMemo(
+    () =>
+      [...bookingAllPayments, ...linkedBookingAdminSlipsAll].filter((p) =>
+        isPaymentVoidedOrReversal(p)
+      ),
+    [bookingAllPayments, linkedBookingAdminSlipsAll]
+  );
+
+  // ACTIVE SETTLEMENT PAYMENTS ONLY — excludes void/reversal and Non-Tagihan admin slips so Sell/HPP/balance progress stay 100% accurate
+  const allActualPayments = useMemo(
+    () => bookingAllPayments.filter((p) => !isPaymentVoidedOrReversal(p)),
+    [bookingAllPayments]
+  );
 
   const actualInPayments = useMemo(
     () => allActualPayments.filter((p) => (p.direction || "").toLowerCase() === "in"),
@@ -287,9 +388,22 @@ function BookingDetailFullscreenModal({
     [allActualPayments]
   );
 
-  // Filtered transactions for the actual payments table
+  const totalBookingAdminFeeIdr = useMemo(() => {
+    const inlineAdm = actualOutPayments.reduce((s, p) => s + Math.max(0, computePaymentAdminFeeBaseIdr(p)), 0);
+    const slipAdm = linkedBookingAdminSlips.reduce((s, p) => s + Math.max(0, Number(p.baseAmount || 0)), 0);
+    return inlineAdm + slipAdm;
+  }, [actualOutPayments, linkedBookingAdminSlips]);
+
+  // Filtered transactions for the actual payments table (includes linked Biaya Admin slips on ALL / OUT views)
   const filteredActualPayments = useMemo(() => {
-    return allActualPayments.filter((p) => {
+    const combined =
+      actualPaymentDirection === "IN"
+        ? allActualPayments
+        : [...allActualPayments, ...linkedBookingAdminSlips].sort((a, b) => {
+            const cmp = (b.transactionDate || "").localeCompare(a.transactionDate || "");
+            return cmp !== 0 ? cmp : Number(b.id || 0) - Number(a.id || 0);
+          });
+    return combined.filter((p) => {
       if (actualPaymentDirection === "IN" && (p.direction || "").toLowerCase() !== "in") return false;
       if (actualPaymentDirection === "OUT" && (p.direction || "").toLowerCase() !== "out") return false;
       if (actualPaymentSearch.trim()) {
@@ -313,7 +427,7 @@ function BookingDetailFullscreenModal({
       }
       return true;
     });
-  }, [allActualPayments, actualPaymentDirection, actualPaymentSearch, partyName, getAccountName]);
+  }, [allActualPayments, linkedBookingAdminSlips, actualPaymentDirection, actualPaymentSearch, partyName, getAccountName]);
 
   // Actual sums converted to each side's original contract currency (Agent: clientCurrency, Vendor: vendorCurrency)
   const sellCurrencyStr = sellCur(selectedBooking);
@@ -346,6 +460,38 @@ function BookingDetailFullscreenModal({
 
   const isSellFullyPaid = inProgress.isPaid;
   const isHppFullyPaid = outProgress.isPaid;
+
+  const bookingRunningProgressByPaymentId = useMemo(() => {
+    const map = new Map<
+      number,
+      { totalBill: number; remainingAfter: number; originCur: string }
+    >();
+    (["in", "out"] as const).forEach((side) => {
+      const originCur = side === "in" ? sellCurrencyStr : costCurrencyStr;
+      const totalBill = side === "in" ? totalSell : totalHpp;
+      const originRate = resolveBookingOriginRate(selectedBooking, side, allActualPayments);
+      const sideList = allActualPayments
+        .filter((p) => (p.direction || "").toLowerCase() === side)
+        .slice()
+        .sort((a, b) => {
+          const dCmp = (a.transactionDate || "").localeCompare(b.transactionDate || "");
+          return dCmp !== 0 ? dCmp : Number(a.id) - Number(b.id);
+        });
+      let cumPaid = 0;
+      sideList.forEach((p) => {
+        const conv = convertPaymentToOriginCurrency(p, originCur, originRate, totalBill);
+        const sign = side === "in" && isAgentAdminFeeChargePayment(p) ? -1 : 1;
+        cumPaid = Math.round((cumPaid + sign * conv.convertedAmount) * 100) / 100;
+        const rem = Math.max(0, Math.round((totalBill - cumPaid) * 100) / 100);
+        map.set(p.id, {
+          totalBill,
+          remainingAfter: rem,
+          originCur,
+        });
+      });
+    });
+    return map;
+  }, [selectedBooking, allActualPayments, sellCurrencyStr, costCurrencyStr, totalSell, totalHpp]);
 
   const [tenorSide, setTenorSide] = useState<"in" | "out">("in");
   const actualTenor = useMemo(
@@ -380,13 +526,205 @@ function BookingDetailFullscreenModal({
   const [openingSavedDocId, setOpeningSavedDocId] = useState<number | null>(null);
   const [correctionPayment, setCorrectionPayment] = useState<Payment | null>(null);
   const [showBookingCorrection, setShowBookingCorrection] = useState(false);
+  const [showEditBookingModal, setShowEditBookingModal] = useState(false);
+  const [showVoidArchive, setShowVoidArchive] = useState(false);
+  const [docsReloadTick, setDocsReloadTick] = useState(0);
+  const defaultCashAccId = String(
+    (data.accounts || []).find((a) => a.type === "ASSET" && !a.name.toLowerCase().includes("remittance"))?.id ||
+      (data.accounts || [])[0]?.id ||
+      ""
+  );
+  const defaultAdmAllocAccId = String(resolveDefaultAdminAllocationAccount(data.accounts || [])?.id || "");
+  const [showQuickAdminForm, setShowQuickAdminForm] = useState(false);
+  const [quickAdminChecked, setQuickAdminChecked] = useState(true);
+  const [quickAdminDate, setQuickAdminDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [quickAdminAmount, setQuickAdminAmount] = useState("");
+  const [quickAdminCurrency, setQuickAdminCurrency] = useState<"IDR" | "SAR" | "USD">("IDR");
+  const [quickAdminRate, setQuickAdminRate] = useState("1");
+  const [quickAdminNote, setQuickAdminNote] = useState("");
+  const [quickAdminAccountId, setQuickAdminAccountId] = useState(defaultCashAccId);
+  const [quickAdminAllocId, setQuickAdminAllocId] = useState(defaultAdmAllocAccId);
+  const [quickAdminAllocTouched, setQuickAdminAllocTouched] = useState(false);
+  const [quickAdminEvidenceRef, setQuickAdminEvidenceRef] = useState("");
+  const [quickAdminMethod, setQuickAdminMethod] = useState("Bank Transfer");
+  const [quickAdminRemittanceId, setQuickAdminRemittanceId] = useState("");
+  const [savingQuickAdmin, setSavingQuickAdmin] = useState(false);
+  const [quickAdminError, setQuickAdminError] = useState("");
+  const activeQuickRemittances = useMemo(
+    () => (data.remittances || []).filter((r) => r.status === "Active"),
+    [data.remittances]
+  );
+  const activeQuickDefaultAllocId = String(
+    resolveDefaultAdminAllocationAccount(data.accounts || [], {
+      method: quickAdminMethod,
+      isRemittance: quickAdminMethod === "Remittance",
+    })?.id || defaultAdmAllocAccId
+  );
+  const sortedQuickAdminAccounts = useMemo(
+    () =>
+      sortAdminAllocationAccounts(data.accounts || [], {
+        preferRemittance: quickAdminMethod === "Remittance",
+      }),
+    [data.accounts, quickAdminMethod]
+  );
+  const [showClientFeeAuthModal, setShowClientFeeAuthModal] = useState(false);
+  const [clientFeeAuthCur, setClientFeeAuthCur] = useState<"IDR" | "SAR" | "USD">(() => {
+    const c = String(selectedBooking.clientCurrency || selectedBooking.currency || "SAR").toUpperCase();
+    return c === "IDR" || c === "USD" || c === "SAR" ? c : "SAR";
+  });
+  const [clientFeeAuthAmt, setClientFeeAuthAmt] = useState("");
+  const [clientFeeAuthRate, setClientFeeAuthRate] = useState(() => {
+    const c = String(selectedBooking.clientCurrency || selectedBooking.currency || "SAR").toUpperCase();
+    return c === "IDR" ? "1" : String(Number(selectedBooking.clientContractRate) || getDefaultManualRate(c));
+  });
+  const [clientFeeAuthDesc, setClientFeeAuthDesc] = useState(`Biaya Administrasi Transfer Terotorisasi Kontrak (${selectedBooking.reference})`);
+  const [clientFeeAuthRef, setClientFeeAuthRef] = useState("");
+  const [clientFeeAuthEvidence, setClientFeeAuthEvidence] = useState("");
+  const [clientFeeAuthSaving, setClientFeeAuthSaving] = useState(false);
+  const [clientFeeAuthError, setClientFeeAuthError] = useState("");
   const bookingCancelled = isBookingCancelled(selectedBooking);
+  const editLogs = useMemo(() => extractBookingEditLogs(selectedBooking), [selectedBooking]);
+
+  const handleSaveClientFeeAuthorization = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setClientFeeAuthError("");
+    const amt = Number(clientFeeAuthAmt || 0);
+    const rateVal = clientFeeAuthCur === "IDR" ? 1 : Number(clientFeeAuthRate || 0);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setClientFeeAuthError("Nominal biaya admin Client harus lebih dari 0.");
+      return;
+    }
+    if (clientFeeAuthCur !== "IDR" && (!Number.isFinite(rateVal) || rateVal <= 0)) {
+      setClientFeeAuthError("Kurs konversi IDR harus lebih dari 0.");
+      return;
+    }
+    if (!clientFeeAuthRef.trim() || !clientFeeAuthEvidence.trim()) {
+      setClientFeeAuthError("Nomor Otorisasi Kontrak Client & Referensi Bukti Transfer wajib diisi.");
+      return;
+    }
+    setClientFeeAuthSaving(true);
+    try {
+      const idemp = `CLIENT-AUTH-${selectedBooking.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+      const res = await apiFetch("/api/fees/authorize-client-charge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bookingId: selectedBooking.id,
+          currency: clientFeeAuthCur,
+          amount: amt,
+          fxRate: rateVal,
+          description: clientFeeAuthDesc.trim() || `Biaya Administrasi Transfer (${selectedBooking.reference})`,
+          authorizationRef: clientFeeAuthRef.trim(),
+          evidenceRef: clientFeeAuthEvidence.trim(),
+          idempotencyKey: idemp,
+          actorUid: firebaseUser?.uid || "finance-operator",
+          actorEmail: firebaseUser?.email || null,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.error || "Gagal menyimpan otorisasi biaya admin Client.");
+      setClientFeeAuthAmt("");
+      setClientFeeAuthRef("");
+      setClientFeeAuthEvidence("");
+      setShowClientFeeAuthModal(false);
+      await onRefresh?.();
+      onToast?.(`Otorisasi biaya admin Client ${json.feeEntry?.feeNumber || ""} dicatat & tampil di Invoice Client.`);
+    } catch (err) {
+      setClientFeeAuthError(err instanceof Error ? err.message : "Gagal menyimpan otorisasi.");
+    } finally {
+      setClientFeeAuthSaving(false);
+    }
+  };
+
+  const handleSaveQuickBookingAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setQuickAdminError("");
+    const feeVal = Number(quickAdminAmount || 0);
+    if (!quickAdminChecked) {
+      setQuickAdminError("Centang terlebih dahulu untuk mengaktifkan pencatatan biaya admin.");
+      return;
+    }
+    if (!Number.isFinite(feeVal) || feeVal <= 0) {
+      setQuickAdminError("Nominal biaya admin harus lebih dari 0.");
+      return;
+    }
+    if (!quickAdminAccountId) {
+      setQuickAdminError("Pilih akun kas / bank sumber dana.");
+      return;
+    }
+    if (!quickAdminEvidenceRef.trim()) {
+      setQuickAdminError("Referensi bukti transfer biaya admin (Evidence Ref) wajib diisi.");
+      return;
+    }
+    if (quickAdminMethod === "Remittance" && !quickAdminRemittanceId) {
+      setQuickAdminError("Pilih mitra Remittance untuk metode pembayaran Remittance.");
+      return;
+    }
+    const partyId = Number(selectedBooking.vendorId || selectedBooking.clientId || 0);
+    if (!partyId) {
+      setQuickAdminError("Data pihak booking tidak ditemukan.");
+      return;
+    }
+    const effRate = quickAdminCurrency === "IDR" ? 1 : Number(quickAdminRate) || getDefaultManualRate(quickAdminCurrency);
+    const chosenAllocIdNum = Number(quickAdminAllocId || activeQuickDefaultAllocId) || undefined;
+    const chosenAllocAcc = chosenAllocIdNum
+      ? (data.accounts || []).find((a) => a.id === chosenAllocIdNum)
+      : undefined;
+    setSavingQuickAdmin(true);
+    try {
+      const res = await apiFetch("/api/payments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          direction: "out",
+          adminFeeMode: "BOOKING_ADMIN_FEE",
+          bookingId: selectedBooking.id,
+          partyId,
+          accountId: Number(quickAdminAccountId),
+          adminFeeAllocationAccountId: chosenAllocIdNum,
+          remittanceId: quickAdminMethod === "Remittance" ? Number(quickAdminRemittanceId) : undefined,
+          feeBearer: "COMPANY",
+          evidenceRef: quickAdminEvidenceRef.trim(),
+          requireFeeEvidence: true,
+          idempotencyKey: `QUICK-ADM-${selectedBooking.id}-${Date.now()}`,
+          chargeAdminFeeToAgent: false,
+          method: quickAdminMethod,
+          currency: quickAdminCurrency,
+          amount: feeVal,
+          actualRate: effRate,
+          transactionDate: quickAdminDate,
+          description: `Biaya Admin Booking ${selectedBooking.reference}`,
+          adminFeeNote: quickAdminNote.trim(),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.error || "Gagal mencatat biaya admin booking.");
+      setQuickAdminAmount("");
+      setQuickAdminNote("");
+      setQuickAdminEvidenceRef("");
+      setQuickAdminMethod("Bank Transfer");
+      setQuickAdminRemittanceId("");
+      setQuickAdminAllocTouched(false);
+      setQuickAdminAllocId(defaultAdmAllocAccId);
+      setShowQuickAdminForm(false);
+      await onRefresh?.();
+      onToast?.(
+        `Biaya admin perusahaan ${selectedBooking.reference} berhasil dicatat ke Fee Ledger & COA ${
+          chosenAllocAcc ? `${chosenAllocAcc.code} (${chosenAllocAcc.name})` : "5910 / 5920"
+        } (non-tagihan Client).`
+      );
+    } catch (err) {
+      setQuickAdminError(err instanceof Error ? err.message : "Gagal mencatat biaya admin.");
+    } finally {
+      setSavingQuickAdmin(false);
+    }
+  };
 
   useEffect(() => {
     if (detailTab !== "parties-docs") return;
     let cancelled = false;
     setLoadingSavedDocs(true);
-    fetch(`/api/documents?bookingId=${selectedBooking.id}&pageSize=12`, { cache: "no-store" })
+    apiFetch(`/api/documents?bookingId=${selectedBooking.id}&pageSize=12`, { cache: "no-store" })
       .then((res) => res.json())
       .then((json) => {
         if (cancelled) return;
@@ -401,7 +739,15 @@ function BookingDetailFullscreenModal({
     return () => {
       cancelled = true;
     };
-  }, [detailTab, selectedBooking.id]);
+  }, [
+    detailTab,
+    selectedBooking.id,
+    docsReloadTick,
+    allActualPayments.length,
+    selectedBooking.sell,
+    selectedBooking.hpp,
+    selectedBooking.description,
+  ]);
 
   const handleOpenSavedDoc = async (docItem: BookingSavedDocSummary) => {
     if (!onOpenBookingDocument) {
@@ -409,11 +755,17 @@ function BookingDetailFullscreenModal({
       handleCloseDetail();
       return;
     }
-    const targetType: "INVOICE" | "CL" | "RECEIPT" =
-      docItem.documentType === "CL" ? "CL" : docItem.documentType === "RECEIPT" ? "RECEIPT" : "INVOICE";
+    const targetType: "INVOICE" | "CL" | "RECEIPT" | "VOUCHER" =
+      docItem.documentType === "CL"
+        ? "CL"
+        : docItem.documentType === "RECEIPT"
+          ? "RECEIPT"
+          : docItem.documentType === "VOUCHER"
+            ? "VOUCHER"
+            : "INVOICE";
     setOpeningSavedDocId(docItem.id);
     try {
-      const res = await fetch(`/api/documents/${docItem.id}`, { cache: "no-store" });
+      const res = await apiFetch(`/api/documents/${docItem.id}`, { cache: "no-store" });
       const json = await res.json();
       if (res.ok && json.document) {
         onOpenBookingDocument(targetType, selectedBooking, undefined, {
@@ -432,6 +784,8 @@ function BookingDetailFullscreenModal({
       payments: data.payments || [],
       parties: data.parties || [],
       accounts: data.accounts || [],
+      feeLedger: data.feeLedger || [],
+      journalEntries: data.journalEntries || [],
       filters: {
         tab: statementTab,
         partyId: statementTab === "Client" ? String(selectedBooking.clientId) : statementTab === "Vendor" ? String(selectedBooking.vendorId) : "all",
@@ -446,241 +800,204 @@ function BookingDetailFullscreenModal({
         showTenorInfo: true,
       },
     });
-  }, [selectedBooking, data.payments, data.parties, data.accounts, statementTab]);
+  }, [selectedBooking, data.payments, data.parties, data.accounts, data.feeLedger, data.journalEntries, statementTab]);
+
+  // Keyboard ergonomics inside the slide-over: ArrowLeft/ArrowRight step Prev/Next; Escape closes
+  const hasNestedModalOpen =
+    statementModalOpen || showEditBookingModal || showBookingCorrection || Boolean(correctionPayment) || showClientFeeAuthModal;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (hasNestedModalOpen) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        handleCloseDetail();
+      } else if (!isEditable && e.key === "ArrowLeft" && onPrevBooking) {
+        e.preventDefault();
+        onPrevBooking();
+      } else if (!isEditable && e.key === "ArrowRight" && onNextBooking) {
+        e.preventDefault();
+        onNextBooking();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hasNestedModalOpen, handleCloseDetail, onPrevBooking, onNextBooking]);
+
+  const productCaps = useMemo(
+    () => getProductCapabilities(selectedBooking.service),
+    [selectedBooking.service]
+  );
+  const canShowMobilePass =
+    Boolean(onOpenMobilePass) && isRouteRelevantForBooking(selectedBooking);
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex ${
-        detailFullscreen ? "p-0" : "p-2 sm:p-4 items-center justify-center"
-      } bg-slate-950/80 backdrop-blur-xs transition-all duration-150`}
+      className={`fixed inset-0 z-50 flex justify-end transition-colors ${
+        detailFullscreen ? "bg-slate-950/60" : "bg-slate-950/35 backdrop-blur-[1px] slide-over-scrim"
+      }`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !hasNestedModalOpen) handleCloseDetail();
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Detail booking ${selectedBooking.reference}`}
     >
       <div
-        className={`flex flex-col bg-white shadow-2xl overflow-hidden ${
+        className={`flex flex-col bg-white shadow-2xl overflow-hidden h-full min-w-0 ${
           detailFullscreen
-            ? "w-full h-full rounded-none"
-            : "w-full max-w-6xl max-h-[94vh] rounded-2xl border border-slate-700/40"
+            ? "w-full rounded-none"
+            : "w-full max-w-[780px] border-l border-slate-200/90 slide-over-panel"
         }`}
       >
         {/* ============================================================= */}
-        {/* 1. FULLSCREEN TOP HEADER                                       */}
+        {/* 1. STICKY SLIDE-OVER HEADER (Identity + Prev/Next + Close)    */}
         {/* ============================================================= */}
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 bg-[#0f172a] px-4 py-3 text-white border-b border-slate-800 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="sticky top-0 z-20 flex items-center justify-between gap-3 bg-gradient-to-r from-[#002B8F] to-[#0D47C9] px-4 py-3 text-white border-b border-[#002B8F]/80 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <div
-              className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl border ${getServiceBadgeColor(
+              className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl border ${getServiceBadgeColor(
                 selectedBooking.service
               )}`}
             >
               {React.createElement(getServiceIcon(selectedBooking.service), {
-                size: 22,
+                size: 19,
               })}
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-mono text-base sm:text-lg font-black tracking-tight text-white">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-mono text-sm sm:text-base font-black tracking-tight text-white tabular-nums">
                   {selectedBooking.reference}
                 </span>
                 <button
                   type="button"
                   onClick={() => handleCopyRef(selectedBooking.reference)}
-                  className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 hover:bg-slate-700 hover:text-white transition"
+                  className="inline-flex items-center gap-1 rounded bg-white/12 px-1.5 py-0.5 text-[10px] font-semibold text-white/85 hover:bg-white/22 hover:text-white transition"
                   title="Salin nomor booking"
                 >
                   {copiedRef ? (
                     <>
-                      <Check size={11} className="text-emerald-400" />
-                      <span className="text-emerald-400">Tersalin</span>
+                      <Check size={10} className="text-emerald-300" />
+                      <span className="text-emerald-300">Tersalin</span>
                     </>
                   ) : (
                     <>
-                      <Copy size={11} />
-                      <span>Salin</span>
+                      <Copy size={10} />
+                      <span className="hidden sm:inline">Salin</span>
                     </>
                   )}
                 </button>
-
                 <span
-                  className={`rounded px-2 py-0.5 text-[10px] font-extrabold border ${getServiceBadgeColor(
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold border ${getServiceBadgeColor(
                     selectedBooking.service
                   )}`}
                 >
-                  {selectedBooking.service}
+                  {getServiceDisplayLabel(selectedBooking.service)}
                 </span>
-
                 <span
-                  className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold border ${
                     bookingCancelled
-                      ? "bg-rose-950 text-rose-300 border border-rose-800"
+                      ? "bg-rose-950 text-rose-200 border-rose-700"
                       : temporal.isExpired
-                      ? "bg-slate-800 text-slate-400 border border-slate-700"
-                      : "bg-emerald-950 text-emerald-300 border border-emerald-800"
+                      ? "bg-slate-800 text-slate-300 border-slate-600"
+                      : "bg-emerald-950 text-emerald-200 border-emerald-700"
                   }`}
                 >
                   {bookingCancelled ? "DIBATALKAN" : temporal.statusLabel}
                 </span>
-
-                <span
-                  className={`rounded px-2 py-0.5 text-[10px] font-bold border tabular-nums ${
-                    bookingCancelled
-                      ? "bg-rose-950 text-rose-300 border-rose-800"
-                      : isSellFullyPaid
-                      ? "bg-emerald-950 text-emerald-300 border-emerald-800"
-                      : actualInTotalCur > 0
-                      ? "bg-sky-950 text-sky-300 border-sky-800"
-                      : "bg-amber-950 text-amber-300 border-amber-800"
-                  }`}
-                >
-                  {bookingCancelled
-                    ? "Cancelled"
-                    : isSellFullyPaid
-                    ? "Agent Lunas 100%"
-                    : actualInTotalCur > 0
-                    ? `Agent ${formatPaymentPct(inProgress.percentage)}`
-                    : "Agent 0%"}
-                </span>
-
-                <span
-                  className={`rounded px-2 py-0.5 text-[10px] font-bold border tabular-nums ${
-                    bookingCancelled
-                      ? "bg-slate-800 text-slate-400 border-slate-700"
-                      : isHppFullyPaid
-                      ? "bg-emerald-950 text-emerald-300 border-emerald-800"
-                      : actualOutTotalCur > 0
-                      ? "bg-amber-950 text-amber-300 border-amber-800"
-                      : "bg-slate-800 text-slate-300 border-slate-700"
-                  }`}
-                >
-                  {bookingCancelled
-                    ? "Vendor Closed"
-                    : isHppFullyPaid
-                    ? "Vendor Lunas 100%"
-                    : actualOutTotalCur > 0
-                    ? `Vendor ${formatPaymentPct(outProgress.percentage)}`
-                    : "Vendor 0%"}
-                </span>
+                {specProfile.hcnResvNumber && (
+                  <span className="hidden sm:inline rounded bg-amber-950/90 border border-amber-700 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-200">
+                    HCN: {specProfile.hcnResvNumber}
+                  </span>
+                )}
               </div>
 
-              <div className="flex items-center gap-2 text-xs text-slate-300 mt-0.5 truncate">
-                <span className="font-bold text-white truncate">
-                  {partyName(selectedBooking.clientId)}
-                </span>
-                <span className="text-slate-500">·</span>
-                <span className="text-slate-400">
-                  Tgl Order: {formatDmy(selectedBooking.invoiceDate)}
-                </span>
-                <span className="text-slate-500 hidden sm:inline">·</span>
-                <span className="text-slate-400 hidden sm:inline">
-                  Status: <strong className="text-slate-200">{selectedBooking.status}</strong>
-                </span>
+              <div className="flex items-center gap-1.5 text-[11px] text-slate-200/90 mt-0.5 truncate">
+                <strong className="text-white truncate">{partyName(selectedBooking.clientId)}</strong>
+                <span className="text-white/40">·</span>
+                <span className="tabular-nums shrink-0">{formatDmy(selectedBooking.invoiceDate)}</span>
+                {editLogs.length > 0 && (
+                  <>
+                    <span className="text-white/40">·</span>
+                    <span className="inline-flex items-center gap-1 text-indigo-200 shrink-0" title={editLogs[0]?.editNote}>
+                      <History size={10} />
+                      {editLogs.length}x
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
 
-          {/* Header Action Buttons */}
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {!bookingCancelled && (
-              <>
+          {/* Right controls: Prev / Counter / Next + Expand + Close */}
+          <div className="flex items-center gap-1 shrink-0">
+            {navPosition && navPosition.total > 1 && (
+              <div className="inline-flex items-center rounded-lg border border-white/20 bg-white/10 mr-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    openPayment("in", selectedBooking);
-                    handleCloseDetail();
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-500 transition"
+                  onClick={onPrevBooking}
+                  disabled={!onPrevBooking}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-l-lg text-white hover:bg-white/20 disabled:opacity-35 disabled:hover:bg-transparent transition"
+                  title="Booking sebelumnya (←)"
+                  aria-label="Booking sebelumnya"
                 >
-                  <ArrowDownLeft size={14} />
-                  <span className="hidden sm:inline">Pay In (Uang Masuk)</span>
-                  <span className="sm:hidden">Pay In</span>
+                  <ChevronLeft size={16} />
                 </button>
-
+                <span className="px-1.5 text-[11px] font-bold tabular-nums text-white/90 select-none border-x border-white/15">
+                  {navPosition.index + 1}/{navPosition.total}
+                </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    openPayment("out", selectedBooking);
-                    handleCloseDetail();
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-amber-500 transition"
+                  onClick={onNextBooking}
+                  disabled={!onNextBooking}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-r-lg text-white hover:bg-white/20 disabled:opacity-35 disabled:hover:bg-transparent transition"
+                  title="Booking berikutnya (→)"
+                  aria-label="Booking berikutnya"
                 >
-                  <ArrowUpRight size={14} />
-                  <span className="hidden sm:inline">Pay Out (Vendor)</span>
-                  <span className="sm:hidden">Pay Out</span>
+                  <ChevronRight size={16} />
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowBookingCorrection(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-700/90 border border-rose-500/60 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-rose-600 transition"
-                  title="Koreksi Booking / Buat Pengganti / Batalkan tanpa mengubah riwayat kas lama"
-                >
-                  <Ban size={13} />
-                  <span className="hidden lg:inline">Koreksi / Batalkan</span>
-                  <span className="lg:hidden">Koreksi</span>
-                </button>
-              </>
+              </div>
             )}
 
             <button
               type="button"
-              onClick={() => {
-                if (onOpenBookingDocument) {
-                  onOpenBookingDocument("INVOICE", selectedBooking);
-                } else {
-                  onNavigate(`/invoice?bookingId=${selectedBooking.id}&new=invoice`);
-                  handleCloseDetail();
-                }
-              }}
-              className="hidden md:inline-flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-3 py-1.5 text-xs font-bold text-slate-200 hover:bg-slate-700 transition"
-              title="Pratinjau, cetak, atau simpan Invoice / CL / Kwitansi sesuai data booking"
-            >
-              <FileText size={14} /> Buat Dokumen
-            </button>
-
-            {/* Statement of Account (SOA) Button */}
-            <button
-              type="button"
-              onClick={() => {
-                setStatementTab("Client");
-                setStatementModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 px-3 py-1.5 text-xs font-bold text-white shadow-xs transition"
-              title="Buka Statement of Account (Rekening Koran Booking & History Payment A4)"
-            >
-              <Printer size={13} />
-              <span className="hidden sm:inline">Statement SOA</span>
-              <span className="sm:hidden">SOA</span>
-            </button>
-
-            {/* Toggle Fullscreen / Windowed */}
-            <button
-              type="button"
               onClick={() => setDetailFullscreen((prev) => !prev)}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
-              title={detailFullscreen ? "Kecilkan Tampilan" : "Tampilan Layar Penuh"}
-              aria-label="Toggle Fullscreen"
+              className="hidden sm:inline-flex h-8 w-8 items-center justify-center rounded-lg text-white/80 hover:bg-white/15 hover:text-white transition"
+              title={detailFullscreen ? "Kembali ke Panel Samping" : "Perluas Layar Penuh"}
+              aria-label={detailFullscreen ? "Kembali ke Panel Samping" : "Perluas Layar Penuh"}
             >
-              {detailFullscreen ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+              {detailFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
             </button>
 
-            {/* Close button */}
             <button
               type="button"
               onClick={handleCloseDetail}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition ml-1"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-white hover:bg-white/25 transition"
               title="Tutup (Esc)"
-              aria-label="Tutup"
+              aria-label="Tutup panel detail"
             >
-              <X size={20} />
+              <X size={18} />
             </button>
           </div>
         </div>
 
         {/* ============================================================= */}
+        {/* INDEPENDENT SCROLLABLE AREA (Summary + Tabs + Content)        */}
+        {/* ============================================================= */}
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain bg-[#F4F4F4]">
+        {/* ============================================================= */}
         {/* 2. FINANCIAL RECONCILIATION SUMMARY BAR (AKTUAL KAS)          */}
         {/* ============================================================= */}
-        <div className="bg-slate-100/90 border-b border-slate-200 px-4 py-3 shrink-0">
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+        <div className="bg-[#ECEEF2] border-b border-[#E2E6ED] px-4 py-3">
+          <div className={`grid gap-2 ${detailFullscreen ? "grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5" : "grid-cols-2 sm:grid-cols-3"}`}>
             {/* Card 1: Nilai Kontrak Jual (Sell) */}
-            <div className="rounded-xl border border-slate-200 bg-white p-2.5 shadow-xs">
+            <div className="rounded-xl border border-[#E2E6ED] bg-[#FFFFFF] p-2.5 shadow-xs">
               <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-500">
                 <span>Harga Jual Kontrak</span>
                 <Coins size={12} className="text-slate-400" />
@@ -729,7 +1046,11 @@ function BookingDetailFullscreenModal({
                 />
               </div>
               <div className="text-[10px] text-emerald-800 font-semibold mt-1 truncate">
-                {isSellFullyPaid
+                {(inProgress.agentAdminChargeOriginal || 0) > 0
+                  ? `Bruto ${money(inProgress.grossPaidOriginal ?? inProgress.paidOriginal, sellCurrencyStr)} − Pot. Adm ${money(inProgress.agentAdminChargeOriginal || 0, sellCurrencyStr)} · ${
+                      isSellFullyPaid ? "Lunas 100%" : `Sisa: ${money(remainingClientReceivable, sellCurrencyStr)}`
+                    }`
+                  : isSellFullyPaid
                   ? "Lunas 100% di Kas"
                   : `Sisa Piutang: ${money(remainingClientReceivable, sellCurrencyStr)}`}
               </div>
@@ -769,14 +1090,18 @@ function BookingDetailFullscreenModal({
                 {sameSideCurrency ? money(actualNetCashCur, sellCurrencyStr) : money(actualNetCashIdr, "IDR")}
               </div>
               <div className="text-[10px] text-sky-700 mt-0.5 truncate">
-                {sameSideCurrency
+                {totalBookingAdminFeeIdr > 0
+                  ? (inProgress.agentAdminChargeIdr || 0) > 0
+                    ? `Biaya Admin: −${money(totalBookingAdminFeeIdr, "IDR")} (${money(inProgress.agentAdminChargeIdr || 0, "IDR")} dibebankan Agen)`
+                    : `Biaya Admin: −${money(totalBookingAdminFeeIdr, "IDR")} (Non-Tagihan)`
+                  : sameSideCurrency
                   ? `Realisasi IDR: ${money(actualNetCashIdr, "IDR")}`
                   : `Lintas valuta (${sellCurrencyStr} vs ${costCurrencyStr}) · Basis IDR`}
               </div>
             </div>
 
             {/* Card 5: Gross Margin Kontrak vs Realisasi */}
-            <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-2.5 shadow-xs col-span-2 sm:col-span-1">
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-2.5 shadow-xs sm:col-span-2 md:col-span-1">
               <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-indigo-800">
                 <span>Laba Kotor Kontrak</span>
                 <TrendingUp size={13} className="text-indigo-600" />
@@ -792,26 +1117,100 @@ function BookingDetailFullscreenModal({
         </div>
 
         {/* ============================================================= */}
+        {/* 2b. LA B2B INTEGRATION BANNER (ANTI DOUBLE-ENTRY)             */}
+        {/* ============================================================= */}
+        {laLinkInfo.isPartOfLaB2b && (
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[#1d4ed8]/20 bg-[#EEF3FC] px-4 py-2 text-xs text-[#002B8F]">
+            <div className="flex min-w-0 items-center gap-2">
+              <Link2 size={14} className="shrink-0 text-[#1d4ed8]" />
+              <span className="truncate">
+                Bagian dari paket LA B2B{" "}
+                <strong>{laLinkInfo.parentReference}</strong>
+                {laLinkInfo.parentPackageName ? ` · ${laLinkInfo.parentPackageName}` : ""}{" "}
+                <span className="text-[11px] font-semibold text-slate-600">
+                  ({laLinkInfo.excludesRevenueFromTotals ? "Omzet & AR ikut induk — tidak dihitung ganda" : "Tagihan terpisah"})
+                </span>
+              </span>
+            </div>
+            {laParentBooking && (
+              <button
+                type="button"
+                onClick={async () => {
+                  onSelectBookingId?.(laParentBooking.id);
+                  await onRefresh?.();
+                }}
+                className="shrink-0 rounded-md border border-[#002B8F]/30 bg-white px-2.5 py-1 text-[11px] font-bold text-[#002B8F] transition hover:bg-blue-50"
+              >
+                Buka Induk {laParentBooking.reference}
+              </button>
+            )}
+          </div>
+        )}
+
+        {selectedBooking.service === "LA B2B" && laChildBookings.length > 0 && (
+          <div className="shrink-0 border-b border-[#1d4ed8]/20 bg-[#EEF3FC]/70 px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <span className="inline-flex items-center gap-1.5 font-extrabold text-[#002B8F]">
+                <Link2 size={13} className="text-[#1d4ed8]" />
+                <span>Komponen Booking Terintegrasi ({laChildBookings.length})</span>
+              </span>
+              {laChildHppByCur.length > 0 && (
+                <span className="font-mono text-[11px] font-bold text-slate-700">
+                  Total HPP Komponen:{" "}
+                  {laChildHppByCur.map(([cur, val]) => formatCurrency(val, cur)).join(" · ")}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {laChildBookings.map((child) => {
+                const cLink = extractLaB2bLink(child);
+                return (
+                  <button
+                    key={child.id}
+                    type="button"
+                    onClick={async () => {
+                      onSelectBookingId?.(child.id);
+                      await onRefresh?.();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] text-slate-800 transition hover:border-[#002B8F] hover:text-[#002B8F]"
+                    title={`Vendor: ${partyName(child.vendorId)} · ${child.description}`}
+                  >
+                    <strong className="text-[#002B8F]">{child.reference}</strong>
+                    <span className="text-slate-500">({getServiceDisplayLabel(child.service)})</span>
+                    <span className="font-mono font-bold text-amber-800">
+                      HPP {formatCurrency(child.hpp, costCur(child))}
+                    </span>
+                    <span className="text-[10px] font-semibold text-emerald-700">
+                      {cLink.excludesRevenueFromTotals ? "· Ikut Omzet" : "· Terpisah"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* ============================================================= */}
         {/* 3. NAVIGATION TABS BAR                                         */}
         {/* ============================================================= */}
-        <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 shrink-0 overflow-x-auto">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-[#E2E6ED] bg-[#FFFFFF] px-4 overflow-x-auto shadow-[0_1px_0_rgba(15,23,42,0.04)]">
           <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => setDetailTab("actual-payments")}
               className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-3 text-xs font-bold transition whitespace-nowrap ${
                 detailTab === "actual-payments"
-                  ? "border-[#16325c] text-[#16325c] bg-slate-50/50"
-                  : "border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-800"
+                  ? "border-[#FF5A00] text-[#002B8F] bg-[#FFF2EA]/70"
+                  : "border-transparent text-slate-500 hover:border-[#CBD2DF] hover:text-[#002B8F]"
               }`}
             >
-              <Receipt size={14} className={detailTab === "actual-payments" ? "text-[#16325c]" : "text-slate-400"} />
+              <Receipt size={14} className={detailTab === "actual-payments" ? "text-[#FF5A00]" : "text-slate-400"} />
               <span>Riwayat Pembayaran Aktual (IN &amp; OUT)</span>
               <span
                 className={`rounded-full px-2 py-0.5 text-[10px] font-black ${
                   detailTab === "actual-payments"
-                    ? "bg-[#16325c] text-white"
-                    : "bg-slate-200 text-slate-700"
+                    ? "bg-[#FF5A00] text-white"
+                    : "bg-[#EBF1FD] text-[#002B8F]"
                 }`}
               >
                 {allActualPayments.length}
@@ -823,13 +1222,13 @@ function BookingDetailFullscreenModal({
               onClick={() => setDetailTab("tenor-schedule")}
               className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-3 text-xs font-bold transition whitespace-nowrap ${
                 detailTab === "tenor-schedule"
-                  ? "border-[#16325c] text-[#16325c] bg-slate-50/50"
-                  : "border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-800"
+                  ? "border-[#FF5A00] text-[#002B8F] bg-[#FFF2EA]/70"
+                  : "border-transparent text-slate-500 hover:border-[#CBD2DF] hover:text-[#002B8F]"
               }`}
             >
-              <CalendarRange size={14} className={detailTab === "tenor-schedule" ? "text-[#16325c]" : "text-slate-400"} />
+              <CalendarRange size={14} className={detailTab === "tenor-schedule" ? "text-[#FF5A00]" : "text-slate-400"} />
               <span>Skema Tenor &amp; Realisasi Kas</span>
-              <span className="rounded-full bg-blue-100 text-blue-800 px-2 py-0.5 text-[10px] font-bold">
+              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${detailTab === "tenor-schedule" ? "bg-[#FF5A00] text-white" : "bg-[#EBF1FD] text-[#002B8F]"}`}>
                 {actualInTenor.entries.length > 0 ? `${actualInTenor.entries.length} Aktual` : "Fleksibel"}
               </span>
             </button>
@@ -839,11 +1238,11 @@ function BookingDetailFullscreenModal({
               onClick={() => setDetailTab("service-specs")}
               className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-3 text-xs font-bold transition whitespace-nowrap ${
                 detailTab === "service-specs"
-                  ? "border-[#16325c] text-[#16325c] bg-slate-50/50"
-                  : "border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-800"
+                  ? "border-[#FF5A00] text-[#002B8F] bg-[#FFF2EA]/70"
+                  : "border-transparent text-slate-500 hover:border-[#CBD2DF] hover:text-[#002B8F]"
               }`}
             >
-              <Tag size={14} className={detailTab === "service-specs" ? "text-[#16325c]" : "text-slate-400"} />
+              <Tag size={14} className={detailTab === "service-specs" ? "text-[#FF5A00]" : "text-slate-400"} />
               <span>Rincian Layanan &amp; Komponen</span>
             </button>
 
@@ -852,11 +1251,11 @@ function BookingDetailFullscreenModal({
               onClick={() => setDetailTab("parties-docs")}
               className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-3 text-xs font-bold transition whitespace-nowrap ${
                 detailTab === "parties-docs"
-                  ? "border-[#16325c] text-[#16325c] bg-slate-50/50"
-                  : "border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-800"
+                  ? "border-[#FF5A00] text-[#002B8F] bg-[#FFF2EA]/70"
+                  : "border-transparent text-slate-500 hover:border-[#CBD2DF] hover:text-[#002B8F]"
               }`}
             >
-              <Users size={14} className={detailTab === "parties-docs" ? "text-[#16325c]" : "text-slate-400"} />
+              <Users size={14} className={detailTab === "parties-docs" ? "text-[#FF5A00]" : "text-slate-400"} />
               <span>Pihak Terkait &amp; Dokumen</span>
             </button>
           </div>
@@ -869,9 +1268,9 @@ function BookingDetailFullscreenModal({
         </div>
 
         {/* ============================================================= */}
-        {/* 4. MAIN SCROLLABLE BODY AREA                                  */}
+        {/* 4. TAB CONTENT                                                */}
         {/* ============================================================= */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 bg-slate-50/60">
+        <div className="p-4 sm:p-5 bg-[#F4F4F4]">
           {/* ----------------------------------------------------------- */}
           {/* TAB 1: RIWAYAT PEMBAYARAN AKTUAL (IN & OUT)                */}
           {/* ----------------------------------------------------------- */}
@@ -893,7 +1292,7 @@ function BookingDetailFullscreenModal({
               </div>
 
               {/* Filter and Search Bar for Actual Transactions */}
-              <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-3 rounded-xl border border-slate-200 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3 bg-[#FFFFFF] p-3 rounded-xl border border-[#E2E6ED] shadow-xs">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-xs font-bold text-slate-500 mr-1 flex items-center gap-1">
                     <Filter size={13} /> Filter:
@@ -903,8 +1302,8 @@ function BookingDetailFullscreenModal({
                     onClick={() => setActualPaymentDirection("ALL")}
                     className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
                       actualPaymentDirection === "ALL"
-                        ? "bg-[#16325c] text-white shadow-xs"
-                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        ? "bg-[#002B8F] text-white shadow-xs"
+                        : "bg-[#ECEEF2] text-[#002B8F] hover:bg-[#E2E6ED]"
                     }`}
                   >
                     Semua Transaksi ({allActualPayments.length})
@@ -954,106 +1353,482 @@ function BookingDetailFullscreenModal({
                     )}
                   </div>
 
+                  {!bookingCancelled && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickAdminError("");
+                        setQuickAdminChecked(true);
+                        setShowQuickAdminForm((prev) => !prev);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold border transition ${
+                        showQuickAdminForm
+                          ? "bg-orange-600 text-white border-orange-600"
+                          : "bg-orange-50 text-orange-800 border-orange-200 hover:bg-orange-100"
+                      }`}
+                      title="Tambah biaya admin booking / pembayaran (otomatis potong kas & masuk COA 5910 / 5920 tanpa ubah tagihan invoice)"
+                    >
+                      <Plus size={13} />
+                      <span>Biaya Admin</span>
+                    </button>
+                  )}
+
                   <TableExportButton
                     size="xs"
                     disabled={filteredActualPayments.length === 0}
-                    getData={() => ({
-                      filename: `Pembayaran-${selectedBooking.reference}-${today()}`,
-                      sheetName: "Pembayaran Riil",
-                      title: `Riwayat Pembayaran Riil — ${selectedBooking.reference}`,
-                      subtitle: `Filter Arah: ${actualPaymentDirection} · ${filteredActualPayments.length} transaksi`,
-                      headers: [
-                        "No. Transaksi",
-                        "Tanggal",
-                        "Aliran Kas",
-                        "Pihak (Klien / Vendor)",
-                        "Akun Kas / Bank",
-                        "Metode",
-                        "Termin",
-                        "Kurs Transaksi (IDR)",
-                        "Nominal Bayar",
-                        "Mata Uang Bayar",
-                        "Nominal IDR",
-                        "Ekuivalen Booking",
-                        "Mata Uang Booking",
-                        "Kurs Mata Uang Asal",
-                        "Kontribusi Tagihan (%)",
-                        "Keterangan",
-                        "Catatan",
-                        "Status",
-                      ],
-                      rows: filteredActualPayments.map((p) => {
-                        const isDirIn = (p.direction || "").toLowerCase() === "in";
+                    getData={() => {
+                      const totalBookingOutAdmIdr = filteredActualPayments
+                        .filter((p) => !isPaymentVoidedOrReversal(p) && (p.direction || "").toLowerCase() === "out")
+                        .reduce(
+                          (s, p) =>
+                            s +
+                            Math.max(
+                              0,
+                              isRemittanceAdminFeePayment(p)
+                                ? Number(p.baseAmount || 0)
+                                : computePaymentAdminFeeBaseIdr(p)
+                            ),
+                          0
+                        );
+                      const dataRows = filteredActualPayments.map((p) => {
+                        const isAdmSlip = isRemittanceAdminFeePayment(p);
+                        const isAgentCharge = isAgentAdminFeeChargePayment(p);
+                        const isDirIn = !isAdmSlip && (p.direction || "").toLowerCase() === "in";
+                        const isChargedToAgent = !isAdmSlip && !isDirIn && isPaymentAdminFeeChargedToAgent(p);
+                        const signMul = isAgentCharge ? -1 : 1;
                         const targetOriginCur = isDirIn ? sellCurrencyStr : costCurrencyStr;
                         const targetRate = resolveBookingOriginRate(selectedBooking, isDirIn ? "in" : "out", allActualPayments);
                         const targetBill = isDirIn ? totalSell : totalHpp;
-                        const conv = convertPaymentToOriginCurrency(p, targetOriginCur, targetRate, targetBill);
-                        const bMilestone = bTenor?.milestones?.find(
-                          (m) => String(m.termin) === String(p.termin)
-                        );
+                        const conv = !isAdmSlip ? convertPaymentToOriginCurrency(p, targetOriginCur, targetRate, targetBill) : null;
+                        const runInfo = !isAdmSlip ? bookingRunningProgressByPaymentId.get(p.id) : undefined;
+                        const bMilestone = !isAdmSlip && !isAgentCharge
+                          ? bTenor?.milestones?.find((m) => String(m.termin) === String(p.termin))
+                          : undefined;
+                        const sourceLbl = resolvePaymentSourceLabel(p, data.parties, data.accounts || []);
+                        const destLbl = resolvePaymentDestinationLabel(p, data.parties, data.accounts || []);
+                        const feeBaseIdr = isAdmSlip
+                          ? Number(p.baseAmount || 0)
+                          : isDirIn
+                          ? 0
+                          : computePaymentAdminFeeBaseIdr(p);
+                        const admNote = !isDirIn ? extractPaymentAdminFeeNote(p.notes) : "";
+                        const netKasIdr = computePaymentCashDeltaIdr(p);
+                        const admAcc = feeBaseIdr > 0 && !isChargedToAgent
+                          ? ((data.accounts || []).find((a) => a.id === p.adminFeeAllocationAccountId) || resolveDefaultAdminAllocationAccount(data.accounts || [], { method: p.method }))
+                          : null;
                         return [
                           p.number,
                           p.transactionDate,
-                          isDirIn ? "Pay In (Agent)" : "Pay Out (Vendor)",
+                          isAgentCharge
+                            ? "Potongan Adm Agen (Non-Kas)"
+                            : isAdmSlip
+                            ? "Biaya Admin (Non-Tagihan)"
+                            : isDirIn
+                            ? "Pay In (Agent)"
+                            : "Pay Out (Vendor)",
                           partyName(p.partyId),
                           getAccountName(p.accountId),
+                          sourceLbl,
+                          destLbl,
                           p.method || "Bank Transfer",
-                          bMilestone
+                          isAgentCharge
+                            ? "Potongan Adm Agen"
+                            : bMilestone
                             ? `T${bMilestone.termin}: ${bMilestone.name}`
-                            : p.termin
+                            : p.termin && !isAdmSlip
                             ? `Termin ${p.termin}`
                             : "",
-                          conv.transactionRate,
-                          conv.paymentAmount,
-                          conv.paymentCurrency,
-                          conv.baseIdr,
-                          conv.convertedAmount,
-                          conv.originCurrency,
-                          conv.originRate,
-                          conv.percentageOfTotal,
+                          conv ? conv.transactionRate : Number(p.actualRate || 1),
+                          signMul * (conv ? conv.paymentAmount : Number(p.amount || 0)),
+                          conv ? conv.paymentCurrency : (p.currency || "IDR"),
+                          signMul * (conv ? conv.baseIdr : Number(p.baseAmount || 0)),
+                          feeBaseIdr,
+                          admNote,
+                          isAgentCharge
+                            ? "Potongan Pay In Agen"
+                            : isChargedToAgent
+                            ? "Dibebankan ke Agen"
+                            : admAcc
+                            ? `${admAcc.code} · ${admAcc.name}`
+                            : "—",
+                          netKasIdr,
+                          isAdmSlip ? "" : targetBill,
+                          isAdmSlip ? (p.currency || "IDR") : conv!.originCurrency,
+                          isAdmSlip ? "" : signMul * conv!.convertedAmount,
+                          isAdmSlip ? "" : conv!.originRate,
+                          isAdmSlip ? "" : (runInfo ? runInfo.remainingAfter : (isDirIn ? remainingClientReceivable : remainingVendorPayable)),
+                          isAdmSlip ? "" : signMul * conv!.percentageOfTotal,
                           p.description || "",
-                          p.notes || "",
+                          admNote || p.notes || "",
                           p.approvalStatus || "APPROVED",
                         ];
-                      }),
-                    })}
+                      });
+                      dataRows.push(
+                        [
+                          `RINGKASAN AGENT (${sellCurrencyStr})`,
+                          "",
+                          "Pay In",
+                          partyName(selectedBooking.clientId),
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          sellCurrencyStr,
+                          actualInTotalIdr,
+                          0,
+                          "",
+                          "Masuk Utuh",
+                          actualInTotalIdr,
+                          totalSell,
+                          sellCurrencyStr,
+                          actualInTotalCur,
+                          inAvgRateInfo.effectiveRate,
+                          remainingClientReceivable,
+                          inProgress.percentage,
+                          `Tertagih ${money(totalSell, sellCurrencyStr)} · Sisa ${money(remainingClientReceivable, sellCurrencyStr)}`,
+                          "",
+                          "",
+                        ],
+                        [
+                          `RINGKASAN VENDOR (${costCurrencyStr})`,
+                          "",
+                          "Pay Out",
+                          partyName(selectedBooking.vendorId),
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          costCurrencyStr,
+                          actualOutTotalIdr,
+                          totalBookingOutAdmIdr,
+                          "",
+                          "Biaya Admin Booking/Pay",
+                          actualOutTotalIdr + totalBookingOutAdmIdr,
+                          totalHpp,
+                          costCurrencyStr,
+                          actualOutTotalCur,
+                          outProgress.originRateFallback,
+                          remainingVendorPayable,
+                          outProgress.percentage,
+                          `HPP ${money(totalHpp, costCurrencyStr)} · Sisa ${money(remainingVendorPayable, costCurrencyStr)}`,
+                          "",
+                          "",
+                        ],
+                        [
+                          "TOTAL BIAYA ADMIN (IDR)",
+                          "",
+                          "Pay Out Only",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "IDR",
+                          "",
+                          totalBookingOutAdmIdr,
+                          "Centang & Note Tersinkron",
+                          "Non-Tagihan Invoice",
+                          actualNetCashIdr - totalBookingOutAdmIdr,
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "Total Biaya Admin Pay Out",
+                          "",
+                          "",
+                        ]
+                      );
+                      return {
+                        filename: `Pembayaran-${selectedBooking.reference}-${today()}`,
+                        sheetName: "Pembayaran Riil",
+                        title: `Riwayat Pembayaran Riil — ${selectedBooking.reference}`,
+                        subtitle: `Tagihan Agent: ${money(totalSell, sellCurrencyStr)} (Sisa ${money(remainingClientReceivable, sellCurrencyStr)}) · HPP Vendor: ${money(totalHpp, costCurrencyStr)} (Sisa ${money(remainingVendorPayable, costCurrencyStr)}) · Total Biaya Admin (IDR): ${money(totalBookingOutAdmIdr, "IDR")}`,
+                        headers: [
+                          "No. Transaksi",
+                          "Tanggal",
+                          "Aliran Kas",
+                          "Pihak (Klien / Vendor)",
+                          "Akun Kas / Bank",
+                          "Sumber Dana",
+                          "Akun Tujuan",
+                          "Metode",
+                          "Termin",
+                          "Kurs Transaksi (IDR)",
+                          "Nominal Bayar",
+                          "Mata Uang Bayar",
+                          "Nominal IDR",
+                          "Biaya Admin (IDR)",
+                          "Note Biaya Admin",
+                          "Akun Penerima Biaya Admin",
+                          "Net Transaksi (IDR)",
+                          "Nominal Tertagih (Asal)",
+                          "Mata Uang Booking",
+                          "Ekuivalen Booking",
+                          "Kurs Mata Uang Asal",
+                          "Sisa Balance (Asal)",
+                          "Kontribusi Tagihan (%)",
+                          "Keterangan",
+                          "Catatan",
+                          "Status",
+                        ],
+                        rows: dataRows,
+                      };
+                    }}
                   />
                 </div>
               </div>
 
-              {/* Actual Transactions Table (7 stacked zero-scroll columns) */}
-              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
-                {filteredActualPayments.length > 0 ? (
-                  <div className="overflow-x-visible">
-                    <table className="w-full text-left text-xs border-collapse">
+              {showQuickAdminForm && !bookingCancelled && (
+                <form
+                  onSubmit={handleSaveQuickBookingAdmin}
+                  className="rounded-xl border border-orange-200 bg-[#FFF8F1] p-3 shadow-xs space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-extrabold text-orange-900">
+                      Tambah Biaya Admin Booking / Pembayaran ({selectedBooking.reference}) · Centang + Note
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowQuickAdminForm(false)}
+                      className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+                    >
+                      Tutup
+                    </button>
+                  </div>
+                  {quickAdminError && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700">
+                      {quickAdminError}
+                    </div>
+                  )}
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[780px] text-left text-xs border-collapse bg-white rounded-lg border border-orange-200">
                       <thead>
-                        <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                          <th className="py-2 px-2.5">No. &amp; Tanggal</th>
-                          <th className="py-2 px-2.5">Arah &amp; Metode / Akun</th>
-                          <th className="py-2 px-2.5">Pihak &amp; Termin</th>
-                          <th className="py-2 px-2.5">Keterangan / Notes</th>
-                          <th className="py-2 px-2.5 text-right">Nominal &amp; Kurs</th>
-                          <th className="py-2 px-2.5 text-center">Status</th>
-                          <th className="py-2 px-2.5 text-center">Aksi</th>
+                        <tr className="bg-orange-50/90 text-[10px] font-extrabold uppercase tracking-wider text-orange-900 border-b border-orange-200">
+                          <th className="py-1.5 px-2 text-center w-14">Aktif</th>
+                          <th className="py-1.5 px-2">Tanggal &amp; Metode</th>
+                          <th className="py-1.5 px-2">Sumber Dana &amp; Akun Pembayaran Admin</th>
+                          <th className="py-1.5 px-2">Nominal Biaya Admin</th>
+                          <th className="py-1.5 px-2">Note Biaya Admin</th>
+                          <th className="py-1.5 px-2 text-right w-24">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td className="p-2 text-center align-middle">
+                            <input
+                              type="checkbox"
+                              checked={quickAdminChecked}
+                              onChange={(e) => setQuickAdminChecked(e.target.checked)}
+                              aria-label="Aktifkan biaya admin booking"
+                              className="h-4 w-4 accent-orange-600 cursor-pointer"
+                            />
+                          </td>
+                          <td className="p-2 align-top space-y-1">
+                            <input
+                              type="date"
+                              value={quickAdminDate}
+                              onChange={(e) => setQuickAdminDate(e.target.value)}
+                              className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                            />
+                            <select
+                              value={quickAdminMethod}
+                              onChange={(e) => {
+                                const nextMethod = e.target.value;
+                                setQuickAdminMethod(nextMethod);
+                                if (nextMethod !== "Remittance") {
+                                  setQuickAdminRemittanceId("");
+                                } else if (!quickAdminRemittanceId && activeQuickRemittances.length === 1) {
+                                  setQuickAdminRemittanceId(String(activeQuickRemittances[0].id));
+                                }
+                                if (!quickAdminAllocTouched) {
+                                  const nextAlloc = resolveDefaultAdminAllocationAccount(data.accounts || [], {
+                                    method: nextMethod,
+                                    isRemittance: nextMethod === "Remittance",
+                                  });
+                                  if (nextAlloc) setQuickAdminAllocId(String(nextAlloc.id));
+                                }
+                              }}
+                              className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                            >
+                              <option value="Bank Transfer">Bank Transfer</option>
+                              <option value="Cash">Cash</option>
+                              <option value="Remittance">Remittance</option>
+                              <option value="Card">Card</option>
+                              <option value="Other">Other</option>
+                            </select>
+                            {quickAdminMethod === "Remittance" && (
+                              <select
+                                value={quickAdminRemittanceId}
+                                onChange={(e) => setQuickAdminRemittanceId(e.target.value)}
+                                aria-label="Mitra remittance biaya admin"
+                                className="w-full rounded border border-orange-300 bg-orange-50/40 px-2 py-1 text-xs"
+                              >
+                                <option value="">Pilih mitra Remittance...</option>
+                                {activeQuickRemittances.map((r) => (
+                                  <option key={r.id} value={r.id}>
+                                    {r.name} ({r.code})
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </td>
+                          <td className="p-2 align-top space-y-1">
+                            <select
+                              value={quickAdminAccountId}
+                              onChange={(e) => setQuickAdminAccountId(e.target.value)}
+                              aria-label="Sumber dana kas biaya admin"
+                              className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                            >
+                              {(data.accounts || [])
+                                .filter((a) => a.type === "ASSET")
+                                .map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.code} · {a.name}
+                                  </option>
+                                ))}
+                            </select>
+                            <select
+                              value={quickAdminAllocId || activeQuickDefaultAllocId}
+                              onChange={(e) => {
+                                setQuickAdminAllocTouched(true);
+                                setQuickAdminAllocId(e.target.value);
+                              }}
+                              aria-label="Akun pembayaran biaya admin"
+                              className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                            >
+                              {sortedQuickAdminAccounts.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.code} · {a.name}
+                                </option>
+                              ))}
+                            </select>
+                            <div className="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold text-slate-600">
+                              Bearer: COMPANY (Beban Perusahaan · tidak menagih Client otomatis)
+                            </div>
+                          </td>
+                          <td className="p-2 align-top space-y-1">
+                            <div className="flex gap-1">
+                              <select
+                                value={quickAdminCurrency}
+                                onChange={(e) => {
+                                  const nextCur = e.target.value as "IDR" | "SAR" | "USD";
+                                  setQuickAdminCurrency(nextCur);
+                                  setQuickAdminRate(nextCur === "IDR" ? "1" : String(getDefaultManualRate(nextCur)));
+                                }}
+                                className="rounded border border-slate-300 px-1.5 py-1 text-xs font-mono"
+                              >
+                                <option value="IDR">IDR</option>
+                                <option value="SAR">SAR</option>
+                                <option value="USD">USD</option>
+                              </select>
+                              <input
+                                type="number"
+                                step="any"
+                                min="0"
+                                value={quickAdminAmount}
+                                onChange={(e) => setQuickAdminAmount(e.target.value)}
+                                placeholder="50000"
+                                className="w-full rounded border border-slate-300 px-2 py-1 text-xs font-mono text-right"
+                              />
+                            </div>
+                            {quickAdminCurrency !== "IDR" && (
+                              <input
+                                type="number"
+                                step="any"
+                                min="1"
+                                value={quickAdminRate}
+                                onChange={(e) => setQuickAdminRate(e.target.value)}
+                                placeholder="Kurs IDR"
+                                className="w-full rounded border border-slate-300 px-2 py-1 text-xs font-mono text-right"
+                              />
+                            )}
+                          </td>
+                          <td className="p-2 align-top space-y-1">
+                            <input
+                              type="text"
+                              value={quickAdminEvidenceRef}
+                              onChange={(e) => setQuickAdminEvidenceRef(e.target.value)}
+                              placeholder="Ref bukti transfer (wajib, mis. BI-FAST-001)"
+                              className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                            />
+                            <input
+                              type="text"
+                              value={quickAdminNote}
+                              onChange={(e) => setQuickAdminNote(e.target.value)}
+                              placeholder="Catatan biaya admin (opsional)..."
+                              className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                            />
+                            <div className="text-[10px] text-slate-500">
+                              Tercatat sebagai expense COA 5910 / 5920 &amp; Fee Ledger · tidak menambah tagihan invoice.
+                            </div>
+                          </td>
+                          <td className="p-2 text-right align-middle">
+                            <button
+                              type="submit"
+                              data-enter-approve="true"
+                              disabled={savingQuickAdmin}
+                              className="inline-flex items-center justify-center rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-orange-700 disabled:opacity-50"
+                            >
+                              {savingQuickAdmin ? "..." : "Simpan"}
+                            </button>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </form>
+              )}
+
+              {/* Actual Transactions Table (adaptive horizontal scroll on narrow viewports) */}
+              <div className="min-w-0 max-w-full rounded-xl border border-[#E2E6ED] bg-[#FFFFFF] shadow-xs">
+                {filteredActualPayments.length > 0 ? (
+                  <div className="overflow-x-auto rounded-xl">
+                    <table className="w-full min-w-[920px] text-left text-xs border-collapse">
+                      <thead>
+                        <tr className="border-b border-[#D3E0F7] bg-[#EEF3FC] text-[10px] font-extrabold uppercase tracking-wider text-[#002B8F]">
+                          <th className="whitespace-nowrap py-2 px-2.5">No. &amp; Tanggal</th>
+                          <th className="whitespace-nowrap py-2 px-2.5">Arah, Sumber → Tujuan</th>
+                          <th className="whitespace-nowrap py-2 px-2.5">Pihak &amp; Termin</th>
+                          <th className="whitespace-nowrap py-2 px-2.5">Keterangan / Notes</th>
+                          <th className="whitespace-nowrap py-2 px-2.5 text-right">Nominal &amp; Kurs</th>
+                          <th className="whitespace-nowrap py-2 px-2.5 text-right">Biaya Admin</th>
+                          <th className="whitespace-nowrap py-2 px-2.5 text-center">Status</th>
+                          <th className="whitespace-nowrap py-2 px-2.5 text-center">Aksi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {filteredActualPayments.map((p) => {
-                          const isDirectionIn = (p.direction || "").toLowerCase() === "in";
-                          const bMilestone = bTenor?.milestones?.find(
-                            (m) => String(m.termin) === String(p.termin)
-                          );
+                          const isAdmSlip = isRemittanceAdminFeePayment(p);
+                          const isAgentAdmCharge = isAgentAdminFeeChargePayment(p);
+                          const isDirectionIn = !isAdmSlip && (p.direction || "").toLowerCase() === "in";
+                          const isChargedToAgent = !isAdmSlip && !isDirectionIn && isPaymentAdminFeeChargedToAgent(p);
+                          const agentMeta = (isAgentAdmCharge || isChargedToAgent) ? extractAgentAdminChargeMeta(p.notes) : null;
+                          const bMilestone = !isAdmSlip && !isAgentAdmCharge
+                            ? bTenor?.milestones?.find((m) => String(m.termin) === String(p.termin))
+                            : undefined;
                           const targetOriginCur = isDirectionIn ? sellCurrencyStr : costCurrencyStr;
                           const targetRate = resolveBookingOriginRate(selectedBooking, isDirectionIn ? "in" : "out", allActualPayments);
                           const targetBill = isDirectionIn ? totalSell : totalHpp;
                           const conv = convertPaymentToOriginCurrency(p, targetOriginCur, targetRate, targetBill);
                           const activeRefRate = isDirectionIn ? curRate : outProgress.originRateFallback;
-                          const curDiff = !conv.isCrossCurrency && activeRefRate && activeRefRate !== conv.transactionRate;
+                          const curDiff = !isAdmSlip && !isAgentAdmCharge && !conv.isCrossCurrency && activeRefRate && activeRefRate !== conv.transactionRate;
                           const isVoided = isPaymentVoided(p);
                           const isReversal = isPaymentReversal(p);
                           const isInactiveCorrection = isPaymentVoidedOrReversal(p);
-                          const isNeg = isReversal || conv.paymentAmount < 0;
+                          const isNeg = isReversal || isAgentAdmCharge || conv.paymentAmount < 0;
                           const displaySign = isDirectionIn ? (isNeg ? "−" : "+") : (isNeg ? "+" : "−");
+                          const admNote = !isDirectionIn ? extractPaymentAdminFeeNote(p.notes) : "";
 
                           return (
                             <tr
@@ -1061,14 +1836,16 @@ function BookingDetailFullscreenModal({
                               className={`transition-colors ${
                                 isVoided
                                   ? "bg-slate-50/70 opacity-65"
-                                  : isReversal
+                                  : isReversal || isAgentAdmCharge
                                   ? "bg-rose-50/40 hover:bg-rose-50/70"
+                                  : isAdmSlip
+                                  ? "bg-orange-50/35 hover:bg-orange-50/60"
                                   : "hover:bg-slate-50/80"
                               }`}
                             >
                               {/* 1. No & Date */}
                               <td className="py-2 px-2.5 align-top">
-                                <div className={`font-mono font-bold ${isVoided ? "line-through text-slate-500" : isReversal ? "text-rose-800" : "text-slate-900"}`}>
+                                <div className={`font-mono font-bold ${isVoided ? "line-through text-slate-500" : isReversal || isAgentAdmCharge ? "text-rose-800" : "text-slate-900"}`}>
                                   {p.number}
                                 </div>
                                 <div className="font-mono text-[10.5px] text-slate-500 mt-0.5">
@@ -1080,8 +1857,10 @@ function BookingDetailFullscreenModal({
                               <td className="py-2 px-2.5 align-top">
                                 <span
                                   className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-black border ${
-                                    isReversal
+                                    isReversal || isAgentAdmCharge
                                       ? "bg-rose-50 text-rose-800 border-rose-200"
+                                      : isAdmSlip
+                                      ? "bg-orange-50 text-orange-800 border-orange-200"
                                       : isDirectionIn
                                       ? "bg-emerald-50 text-emerald-800 border-emerald-200"
                                       : "bg-amber-50 text-amber-800 border-amber-200"
@@ -1091,6 +1870,16 @@ function BookingDetailFullscreenModal({
                                     <>
                                       <RotateCcw size={11} className="text-rose-600" />
                                       <span>{isDirectionIn ? "Rev In" : "Rev Out"}</span>
+                                    </>
+                                  ) : isAgentAdmCharge ? (
+                                    <>
+                                      <ArrowUpRight size={11} className="text-rose-600" />
+                                      <span>Potongan Adm Agen</span>
+                                    </>
+                                  ) : isAdmSlip ? (
+                                    <>
+                                      <ArrowUpRight size={11} className="text-orange-600" />
+                                      <span>Biaya Admin</span>
                                     </>
                                   ) : isDirectionIn ? (
                                     <>
@@ -1104,10 +1893,11 @@ function BookingDetailFullscreenModal({
                                     </>
                                   )}
                                 </span>
-                                <div className="mt-1 text-[11px] font-semibold text-slate-800">
-                                  {getAccountName(p.accountId)}
+                                <div className="mt-1 text-[10.5px] leading-tight text-slate-700">
+                                  <div><span className="text-slate-400">Dari:</span> <strong className="text-slate-800">{resolvePaymentSourceLabel(p, data.parties, data.accounts || [])}</strong></div>
+                                  <div><span className="text-slate-400">Ke:</span> <strong className="text-slate-800">{resolvePaymentDestinationLabel(p, data.parties, data.accounts || [])}</strong></div>
                                 </div>
-                                <div className="text-[10px] text-slate-500">
+                                <div className="text-[10px] text-slate-500 mt-0.5">
                                   {p.method || "Bank Transfer"}
                                 </div>
                               </td>
@@ -1118,7 +1908,15 @@ function BookingDetailFullscreenModal({
                                   {partyName(p.partyId)}
                                 </div>
                                 <div className="mt-1">
-                                  {bMilestone ? (
+                                  {isAgentAdmCharge ? (
+                                    <span className="inline-block rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-800 border border-rose-200">
+                                      Potong Pay In{agentMeta?.parentNumber ? ` · ${agentMeta.parentNumber}` : ""}
+                                    </span>
+                                  ) : isAdmSlip ? (
+                                    <span className="inline-block rounded bg-orange-50 px-1.5 py-0.5 text-[10px] font-bold text-orange-800 border border-orange-200">
+                                      {isChargedToAgent ? "Adm → Potong Agen" : "Non-Tagihan Invoice"}
+                                    </span>
+                                  ) : bMilestone ? (
                                     <span className="inline-block rounded bg-green-50 px-1.5 py-0.5 text-[10px] font-bold text-green-800 border border-green-200">
                                       T{bMilestone.termin}: {bMilestone.name}
                                     </span>
@@ -1137,9 +1935,19 @@ function BookingDetailFullscreenModal({
                                 <div className="text-slate-800 font-medium">
                                   {p.description || "—"}
                                 </div>
-                                {p.notes && (
+                                {isChargedToAgent && (
+                                  <div className="text-[10px] text-rose-700 font-semibold mt-0.5">
+                                    Dibebankan ke Agen{agentMeta?.cadmNumber ? ` (${agentMeta.cadmNumber})` : ""}{agentMeta?.feeClientText ? ` · −${agentMeta.feeClientText}` : ""}
+                                  </div>
+                                )}
+                                {admNote ? (
+                                  <div className="text-[10px] text-orange-800 italic mt-0.5">
+                                    Note Biaya Admin: {admNote}
+                                  </div>
+                                ) : null}
+                                {p.notes && !p.notes.startsWith("[") && (
                                   <div className="text-[10px] text-slate-500 italic mt-0.5">
-                                    Catatan: {p.notes}
+                                    Catatan: {p.notes.replace(/\s*\[(?:ADMIN_FEE_NOTE|AGENT_ADMIN_CHARGE|CHARGE_ADMIN_TO_AGENT):?[^\]]*\]/g, "").trim()}
                                   </div>
                                 )}
                               </td>
@@ -1150,8 +1958,10 @@ function BookingDetailFullscreenModal({
                                   className={`font-black ${
                                     isVoided
                                       ? "line-through text-slate-400"
-                                      : isReversal
+                                      : isReversal || isAgentAdmCharge
                                       ? "text-rose-700"
+                                      : isAdmSlip
+                                      ? "text-orange-700"
                                       : isDirectionIn
                                       ? "text-emerald-700"
                                       : "text-amber-700"
@@ -1160,16 +1970,16 @@ function BookingDetailFullscreenModal({
                                   {displaySign}
                                   {money(Math.abs(conv.paymentAmount), conv.paymentCurrency)}
                                 </div>
-                                {conv.isCrossCurrency && (
-                                  <div className={`font-black text-[11px] mt-0.5 ${isVoided ? "line-through text-slate-400" : isReversal ? "text-rose-600" : "text-blue-800"}`}>
-                                    ≈ {conv.convertedAmount < 0 ? "−" : ""}{money(Math.abs(conv.convertedAmount), conv.originCurrency)}
+                                {!isAdmSlip && conv.isCrossCurrency && (
+                                  <div className={`font-black text-[11px] mt-0.5 ${isVoided ? "line-through text-slate-400" : isReversal || isAgentAdmCharge ? "text-rose-600" : "text-blue-800"}`}>
+                                    ≈ {isAgentAdmCharge || conv.convertedAmount < 0 ? "−" : ""}{money(Math.abs(conv.convertedAmount), conv.originCurrency)}
                                   </div>
                                 )}
-                                <div className={`font-semibold text-[10px] ${isVoided ? "line-through text-slate-400" : "text-slate-700"}`}>
-                                  {conv.baseIdr < 0 ? "−" : ""}{money(Math.abs(conv.baseIdr), "IDR")}
+                                <div className={`font-semibold text-[10px] ${isVoided ? "line-through text-slate-400" : isAgentAdmCharge ? "text-rose-700" : "text-slate-700"}`}>
+                                  {isAgentAdmCharge || conv.baseIdr < 0 ? "−" : ""}{money(Math.abs(conv.baseIdr), "IDR")}
                                 </div>
                                 <div className="text-[10px] text-slate-500 font-sans">
-                                  {conv.isCrossCurrency ? (
+                                  {!isAdmSlip && conv.isCrossCurrency ? (
                                     <>
                                       Aktual Rp {conv.transactionRate.toLocaleString("id-ID")} → {conv.originCurrency} Rp {conv.originRate.toLocaleString("id-ID")}
                                     </>
@@ -1180,14 +1990,67 @@ function BookingDetailFullscreenModal({
                                     </>
                                   )}
                                 </div>
-                                {targetBill > 0 && !isInactiveCorrection && (
-                                  <div className="text-[10px] font-bold text-slate-600 font-sans mt-0.5">
-                                    {formatPaymentPct(conv.percentageOfTotal)} dari {isDirectionIn ? "Tagihan Agent" : "HPP Vendor"}
-                                  </div>
-                                )}
-                              </td>
+                                  {!isAdmSlip && targetBill > 0 && !isInactiveCorrection && (() => {
+                                    const runInfo = bookingRunningProgressByPaymentId.get(p.id);
+                                    const remAfter = runInfo ? runInfo.remainingAfter : (isDirectionIn ? remainingClientReceivable : remainingVendorPayable);
+                                    return (
+                                      <div className="text-[10px] font-bold text-slate-600 font-sans mt-0.5">
+                                        {isAgentAdmCharge ? "−" : ""}{formatPaymentPct(conv.percentageOfTotal)} dari {money(targetBill, conv.originCurrency)} · Sisa {money(remAfter, conv.originCurrency)}
+                                      </div>
+                                    );
+                                  })()}
+                                </td>
 
-                              {/* 6. Approval Status */}
+                                {/* 5b. Biaya Admin */}
+                                <td className="py-2 px-2.5 align-top text-right font-mono tabular-nums">
+                                  {(() => {
+                                    if (isAgentAdmCharge) {
+                                      return (
+                                        <>
+                                          <span className="text-rose-700 font-sans font-bold text-[10px]">Potongan ke Agen</span>
+                                          <div className="text-[9px] text-slate-500 font-sans">Net Kas: Rp 0 (Non-Kas)</div>
+                                        </>
+                                      );
+                                    }
+                                    if (isDirectionIn) {
+                                      return <span className="text-emerald-700 font-sans font-semibold text-[10px]">Masuk utuh</span>;
+                                    }
+                                    const feeBase = isAdmSlip ? Number(p.baseAmount || 0) : computePaymentAdminFeeBaseIdr(p);
+                                    const feeOrig = isAdmSlip ? Number(p.amount || 0) : Number(p.adminFee || 0);
+                                    const feeCur = isAdmSlip ? (p.currency || "IDR") : (p.adminFeeCurrency || "IDR");
+                                    if (Math.abs(feeBase) < 0.01) return <span className="text-slate-400 text-[10.5px]">—</span>;
+                                    const admAcc = !isChargedToAgent
+                                      ? ((data.accounts || []).find((a) => a.id === p.adminFeeAllocationAccountId) || resolveDefaultAdminAllocationAccount(data.accounts || [], { method: p.method }))
+                                      : null;
+                                    const netOutIdr = Math.abs(computePaymentCashDeltaIdr(p));
+                                    return (
+                                      <>
+                                        <div className={`inline-flex items-center justify-end gap-1 font-bold text-[11px] ${feeBase < 0 ? "text-rose-700" : "text-amber-800"}`}>
+                                          <input type="checkbox" checked={feeBase > 0} readOnly aria-label="Biaya admin aktif" className="h-3 w-3 accent-orange-600 pointer-events-none" />
+                                          <span>{feeBase < 0 ? "+" : "−"}{money(Math.abs(feeBase), "IDR")}</span>
+                                        </div>
+                                        {feeCur !== "IDR" && Math.abs(feeOrig) > 0 && (
+                                          <div className="text-[9.5px] text-slate-500">
+                                            {money(Math.abs(feeOrig), feeCur)}
+                                          </div>
+                                        )}
+                                        {admNote && (
+                                          <div className="text-[9.5px] text-orange-800 italic font-sans">
+                                            Note: {admNote}
+                                          </div>
+                                        )}
+                                        <div className={`text-[9px] font-sans ${isChargedToAgent ? "text-rose-700 font-bold" : "text-slate-600"}`}>
+                                          {isChargedToAgent ? "Dibebankan ke Agen" : `Penerima: ${admAcc ? `${admAcc.code} ${admAcc.name}` : "5910"}`}
+                                        </div>
+                                        <div className="text-[9px] text-slate-500 font-sans">
+                                          Net Kas: −{money(netOutIdr, "IDR")}
+                                        </div>
+                                      </>
+                                    );
+                                  })()}
+                                </td>
+
+                                {/* 6. Approval Status */}
                               <td className="py-2 px-2.5 align-top text-center">
                                 <span
                                   className={`inline-block rounded px-1.5 py-0.5 text-[9.5px] font-extrabold ${
@@ -1199,6 +2062,8 @@ function BookingDetailFullscreenModal({
                                       ? "bg-emerald-100 text-emerald-800"
                                       : p.approvalStatus === "PENDING_APPROVAL"
                                       ? "bg-amber-100 text-amber-800"
+                                      : p.approvalStatus === "PENDING_DELIVERY"
+                                      ? "bg-orange-100 text-orange-800"
                                       : p.approvalStatus === "SENT_TO_VENDOR"
                                       ? "bg-sky-100 text-sky-800"
                                       : "bg-slate-100 text-slate-700"
@@ -1206,8 +2071,10 @@ function BookingDetailFullscreenModal({
                                 >
                                   {p.approvalStatus === "PENDING_APPROVAL"
                                     ? "PENDING APPROVAL"
+                                    : p.approvalStatus === "PENDING_DELIVERY"
+                                    ? "MENUNGGU ANTAR CASH"
                                     : p.approvalStatus === "SENT_TO_VENDOR"
-                                    ? "SENT TO VENDOR"
+                                    ? "CASH DITERIMA VENDOR"
                                     : p.approvalStatus === "VOIDED"
                                     ? "VOIDED"
                                     : p.approvalStatus === "REVERSAL"
@@ -1235,7 +2102,7 @@ function BookingDetailFullscreenModal({
                                     <Receipt size={12} />
                                     <span>Kwitansi</span>
                                   </button>
-                                  {!isInactiveCorrection && (
+                                  {!isInactiveCorrection && !isAgentAdmCharge ? (
                                     <button
                                       type="button"
                                       onClick={() => setCorrectionPayment(p)}
@@ -1245,7 +2112,11 @@ function BookingDetailFullscreenModal({
                                       <RotateCcw size={11} />
                                       <span>Koreksi</span>
                                     </button>
-                                  )}
+                                  ) : isAgentAdmCharge && !isInactiveCorrection ? (
+                                    <span className="text-[9.5px] text-rose-700 font-semibold" title="Void via Pay Out induknya agar otomatis sinkron">
+                                      Void via {agentMeta?.parentNumber || "induk"}
+                                    </span>
+                                  ) : null}
                                 </div>
                               </td>
                             </tr>
@@ -1260,10 +2131,17 @@ function BookingDetailFullscreenModal({
                           <td className="py-2 px-2.5 text-right font-mono tabular-nums">
                             <div className="font-black text-slate-900">
                               {actualPaymentDirection === "IN"
-                                ? `${money(actualInTotalCur, sellCurrencyStr)} (${formatPaymentPct(inProgress.percentage)})`
+                                ? `${money(actualInTotalCur, sellCurrencyStr)} / ${money(totalSell, sellCurrencyStr)} (${formatPaymentPct(inProgress.percentage)})`
                                 : actualPaymentDirection === "OUT"
-                                ? `${money(actualOutTotalCur, costCurrencyStr)} (${formatPaymentPct(outProgress.percentage)})`
-                                : `${money(actualInTotalCur, sellCurrencyStr)} (${formatPaymentPct(inProgress.percentage)}) In / ${money(actualOutTotalCur, costCurrencyStr)} (${formatPaymentPct(outProgress.percentage)}) Out`}
+                                ? `${money(actualOutTotalCur, costCurrencyStr)} / ${money(totalHpp, costCurrencyStr)} (${formatPaymentPct(outProgress.percentage)})`
+                                : `In: ${money(actualInTotalCur, sellCurrencyStr)} (${formatPaymentPct(inProgress.percentage)}) · Out: ${money(actualOutTotalCur, costCurrencyStr)} (${formatPaymentPct(outProgress.percentage)})`}
+                            </div>
+                            <div className="text-[10px] text-slate-600 font-sans">
+                              {actualPaymentDirection === "IN"
+                                ? `Sisa Balance Agent: ${money(remainingClientReceivable, sellCurrencyStr)}`
+                                : actualPaymentDirection === "OUT"
+                                ? `Sisa Balance Vendor: ${money(remainingVendorPayable, costCurrencyStr)}`
+                                : `Sisa Agent: ${money(remainingClientReceivable, sellCurrencyStr)} · Sisa Vendor: ${money(remainingVendorPayable, costCurrencyStr)}`}
                             </div>
                             <div className="font-black text-blue-900 text-[10.5px]">
                               {actualPaymentDirection === "IN"
@@ -1272,6 +2150,24 @@ function BookingDetailFullscreenModal({
                                 ? money(actualOutTotalIdr, "IDR")
                                 : `Net ${money(actualNetCashIdr, "IDR")}`}
                             </div>
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono text-amber-800 font-black tabular-nums">
+                            {(() => {
+                              const totalAdm = filteredActualPayments
+                                .filter((p) => !isPaymentVoidedOrReversal(p) && (p.direction || "").toLowerCase() === "out")
+                                .reduce(
+                                  (s, p) =>
+                                    s +
+                                    Math.max(
+                                      0,
+                                      isRemittanceAdminFeePayment(p)
+                                        ? Number(p.baseAmount || 0)
+                                        : computePaymentAdminFeeBaseIdr(p)
+                                    ),
+                                  0
+                                );
+                              return totalAdm > 0 ? money(totalAdm, "IDR") : "—";
+                            })()}
                           </td>
                           <td colSpan={2} className="py-2 px-2.5 text-center text-[10px] text-slate-500 tabular-nums">
                             Agent {formatPaymentPct(inProgress.percentage)} · Vendor {formatPaymentPct(outProgress.percentage)}
@@ -1284,12 +2180,12 @@ function BookingDetailFullscreenModal({
                   <div className="p-8 text-center bg-white">
                     <Receipt size={36} className="mx-auto mb-2.5 text-slate-300" />
                     <h4 className="text-sm font-bold text-slate-800">
-                      {allActualPayments.length === 0
+                      {allActualPayments.length === 0 && linkedBookingAdminSlips.length === 0
                         ? "Belum ada transaksi pembayaran riil yang diinput"
                         : "Tidak ada transaksi yang cocok dengan filter"}
                     </h4>
                     <p className="text-xs text-slate-500 max-w-md mx-auto mt-1">
-                      {allActualPayments.length === 0
+                      {allActualPayments.length === 0 && linkedBookingAdminSlips.length === 0
                         ? `Nilai kontrak booking ini adalah ${money(
                             selectedBooking.sell,
                             sellCur(selectedBooking)
@@ -1297,7 +2193,7 @@ function BookingDetailFullscreenModal({
                         : "Silakan ubah filter arah transaksi atau bersihkan kata kunci pencarian."}
                     </p>
 
-                    {allActualPayments.length === 0 && !bookingCancelled && (
+                    {allActualPayments.length === 0 && linkedBookingAdminSlips.length === 0 && !bookingCancelled && (
                       <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
                         <button
                           type="button"
@@ -1321,11 +2217,122 @@ function BookingDetailFullscreenModal({
                           <ArrowUpRight size={15} />
                           <span>Input Pembayaran Vendor (Pay Out)</span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuickAdminError("");
+                            setQuickAdminChecked(true);
+                            setShowQuickAdminForm(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-orange-300 bg-orange-50 px-4 py-2 text-xs font-bold text-orange-800 shadow-xs hover:bg-orange-100 transition"
+                        >
+                          <Plus size={15} />
+                          <span>Catat Biaya Admin</span>
+                        </button>
                       </div>
                     )}
                   </div>
                 )}
               </div>
+
+              {/* Arsip Payment Void / Reversal (tersembunyi dari daftar aktif & tidak tampil di doc/print/download) */}
+              {archivedVoidPayments.length > 0 && (
+                <div className="rounded-xl border border-[#E2E6ED] bg-[#ECEEF2] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowVoidArchive((prev) => !prev)}
+                    className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[#EAE1CE] transition"
+                  >
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="grid h-6 w-6 place-items-center rounded-md bg-[#002B8F] text-[#FFB98A]">
+                        <Archive size={13} />
+                      </span>
+                      <div>
+                        <span className="font-extrabold text-[#002B8F]">
+                          Arsip Payment Void / Reversal ({archivedVoidPayments.length})
+                        </span>
+                        <span className="block text-[10.5px] text-slate-600">
+                          Dipindahkan dari daftar aktif · Tidak dihitung tagihan &amp; tidak tampil pada dokumen, print, maupun download.
+                        </span>
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[#CBD2DF] bg-[#FFFFFF] px-2.5 py-1 text-[10.5px] font-bold text-[#002B8F]">
+                      {showVoidArchive ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                      <span>{showVoidArchive ? "Tutup Arsip" : "Lihat Arsip"}</span>
+                    </span>
+                  </button>
+
+                  {showVoidArchive && (
+                    <div className="border-t border-[#E2E6ED] bg-[#FFFFFF] p-3 overflow-x-auto">
+                      <table className="w-full min-w-[680px] text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="border-b border-[#D3E0F7] bg-[#EEF3FC] text-[10px] font-extrabold uppercase tracking-wider text-[#002B8F]">
+                            <th className="py-1.5 px-2">No. &amp; Tanggal</th>
+                            <th className="py-1.5 px-2">Arah &amp; Akun</th>
+                            <th className="py-1.5 px-2">Keterangan / Alasan Koreksi</th>
+                            <th className="py-1.5 px-2 text-right">Nominal &amp; IDR</th>
+                            <th className="py-1.5 px-2 text-center">Status Arsip</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {archivedVoidPayments.map((p) => {
+                            const isDirIn = (p.direction || "").toLowerCase() === "in";
+                            const isVoided = isPaymentVoided(p);
+                            const isRev = isPaymentReversal(p);
+                            return (
+                              <tr key={p.id} className="bg-slate-50/40 text-slate-600">
+                                <td className="py-2 px-2 align-top">
+                                  <div className={`font-mono font-bold ${isVoided ? "line-through text-slate-400" : "text-rose-700"}`}>
+                                    {p.number}
+                                  </div>
+                                  <div className="font-mono text-[10px] text-slate-400">
+                                    {formatDmy(p.transactionDate)}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2 align-top">
+                                  <div className="font-semibold text-slate-700">
+                                    {isDirIn ? "Pay In" : "Pay Out"} · {getAccountName(p.accountId)}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400">
+                                    {partyName(p.partyId)} · {p.method || "Bank Transfer"}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2 align-top break-words">
+                                  <div className="text-slate-700">{p.description || "—"}</div>
+                                  {p.notes && (
+                                    <div className="text-[10px] text-slate-500 italic mt-0.5">{p.notes}</div>
+                                  )}
+                                </td>
+                                <td className="py-2 px-2 align-top text-right font-mono tabular-nums">
+                                  <div className={isVoided ? "line-through text-slate-400" : "text-rose-700 font-bold"}>
+                                    {num(p.amount) < 0 ? "−" : ""}{money(Math.abs(num(p.amount)), p.currency)}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400">
+                                    {num(p.baseAmount) < 0 ? "−" : ""}{money(Math.abs(num(p.baseAmount)), "IDR")}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2 align-top text-center">
+                                  <span
+                                    className={`inline-block rounded px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                                      isVoided
+                                        ? "bg-rose-100 text-rose-800"
+                                        : isRev
+                                        ? "bg-rose-50 text-rose-700 border border-rose-200"
+                                        : "bg-slate-200 text-slate-700"
+                                    }`}
+                                  >
+                                    {p.approvalStatus || "ARCHIVED"}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1335,10 +2342,10 @@ function BookingDetailFullscreenModal({
           {detailTab === "tenor-schedule" && (
             <div className="space-y-4">
               {/* Tenor Header Bar */}
-              <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3 mb-3">
+              <div className="rounded-xl border border-[#E2E6ED] bg-[#FFFFFF] p-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E6ED] pb-3 mb-3">
                   <div className="flex items-center gap-2.5">
-                    <div className="grid h-8 w-8 place-items-center rounded-lg bg-blue-50 text-blue-700 border border-blue-200">
+                    <div className="grid h-8 w-8 place-items-center rounded-lg bg-[#FFF2EA] text-[#E04E00] border border-[#FFB98A]">
                       <CalendarRange size={18} />
                     </div>
                     <div>
@@ -1372,6 +2379,9 @@ function BookingDetailFullscreenModal({
                         Vendor (Pay Out)
                       </button>
                     </div>
+                    <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-800 border border-slate-300 tabular-nums">
+                      Tagihan Asal: {money(actualTenor.totalBillOriginal, actualTenor.originalCurrency)}
+                    </span>
                     <span className="rounded-lg bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700 border border-blue-200">
                       {actualTenor.entries.length} Transaksi Aktual ({formatPaymentPct(actualTenor.realizedPercentage)})
                     </span>
@@ -1395,72 +2405,125 @@ function BookingDetailFullscreenModal({
                     </span>
                     <TableExportButton
                       size="xs"
-                      getData={() => ({
-                        filename: `Realisasi-Kas-${selectedBooking.reference}-${today()}`,
-                        sheetName: "Realisasi Kas",
-                        title: `Skema Tenor & Realisasi Kas Aktual — ${selectedBooking.reference}`,
-                        subtitle: `Arah: ${tenorSide === "in" ? "Client (Pay In)" : "Vendor (Pay Out)"} · Total Kontrak: ${money(actualTenor.totalBillOriginal, actualTenor.originalCurrency)}`,
-                        headers: [
-                          "Tahap / Termin",
-                          "No. Pembayaran",
-                          "Tanggal",
-                          "Keterangan",
-                          "Mata Uang Bayar",
-                          "Nominal Bayar",
-                          "Kurs Berlaku",
-                          "Realisasi IDR",
-                          `Ekuivalen (${actualTenor.originalCurrency})`,
-                          "Porsi Aktual (%)",
-                          `Sisa (${actualTenor.originalCurrency})`,
-                        ],
-                        rows: [
-                          ...actualTenor.entries.map((e) => [
-                            `Termin ${e.termin}`,
-                            e.paymentNumber,
-                            e.transactionDate,
-                            e.label,
-                            e.paymentCurrency,
-                            e.paymentAmount,
-                            e.prevailingRate,
-                            e.baseAmountIdr,
-                            e.realizedOriginAmount,
-                            e.realizedPercentage,
-                            e.remainingAfterOrigin,
-                          ]),
-                          ...(actualTenor.remainingOrigin > 0.01
-                            ? [
-                                [
-                                  "Sisa Terbuka",
-                                  "—",
-                                  today(),
-                                  "Sisa tagihan fleksibel (sesuai kurs berlaku)",
-                                  actualTenor.originalCurrency,
-                                  actualTenor.remainingOrigin,
-                                  actualTenor.entries.length > 0
-                                    ? actualTenor.entries[actualTenor.entries.length - 1].originRate
-                                    : actualTenor.referenceRate,
-                                  actualTenor.remainingIdrAtReference,
-                                  actualTenor.remainingOrigin,
-                                  actualTenor.remainingPercentage,
-                                  0,
-                                ],
-                              ]
-                            : []),
-                        ],
-                      })}
+                      getData={() => {
+                        const totalRealisasiAdmIdr = tenorSide === "in"
+                          ? 0
+                          : actualTenor.entries.reduce((s, e) => {
+                              const mp = allActualPayments.find((p) => p.id === e.paymentId);
+                              return s + (mp ? Math.max(0, computePaymentAdminFeeBaseIdr(mp)) : 0);
+                            }, 0);
+                        return {
+                          filename: `Realisasi-Kas-${selectedBooking.reference}-${today()}`,
+                          sheetName: "Realisasi Kas",
+                          title: `Skema Tenor & Realisasi Kas Aktual — ${selectedBooking.reference}`,
+                          subtitle: `Arah: ${tenorSide === "in" ? "Client (Pay In)" : "Vendor (Pay Out)"} · Nominal Tertagih: ${money(actualTenor.totalBillOriginal, actualTenor.originalCurrency)} · Sisa Balance: ${money(actualTenor.remainingOrigin, actualTenor.originalCurrency)} · Total Biaya Admin (IDR): ${money(totalRealisasiAdmIdr, "IDR")}`,
+                          headers: [
+                            "Tahap / Termin",
+                            "No. Pembayaran",
+                            "Tanggal",
+                            "Sumber Dana",
+                            "Akun Tujuan",
+                            "Keterangan",
+                            `Nominal Tertagih (${actualTenor.originalCurrency})`,
+                            "Mata Uang Bayar",
+                            "Nominal Bayar",
+                            "Kurs Berlaku",
+                            "Realisasi IDR",
+                            "Biaya Admin (IDR)",
+                            "Akun Penerima Biaya Admin",
+                            `Ekuivalen (${actualTenor.originalCurrency})`,
+                            "Porsi Aktual (%)",
+                            `Sisa Balance (${actualTenor.originalCurrency})`,
+                          ],
+                          rows: [
+                            ...actualTenor.entries.map((e) => {
+                              const matchedPay = allActualPayments.find((p) => p.id === e.paymentId);
+                              const src = matchedPay ? resolvePaymentSourceLabel(matchedPay, data.parties, data.accounts || []) : "—";
+                              const dst = matchedPay ? resolvePaymentDestinationLabel(matchedPay, data.parties, data.accounts || []) : "—";
+                              const adm = tenorSide === "in" ? 0 : (matchedPay ? computePaymentAdminFeeBaseIdr(matchedPay) : 0);
+                              const isAgentChargeEntry = Boolean(matchedPay && isAgentAdminFeeChargePayment(matchedPay));
+                              const isOutChargedAgent = Boolean(matchedPay && tenorSide === "out" && isPaymentAdminFeeChargedToAgent(matchedPay));
+                              const admAcc = adm > 0 && matchedPay && !isOutChargedAgent
+                                ? ((data.accounts || []).find((a) => a.id === matchedPay.adminFeeAllocationAccountId) || resolveDefaultAdminAllocationAccount(data.accounts || []))
+                                : null;
+                              return [
+                                isAgentChargeEntry ? "Potongan Adm Agen" : `Termin ${e.termin}`,
+                                e.paymentNumber,
+                                e.transactionDate,
+                                src,
+                                dst,
+                                e.label,
+                                actualTenor.totalBillOriginal,
+                                e.paymentCurrency,
+                                e.paymentAmount,
+                                e.prevailingRate,
+                                e.baseAmountIdr,
+                                adm,
+                                isOutChargedAgent ? "Dibebankan ke Agen" : admAcc ? `${admAcc.code} · ${admAcc.name}` : "—",
+                                e.realizedOriginAmount,
+                                e.realizedPercentage,
+                                e.remainingAfterOrigin,
+                              ];
+                            }),
+                            ...(actualTenor.remainingOrigin > 0.01
+                              ? [
+                                  [
+                                    "Sisa Terbuka",
+                                    "—",
+                                    today(),
+                                    "—",
+                                    "—",
+                                    "Sisa tagihan fleksibel (sesuai kurs berlaku)",
+                                    actualTenor.totalBillOriginal,
+                                    actualTenor.originalCurrency,
+                                    actualTenor.remainingOrigin,
+                                    actualTenor.entries.length > 0
+                                      ? actualTenor.entries[actualTenor.entries.length - 1].originRate
+                                      : actualTenor.referenceRate,
+                                    actualTenor.remainingIdrAtReference,
+                                    0,
+                                    "—",
+                                    actualTenor.remainingOrigin,
+                                    actualTenor.remainingPercentage,
+                                    0,
+                                  ],
+                                ]
+                              : []),
+                            [
+                              "TOTAL BIAYA ADMIN (IDR)",
+                              "",
+                              "",
+                              "",
+                              "",
+                              tenorSide === "in" ? "Pay In (Net setelah Potongan Adm Agen jika ada)" : "Total Biaya Admin Pay Out",
+                              actualTenor.totalBillOriginal,
+                              actualTenor.originalCurrency,
+                              actualTenor.totalPaidOrigin,
+                              actualTenor.referenceRate,
+                              actualTenor.totalPaidIdr,
+                              totalRealisasiAdmIdr,
+                              "Non-Tagihan",
+                              actualTenor.totalPaidOrigin,
+                              actualTenor.realizedPercentage,
+                              actualTenor.remainingOrigin,
+                            ],
+                          ],
+                        };
+                      }}
                     />
                   </div>
                 </div>
 
                 {/* Actual Payments & Prevailing Rate Table */}
-                <div className="overflow-x-visible">
-                  <table className="w-full text-left text-xs border-collapse">
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[860px] text-left text-xs border-collapse">
                     <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                      <tr className="border-b border-[#D3E0F7] bg-[#EEF3FC] text-[10px] font-extrabold uppercase tracking-wider text-[#002B8F]">
                         <th className="p-2">Tahap &amp; No.</th>
-                        <th className="p-2">Tanggal &amp; Keterangan</th>
+                        <th className="p-2">Tanggal, Sumber → Tujuan &amp; Ket.</th>
                         <th className="p-2 text-right">Pembayaran &amp; Kurs Berlaku</th>
                         <th className="p-2 text-right">Realisasi Kas (IDR)</th>
+                        <th className="p-2 text-right">Biaya Admin</th>
                         <th className="p-2 text-right">Ekuivalen ({actualTenor.originalCurrency})</th>
                         <th className="p-2 text-center">Porsi Aktual</th>
                         <th className="p-2 text-right">Sisa Tagihan</th>
@@ -1470,10 +2533,18 @@ function BookingDetailFullscreenModal({
                     <tbody className="divide-y divide-slate-100">
                       {actualTenor.entries.map((entry, idx) => {
                         const matchedPayment = allActualPayments.find((p) => p.id === entry.paymentId);
+                        const isAgentChargeEntry = Boolean(matchedPayment && isAgentAdminFeeChargePayment(matchedPayment));
+                        const isOutChargedAgent = Boolean(matchedPayment && tenorSide === "out" && isPaymentAdminFeeChargedToAgent(matchedPayment));
+                        const entryFeeIdr = tenorSide === "in" ? 0 : (matchedPayment ? computePaymentAdminFeeBaseIdr(matchedPayment) : 0);
+                        const entryAdmAcc = entryFeeIdr > 0 && matchedPayment && !isOutChargedAgent
+                          ? ((data.accounts || []).find((a) => a.id === matchedPayment.adminFeeAllocationAccountId) || resolveDefaultAdminAllocationAccount(data.accounts || [], { method: matchedPayment.method }))
+                          : null;
                         return (
-                          <tr key={`${entry.paymentNumber}-${idx}`} className="hover:bg-slate-50/60 transition-colors">
+                          <tr key={`${entry.paymentNumber}-${idx}`} className={isAgentChargeEntry ? "bg-rose-50/40 hover:bg-rose-50/60 transition-colors" : "hover:bg-slate-50/60 transition-colors"}>
                             <td className="p-2">
-                              <div className="font-bold text-blue-900">Termin {entry.termin}</div>
+                              <div className={`font-bold ${isAgentChargeEntry ? "text-rose-800" : "text-blue-900"}`}>
+                                {isAgentChargeEntry ? "Potongan Adm" : `Termin ${entry.termin}`}
+                              </div>
                               <div className="font-mono text-[10px] text-slate-500">{entry.paymentNumber}</div>
                             </td>
                             <td className="p-2 font-medium text-slate-800 break-words">
@@ -1481,10 +2552,17 @@ function BookingDetailFullscreenModal({
                               <div className="font-mono text-[10px] text-slate-500">
                                 Tgl: {formatDmy(entry.transactionDate)} · {entry.method || "Bank Transfer"}
                               </div>
+                              {matchedPayment && (
+                                <div className="text-[9.5px] text-slate-600 mt-0.5">
+                                  <span>{resolvePaymentSourceLabel(matchedPayment, data.parties, data.accounts || [])}</span>
+                                  {" → "}
+                                  <span>{resolvePaymentDestinationLabel(matchedPayment, data.parties, data.accounts || [])}</span>
+                                </div>
+                              )}
                             </td>
                             <td className="p-2 text-right font-mono tabular-nums">
-                              <div className="font-bold text-slate-900">
-                                {money(entry.paymentAmount, entry.paymentCurrency)}
+                              <div className={`font-bold ${entry.paymentAmount < 0 ? "text-rose-700" : "text-slate-900"}`}>
+                                {entry.paymentAmount < 0 ? "−" : ""}{money(Math.abs(entry.paymentAmount), entry.paymentCurrency)}
                               </div>
                               <div className="text-[10px] text-slate-500 font-sans">
                                 Kurs Rp {entry.prevailingRate.toLocaleString("id-ID")}
@@ -1493,14 +2571,30 @@ function BookingDetailFullscreenModal({
                                   : ""}
                               </div>
                             </td>
-                            <td className="p-2 text-right font-mono font-bold text-blue-900 tabular-nums">
-                              {money(entry.baseAmountIdr, "IDR")}
+                            <td className={`p-2 text-right font-mono font-bold tabular-nums ${entry.baseAmountIdr < 0 ? "text-rose-700" : "text-blue-900"}`}>
+                              {entry.baseAmountIdr < 0 ? "−" : ""}{money(Math.abs(entry.baseAmountIdr), "IDR")}
                             </td>
-                            <td className="p-2 text-right font-mono font-bold text-emerald-700 tabular-nums">
-                              {money(entry.realizedOriginAmount, entry.originCurrency)}
+                            <td className="p-2 text-right font-mono font-semibold text-amber-800 tabular-nums">
+                              {isAgentChargeEntry ? (
+                                <span className="text-rose-700 font-sans text-[10px]">Potongan Agen</span>
+                              ) : tenorSide === "in" ? (
+                                <span className="text-emerald-700 font-sans text-[10px]">Utuh</span>
+                              ) : entryFeeIdr > 0 ? (
+                                <>
+                                  <div>{money(entryFeeIdr, "IDR")}</div>
+                                  <div className={`text-[9px] font-sans ${isOutChargedAgent ? "text-rose-700 font-bold" : "text-slate-500"}`}>
+                                    {isOutChargedAgent ? "Ke Agen" : entryAdmAcc?.code || "5910"}
+                                  </div>
+                                </>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                            <td className={`p-2 text-right font-mono font-bold tabular-nums ${entry.realizedOriginAmount < 0 ? "text-rose-700" : "text-emerald-700"}`}>
+                              {entry.realizedOriginAmount < 0 ? "−" : ""}{money(Math.abs(entry.realizedOriginAmount), entry.originCurrency)}
                             </td>
                             <td className="p-2 text-center">
-                              <span className="inline-block rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-black text-emerald-800 border border-emerald-200 tabular-nums">
+                              <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-black border tabular-nums ${entry.realizedPercentage < 0 ? "bg-rose-50 text-rose-800 border-rose-200" : "bg-emerald-50 text-emerald-800 border-emerald-200"}`}>
                                 {formatPaymentPct(entry.realizedPercentage)}
                               </span>
                             </td>
@@ -1549,6 +2643,7 @@ function BookingDetailFullscreenModal({
                           <td className="p-2 text-right font-mono font-semibold text-slate-600 tabular-nums">
                             ≈ {money(actualTenor.remainingIdrAtReference, "IDR")}
                           </td>
+                          <td className="p-2 text-right font-mono text-slate-400 tabular-nums">—</td>
                           <td className="p-2 text-right font-mono font-bold text-amber-800 tabular-nums">
                             {money(actualTenor.remainingOrigin, actualTenor.originalCurrency)}
                           </td>
@@ -1577,7 +2672,7 @@ function BookingDetailFullscreenModal({
 
                       {actualTenor.entries.length === 0 && actualTenor.remainingOrigin <= 0.01 && (
                         <tr>
-                          <td colSpan={8} className="p-4 text-center text-xs text-slate-500">
+                          <td colSpan={9} className="p-4 text-center text-xs text-slate-500">
                             Booking dibatalkan atau bernilai 0.
                           </td>
                         </tr>
@@ -1593,6 +2688,16 @@ function BookingDetailFullscreenModal({
                         </td>
                         <td className="p-2 text-right font-mono font-black text-blue-900 tabular-nums">
                           {money(actualTenor.totalPaidIdr, "IDR")}
+                        </td>
+                        <td className="p-2 text-right font-mono font-black text-amber-800 tabular-nums">
+                          {(() => {
+                            if (tenorSide === "in") return "—";
+                            const sideAdm = actualTenor.entries.reduce((s, e) => {
+                              const mp = allActualPayments.find((p) => p.id === e.paymentId);
+                              return s + (mp ? Math.max(0, computePaymentAdminFeeBaseIdr(mp)) : 0);
+                            }, 0);
+                            return sideAdm > 0 ? money(sideAdm, "IDR") : "—";
+                          })()}
                         </td>
                         <td className="p-2 text-right font-mono font-black text-emerald-800 tabular-nums">
                           {money(actualTenor.totalPaidOrigin, actualTenor.originalCurrency)}
@@ -1619,17 +2724,29 @@ function BookingDetailFullscreenModal({
           {/* ----------------------------------------------------------- */}
           {detailTab === "service-specs" && (
             <div className="space-y-4">
-              <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-                <div className="flex items-center justify-between gap-2 mb-3 border-b border-slate-100 pb-2.5">
+              <div className="rounded-xl border border-[#E2E6ED] bg-[#FFFFFF] p-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3 border-b border-[#E2E6ED] pb-2.5">
                   <div className="flex items-center gap-2">
-                    <Tag size={15} className="text-[#16325c]" />
-                    <h4 className="text-xs font-black uppercase tracking-wider text-slate-800">
-                      Rincian Item Booking &amp; Spesifikasi Layanan ({selectedBooking.service})
+                    <Tag size={15} className="text-[#FF5A00]" />
+                    <h4 className="text-xs font-black uppercase tracking-wider text-[#002B8F]">
+                      Rincian Item Booking &amp; Spesifikasi Layanan ({getServiceDisplayLabel(selectedBooking.service)})
                     </h4>
                   </div>
-                  <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-600">
-                    Tersimpan di Rincian Item (serviceDetails)
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {!bookingCancelled && (
+                      <button
+                        type="button"
+                        onClick={() => setShowEditBookingModal(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] hover:bg-[#E04E00] px-2.5 py-1 text-[11px] font-bold text-white shadow-xs transition"
+                      >
+                        <PencilLine size={12} />
+                        <span>Edit Item / Data</span>
+                      </button>
+                    )}
+                    <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-600">
+                      Tersimpan di Rincian Item (serviceDetails)
+                    </span>
+                  </div>
                 </div>
 
                 <div className="text-xs space-y-3 text-slate-700">
@@ -1644,6 +2761,50 @@ function BookingDetailFullscreenModal({
                       <div className="text-[11px] text-slate-500">
                         Tanggal Order: {formatDmy(selectedBooking.invoiceDate)} · Ref: {selectedBooking.reference}
                       </div>
+                      <div className="pt-1.5 flex flex-wrap items-center gap-2">
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                          HCN / RESV No.:
+                        </span>
+                        <BookingTableHcnInput
+                          booking={selectedBooking}
+                          onSaved={onRefresh}
+                          onToast={onToast}
+                          compact={false}
+                        />
+                      </div>
+                      {(() => {
+                        const cp = extractBookingContactPerson(selectedBooking, serviceDetails);
+                        const resolvedName = cp.name || clientObj?.picName || clientObj?.name || "";
+                        const resolvedPhone = cp.phone || clientObj?.picPhone || clientObj?.phone || "";
+                        const isFallback = !cp.name && !cp.phone && Boolean(resolvedName || resolvedPhone);
+                        return (
+                          <div className="pt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] border-t border-slate-200/70">
+                            <div>
+                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 mr-1.5">
+                                Contact Person:
+                              </span>
+                              <span className="font-semibold text-slate-800">
+                                {resolvedName || "Belum diisi"}
+                              </span>
+                              {resolvedPhone && (
+                                <span className="ml-1.5 font-mono text-slate-600">· {resolvedPhone}</span>
+                              )}
+                              {isFallback && (
+                                <span className="ml-1.5 text-[10px] text-slate-400">(PIC Client)</span>
+                              )}
+                            </div>
+                            {onOpenBookingDocument && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenBookingDocument("VOUCHER", selectedBooking)}
+                                className="inline-flex items-center gap-1 rounded border border-[#002B8F]/20 bg-white px-2 py-0.5 text-[10.5px] font-bold text-[#002B8F] hover:bg-[#F4F4F4]"
+                              >
+                                <Printer size={11} /> Cetak Voucher
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="p-3 bg-blue-50/60 rounded-xl border border-blue-200 space-y-1">
@@ -1659,7 +2820,7 @@ function BookingDetailFullscreenModal({
                         </span>
                         {(temporal.startEta || temporal.endEtd) && (
                           <span>
-                            <strong>ETA → ETD:</strong> {[temporal.startEta || "—", temporal.endEtd || "—"].join(" → ")}
+                            <strong>{productCaps.timeRangeLabel}</strong> {[temporal.startEta || "—", temporal.endEtd || "—"].join(" – ")}
                           </span>
                         )}
                       </div>
@@ -1682,13 +2843,18 @@ function BookingDetailFullscreenModal({
                         <div className="mt-0.5 font-extrabold text-slate-900">{specProfile.serviceLabel}</div>
                       </div>
                       <div className="rounded-lg border border-slate-100 bg-slate-50/60 p-2.5">
-                        <div className="text-[10px] font-bold uppercase text-slate-400">Kuantitas Item</div>
+                        <div className="text-[10px] font-bold uppercase text-slate-400">Kuantitas / Peserta</div>
                         <div className="mt-0.5 font-mono font-extrabold text-slate-900">
                           {specProfile.quantityPrimary}
                         </div>
                         {specProfile.quantityBreakdown && (
                           <div className="mt-0.5 text-[10.5px] font-semibold text-blue-700">
                             {specProfile.quantityBreakdown}
+                          </div>
+                        )}
+                        {specProfile.hotelQuantitySummary && (
+                          <div className="mt-1 text-[10.5px] font-semibold text-emerald-700">
+                            {specProfile.hotelQuantitySummary}
                           </div>
                         )}
                       </div>
@@ -1738,42 +2904,58 @@ function BookingDetailFullscreenModal({
                       </div>
                     </div>
 
-                    {/* Product-Specific Attribute Row */}
-                    {(specProfile.hotelName ||
-                      specProfile.roomBreakdownText ||
-                      specProfile.airline ||
-                      specProfile.route ||
-                      specProfile.vehicleType ||
-                      specProfile.armadaRoute ||
-                      specProfile.visaProduct ||
-                      specProfile.packageName ||
+                    {/* Product-Specific Attribute Row (strictly scoped to active product category) */}
+                    {((productCaps.hasHotels && (specProfile.hotelName || specProfile.hotelCity || specProfile.hotelPropertyType || specProfile.roomBreakdownText)) ||
+                      ((productCaps.hasFlight || productCaps.hasTrain) && (specProfile.airline || specProfile.route)) ||
+                      (productCaps.hasTransport && (specProfile.vehicleType || specProfile.armadaRoute)) ||
+                      ((productCaps.hasFlight || productCaps.hasTrain || productCaps.hasTransport) && (specProfile.tripType || specProfile.seatClass)) ||
+                      (productCaps.hasVisa && specProfile.visaProduct) ||
+                      (productCaps.hasPackageComponents && specProfile.packageName) ||
                       specProfile.notes) && (
                       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 px-3.5 pb-3.5 pt-2 border-t border-slate-100 bg-white text-xs">
-                        {specProfile.hotelName && (
+                        {productCaps.category === "hotel" && specProfile.hotelPropertyType && (
                           <div>
-                            <div className="text-[10px] font-bold uppercase text-slate-400">Nama Hotel &amp; Kota</div>
+                            <div className="text-[10px] font-bold uppercase text-slate-400">Tipe Akomodasi</div>
                             <div className="font-semibold text-slate-800">
-                              {specProfile.hotelName}{specProfile.hotelCity ? ` (${specProfile.hotelCity})` : ""}
+                              {specProfile.hotelPropertyType === "Villa"
+                                ? `Villa · Unit-Only${specProfile.villaPax ? ` (${specProfile.villaPax} Pax)` : " (Max 45 Pax/Unit)"}`
+                                : "Hotel Room"}
                             </div>
                           </div>
                         )}
-                        {specProfile.roomBreakdownText && (
+                        {productCaps.hasHotels && (specProfile.hotelName || specProfile.hotelCity) && (
                           <div>
-                            <div className="text-[10px] font-bold uppercase text-slate-400">Komposisi Tipe Kamar</div>
+                            <div className="text-[10px] font-bold uppercase text-slate-400">
+                              {specProfile.hotelPropertyType === "Villa" ? "Nama Villa & Kota" : "Nama Hotel & Kota"}
+                            </div>
+                            <div className="font-semibold text-slate-800">
+                              {specProfile.hotelName || "—"}{specProfile.hotelCity ? ` (${specProfile.hotelCity})` : ""}
+                            </div>
+                          </div>
+                        )}
+                        {productCaps.hasHotels && specProfile.roomBreakdownText && (
+                          <div>
+                            <div className="text-[10px] font-bold uppercase text-slate-400">
+                              {specProfile.hotelPropertyType === "Villa" ? "Spesifikasi Unit Villa" : "Komposisi Tipe Kamar"}
+                            </div>
                             <div className="font-semibold text-slate-800">{specProfile.roomBreakdownText}</div>
                           </div>
                         )}
-                        {(specProfile.airline || specProfile.route) && (
+                        {productCaps.hasFlight && (specProfile.airline || specProfile.route) && (
                           <div>
-                            <div className="text-[10px] font-bold uppercase text-slate-400">
-                              {selectedBooking.service === "Haramain" ? "Rute Kereta Haramain (HHR)" : "Maskapai & Rute"}
-                            </div>
+                            <div className="text-[10px] font-bold uppercase text-slate-400">Maskapai &amp; Rute</div>
                             <div className="font-semibold text-slate-800">
                               {[specProfile.airline, specProfile.route].filter(Boolean).join(" · ")}
                             </div>
                           </div>
                         )}
-                        {(specProfile.vehicleType || specProfile.armadaRoute) && (
+                        {productCaps.hasTrain && !productCaps.hasFlight && specProfile.route && (
+                          <div>
+                            <div className="text-[10px] font-bold uppercase text-slate-400">Rute Kereta Haramain (HHR)</div>
+                            <div className="font-semibold text-slate-800">{specProfile.route}</div>
+                          </div>
+                        )}
+                        {productCaps.hasTransport && (specProfile.vehicleType || specProfile.armadaRoute) && (
                           <div>
                             <div className="text-[10px] font-bold uppercase text-slate-400">Armada &amp; Rute</div>
                             <div className="font-semibold text-slate-800">
@@ -1781,13 +2963,25 @@ function BookingDetailFullscreenModal({
                             </div>
                           </div>
                         )}
-                        {specProfile.visaProduct && (
+                        {(productCaps.hasFlight || productCaps.hasTrain || productCaps.hasTransport) && specProfile.tripType && (
+                          <div>
+                            <div className="text-[10px] font-bold uppercase text-slate-400">Tipe Trip</div>
+                            <div className="font-semibold text-[#002B8F]">{formatTripTypeLabel(specProfile.tripType)}</div>
+                          </div>
+                        )}
+                        {(productCaps.hasFlight || productCaps.hasTrain || productCaps.hasTransport) && specProfile.seatClass && (
+                          <div>
+                            <div className="text-[10px] font-bold uppercase text-slate-400">Kelas Kursi</div>
+                            <div className="font-semibold text-slate-800">{formatSeatClassLabel(specProfile.seatClass)}</div>
+                          </div>
+                        )}
+                        {productCaps.hasVisa && specProfile.visaProduct && (
                           <div>
                             <div className="text-[10px] font-bold uppercase text-slate-400">Produk Visa</div>
                             <div className="font-semibold text-slate-800">{specProfile.visaProduct}</div>
                           </div>
                         )}
-                        {specProfile.packageName && (
+                        {productCaps.hasPackageComponents && specProfile.packageName && (
                           <div>
                             <div className="text-[10px] font-bold uppercase text-slate-400">Nama Paket</div>
                             <div className="font-semibold text-slate-800">{specProfile.packageName}</div>
@@ -1803,31 +2997,38 @@ function BookingDetailFullscreenModal({
                     )}
                   </div>
 
-                  {/* Hotel Room Items Breakdown Table (supports both stored hotelRoomItems & decoded legacy strings) */}
-                  {selectedBooking.service === "Hotel" && specProfile.hotelRoomItems && specProfile.hotelRoomItems.length > 0 && (
-                    <div className="overflow-hidden rounded-xl border border-slate-200">
-                      <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 font-bold text-slate-700 text-xs flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <BedDouble size={14} className="text-indigo-600" />
-                          <span>Rincian Kamar Hotel ({specProfile.quantityPrimary})</span>
+                  {/* Hotel / Villa Room/Unit Items Breakdown Table (supports both stored hotelRoomItems & decoded legacy strings) */}
+                  {selectedBooking.service === "Hotel" && specProfile.hotelRoomItems && specProfile.hotelRoomItems.length > 0 && (() => {
+                    const isVillaProp = specProfile.hotelPropertyType === "Villa";
+                    const unitWord = isVillaProp ? "Unit" : "Kamar";
+                    return (
+                    <div className="min-w-0 max-w-full rounded-xl border border-slate-200">
+                      <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 font-bold text-slate-700 text-xs flex flex-wrap items-center justify-between gap-2 rounded-t-xl">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <BedDouble size={14} className="shrink-0 text-[#002B8F]" />
+                          <span className="truncate">
+                            {isVillaProp
+                              ? `Rincian Unit Villa (${specProfile.quantityPrimary})`
+                              : `Rincian Kamar Hotel (${specProfile.quantityPrimary})`}
+                          </span>
                         </div>
                         {specProfile.hotelName && (
-                          <span className="text-[11px] font-extrabold text-indigo-700">
+                          <span className="text-[11px] font-extrabold text-[#002B8F]">
                             {specProfile.hotelName}{specProfile.hotelCity ? ` · ${specProfile.hotelCity}` : ""}
                           </span>
                         )}
                       </div>
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs">
+                      <div className="overflow-x-auto rounded-b-xl">
+                        <table className="w-full min-w-[760px] text-left text-xs">
                           <thead className="bg-slate-50/70 font-bold text-slate-600 border-b border-slate-200">
                             <tr>
-                              <th className="p-2.5">Tipe Kamar</th>
-                              <th className="p-2.5 text-center">Jumlah Kamar</th>
-                              <th className="p-2.5 text-center">Malam</th>
-                              <th className="p-2.5 text-right">HPP Rate / Malam</th>
-                              <th className="p-2.5 text-right">Rate Jual / Malam</th>
-                              <th className="p-2.5 text-right">HPP Subtotal</th>
-                              <th className="p-2.5 text-right">Jual Subtotal</th>
+                              <th className="whitespace-nowrap p-2.5">{isVillaProp ? "Tipe Unit" : "Tipe Kamar"}</th>
+                              <th className="whitespace-nowrap p-2.5 text-center">{isVillaProp ? "Jumlah Unit" : "Jumlah Kamar"}</th>
+                              <th className="whitespace-nowrap p-2.5 text-center">Malam</th>
+                              <th className="whitespace-nowrap p-2.5 text-right">HPP Rate / Malam</th>
+                              <th className="whitespace-nowrap p-2.5 text-right">Rate Jual / Malam</th>
+                              <th className="whitespace-nowrap p-2.5 text-right">HPP Subtotal</th>
+                              <th className="whitespace-nowrap p-2.5 text-right">Jual Subtotal</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
@@ -1837,8 +3038,12 @@ function BookingDetailFullscreenModal({
                               const sellSub = (Number(item.rooms) || 0) * n * (Number(item.sellRate) || 0);
                               return (
                                 <tr key={idx}>
-                                  <td className="p-2.5 font-bold text-slate-800">{item.roomType}</td>
-                                  <td className="p-2.5 text-center font-mono">{item.rooms} Kamar</td>
+                                  <td className="p-2.5 font-bold text-slate-800">
+                                    {isVillaProp
+                                      ? `Villa Unit${specProfile.villaPax ? ` (${specProfile.villaPax} Pax · Max ${(Number(item.rooms) || 1) * 45} Pax)` : ` (Max ${(Number(item.rooms) || 1) * 45} Pax)`}`
+                                      : item.roomType}
+                                  </td>
+                                  <td className="p-2.5 text-center font-mono">{item.rooms} {unitWord}</td>
                                   <td className="p-2.5 text-center font-mono">{n} Malam</td>
                                   <td className="p-2.5 text-right font-mono text-amber-700">
                                     {money(item.costRate || 0, specProfile.costCurrency)}
@@ -1860,7 +3065,7 @@ function BookingDetailFullscreenModal({
                             <tr>
                               <td className="p-2.5 text-slate-600 uppercase text-[10.5px]">Total Akomodasi</td>
                               <td className="p-2.5 text-center font-mono text-slate-900">
-                                {specProfile.quantities.rooms} Kamar
+                                {specProfile.quantities.rooms} {unitWord}
                               </td>
                               <td className="p-2.5 text-center font-mono text-slate-900">
                                 {specProfile.quantities.nights} Malam
@@ -1879,7 +3084,8 @@ function BookingDetailFullscreenModal({
                         </table>
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Visa All-In Armada Breakdown */}
                   {selectedBooking.service === "Visa" && (specProfile.fullGroup || specProfile.chargeSeat || specProfile.hppVisaOnly) && (
@@ -1917,8 +3123,8 @@ function BookingDetailFullscreenModal({
                     </div>
                   )}
 
-                  {/* Other Standard Product Calculation Strip (Visa basic, Ticket, Haramain, Vehicle, LA / City Tour) */}
-                  {selectedBooking.service !== "Hotel" && selectedBooking.service !== "LA B2B" && !serviceDetails?.isLaB2B && (
+                  {/* Other Standard Product Calculation Strip (Visa basic, Ticket, Haramain, Vehicle, legacy Other) */}
+                  {selectedBooking.service !== "Hotel" && selectedBooking.service !== "LA B2B" && !serviceDetails?.isLaB2B && !(isOtherService(selectedBooking.service) && (serviceDetails?.laComponents?.length || 0) > 0) && (
                     <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
                       <div className="space-y-0.5">
                         <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
@@ -1942,27 +3148,171 @@ function BookingDetailFullscreenModal({
                     </div>
                   )}
 
-                  {/* LA B2B Composite Components Breakdown */}
-                  {(selectedBooking.service === "LA B2B" || serviceDetails?.isLaB2B) && (() => {
+                  {/* LA B2B & Other Custom Components Breakdown */}
+                  {(selectedBooking.service === "LA B2B" || serviceDetails?.isLaB2B || (isOtherService(selectedBooking.service) && (serviceDetails?.laComponents?.length || 0) > 0)) && (() => {
+                    const isLaB2b = selectedBooking.service === "LA B2B" || Boolean(serviceDetails?.isLaB2B);
+                    const isSummaryMode = isLaB2b && isLaSummaryMode(serviceDetails, selectedBooking.service);
+                    const summaryItems = serviceDetails?.laSummaryItems || [];
                     const comps = serviceDetails?.laComponents || [];
-                    const isConflict = serviceDetails?.antiDoubleBookingStatus === "POTENTIAL_CONFLICT";
-                    const sellTotal = serviceDetails?.componentSellTotal || num(selectedBooking.sell);
-                    const costTotal = serviceDetails?.componentCostTotal || num(selectedBooking.hpp);
+                    const isConflict = isLaB2b && !isSummaryMode && serviceDetails?.antiDoubleBookingStatus === "POTENTIAL_CONFLICT";
+                    const sellTotal = serviceDetails?.componentSellTotal ?? num(selectedBooking.sell);
+                    const costTotal = serviceDetails?.componentCostTotal ?? num(selectedBooking.hpp);
+
+                    if (isSummaryMode) {
+                      const dec = sumLaSummaryItemsDecimal(summaryItems);
+                      const grossSell = serviceDetails?.grossSellTotal ?? Number(dec.grossSellStr);
+                      const discTotal = serviceDetails?.discountTotal ?? Number(dec.discountTotalStr);
+                      const cCur = sellCur(selectedBooking);
+                      const vCur = costCur(selectedBooking);
+                      const cRate = resolveBookingOriginRate(selectedBooking, "in");
+                      const vRate = resolveBookingOriginRate(selectedBooking, "out");
+                      const sellIdr = cCur === "IDR" ? sellTotal : Math.round(sellTotal * cRate);
+                      const costIdr = vCur === "IDR" ? costTotal : Math.round(costTotal * vRate);
+                      const marginLabel =
+                        cCur === vCur
+                          ? money(sellTotal - costTotal, cCur)
+                          : money(sellIdr - costIdr, "IDR");
+                      return (
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#EEF3FC] px-2.5 py-1 text-xs font-bold text-[#002B8F] border border-[#D3E0F7]">
+                              <Layers size={14} />
+                              <span>Mode Ringkas LA B2B · Qty × Harga Satuan</span>
+                            </div>
+                            <div className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800 border border-emerald-200">
+                              <Check size={14} className="text-emerald-600" />
+                              <span>Audit Rekonsiliasi: 0.00 {cCur} Selisih</span>
+                            </div>
+                          </div>
+
+                          <div className="min-w-0 max-w-full rounded-xl border border-slate-200 bg-white shadow-xs">
+                            <div className="bg-slate-50 px-3.5 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 rounded-t-xl">
+                              <span className="text-xs font-black uppercase tracking-wider text-slate-700">
+                                {serviceDetails?.packageName || "Item Produk LA B2B"} ({summaryItems.length} Item)
+                              </span>
+                              <span className="text-[11px] font-bold text-slate-500 tabular-nums">
+                                Kurs Jual: {cCur === "IDR" ? "1" : `${cRate.toLocaleString("id-ID")}`} · Kurs HPP: {vCur === "IDR" ? "1" : `${vRate.toLocaleString("id-ID")}`}
+                              </span>
+                            </div>
+
+                            <div className="overflow-x-auto rounded-b-xl">
+                              <table className="w-full min-w-[820px] text-left text-xs">
+                                <thead className="bg-slate-50/70 text-slate-600 border-b border-slate-200 font-bold text-[10.5px] uppercase tracking-wider">
+                                  <tr>
+                                    <th className="whitespace-nowrap p-2.5">Item Produk</th>
+                                    <th className="whitespace-nowrap p-2.5 text-center">Qty</th>
+                                    <th className="whitespace-nowrap p-2.5 text-center">Check in</th>
+                                    <th className="whitespace-nowrap p-2.5 text-center">Check Out</th>
+                                    <th className="whitespace-nowrap p-2.5 text-center" title="Informasi jadwal (tidak menjadi pengali harga)">Durasi (Info)</th>
+                                    <th className="whitespace-nowrap p-2.5 text-right">Harga Satuan</th>
+                                    <th className="whitespace-nowrap p-2.5 text-right">Diskon</th>
+                                    <th className="whitespace-nowrap p-2.5 text-right">Total</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {summaryItems.map((it, idx) => (
+                                    <tr key={it.id || idx} className="hover:bg-slate-50/60">
+                                      <td className="p-2.5 font-semibold text-slate-900">
+                                        {it.productName}
+                                      </td>
+                                      <td className="p-2.5 text-center font-mono">
+                                        {it.quantity} {it.unit || "paket"}
+                                      </td>
+                                      <td className="p-2.5 text-center font-mono text-[11px] text-slate-600">
+                                        {it.checkIn ? formatDmy(it.checkIn) : "—"}
+                                      </td>
+                                      <td className="p-2.5 text-center font-mono text-[11px] text-slate-600">
+                                        {it.checkOut ? formatDmy(it.checkOut) : "—"}
+                                      </td>
+                                      <td className="p-2.5 text-center font-mono">
+                                        {it.duration} hari
+                                      </td>
+                                      <td className="p-2.5 text-right font-mono text-slate-700">
+                                        {money(it.unitPrice, cCur)}
+                                      </td>
+                                      <td className="p-2.5 text-right font-mono text-rose-600">
+                                        {it.discountPercent > 0 ? `${it.discountPercent}%` : "0%"}
+                                      </td>
+                                      <td className="p-2.5 text-right font-mono font-bold text-slate-900">
+                                        {money(it.total, cCur)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                                <tfoot className="border-t border-slate-200 bg-slate-50 text-xs font-mono">
+                                  {discTotal > 0 && (
+                                    <>
+                                      <tr>
+                                        <td colSpan={7} className="px-2.5 pt-2 pb-0.5 text-right font-sans font-bold text-slate-500">
+                                          Subtotal Gross:
+                                        </td>
+                                        <td className="px-2.5 pt-2 pb-0.5 text-right text-slate-700">
+                                          {money(grossSell, cCur)}
+                                        </td>
+                                      </tr>
+                                      <tr>
+                                        <td colSpan={7} className="px-2.5 py-0.5 text-right font-sans font-bold text-rose-600">
+                                          Total Diskon:
+                                        </td>
+                                        <td className="px-2.5 py-0.5 text-right text-rose-600">
+                                          −{money(discTotal, cCur)}
+                                        </td>
+                                      </tr>
+                                    </>
+                                  )}
+                                  <tr>
+                                    <td colSpan={7} className="p-2.5 text-right font-sans uppercase tracking-wider text-slate-700 font-extrabold">
+                                      Total Jual ({cCur}):
+                                    </td>
+                                    <td className="p-2.5 text-right font-black text-slate-900">
+                                      {money(sellTotal, cCur)}
+                                      {cCur !== "IDR" && (
+                                        <span className="block text-[10px] font-medium text-slate-500">
+                                          ≈ {money(sellIdr, "IDR")}
+                                        </span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                  <tr className="border-t border-slate-200/70">
+                                    <td colSpan={7} className="px-2.5 py-2 text-right font-sans text-amber-800 font-bold">
+                                      Total HPP ({vCur}) · Est. Margin {marginLabel}:
+                                    </td>
+                                    <td className="px-2.5 py-2 text-right font-bold text-amber-800">
+                                      {money(costTotal, vCur)}
+                                      {vCur !== "IDR" && (
+                                        <span className="block text-[10px] font-medium text-amber-700/80">
+                                          ≈ {money(costIdr, "IDR")}
+                                        </span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                </tfoot>
+                              </table>
+                            </div>
+                            <div className="border-t border-slate-100 bg-slate-50/50 px-3.5 py-1.5 text-[10.5px] italic text-slate-500">
+                              * Perhitungan: Qty × Harga Satuan (setelah diskon bila ada). Durasi bersifat informasi jadwal dan tidak dikalikan ke total harga.
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
 
                     return (
                       <div className="space-y-3">
                         {/* Badges for double booking & zero discrepancy */}
                         <div className="flex flex-wrap items-center gap-2">
-                          <div
-                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold border ${
-                              isConflict
-                                ? "bg-amber-50 text-amber-900 border-amber-300"
-                                : "bg-emerald-50 text-emerald-800 border-emerald-200"
-                            }`}
-                          >
-                            {isConflict ? <AlertCircle size={14} className="text-amber-600" /> : <CheckCircle2 size={14} className="text-emerald-600" />}
-                            <span>{isConflict ? "Potensi Double Booking Terdeteksi" : "Anti Double Booking: Bebas Bentrok Jadwal"}</span>
-                          </div>
+                          {isLaB2b && (
+                            <div
+                              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold border ${
+                                isConflict
+                                  ? "bg-amber-50 text-amber-900 border-amber-300"
+                                  : "bg-emerald-50 text-emerald-800 border-emerald-200"
+                              }`}
+                            >
+                              {isConflict ? <AlertCircle size={14} className="text-amber-600" /> : <CheckCircle2 size={14} className="text-emerald-600" />}
+                              <span>{isConflict ? "Potensi Double Booking Terdeteksi" : "Anti Double Booking: Bebas Bentrok Jadwal"}</span>
+                            </div>
+                          )}
 
                           <div className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-800 border border-blue-200">
                             <Check size={14} className="text-blue-600" />
@@ -1971,42 +3321,49 @@ function BookingDetailFullscreenModal({
                         </div>
 
                         {comps.length > 0 && (
-                          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
-                            <div className="bg-slate-50 px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between">
+                          <div className="min-w-0 max-w-full rounded-xl border border-slate-200 bg-white shadow-xs">
+                            <div className="bg-slate-50 px-3.5 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 rounded-t-xl">
                               <span className="text-xs font-black uppercase tracking-wider text-slate-700">
-                                Komponen Layanan Terintegrasi ({comps.length} Komponen)
+                                {isLaB2b ? "Komponen Layanan Terintegrasi" : "Rincian Komponen Produk Other"} ({comps.length} Komponen)
                               </span>
-                              <span className="text-[11px] font-bold text-slate-500">
+                              <span className="text-[11px] font-bold text-slate-500 whitespace-nowrap tabular-nums">
                                 {serviceDetails?.quantities?.pax || serviceDetails?.paxTotal || 1} Pax · {serviceDetails?.quantities?.days || serviceDetails?.daysTotal || 1} Hari Program
                               </span>
                             </div>
 
-                            <div className="overflow-x-visible">
-                              <table className="w-full text-left text-xs">
+                            <div className="overflow-x-auto rounded-b-xl">
+                              <table className="w-full min-w-[760px] text-left text-xs">
                                 <thead className="bg-slate-50/70 text-slate-600 border-b border-slate-200 font-bold">
                                   <tr>
-                                    <th className="p-2">Komponen &amp; Referensi</th>
-                                    <th className="p-2">Jadwal</th>
-                                    <th className="p-2 text-center">Qty / Pax</th>
-                                    <th className="p-2 text-right">Harga Jual</th>
-                                    <th className="p-2 text-right">HPP Biaya</th>
-                                    <th className="p-2 text-right">Subtotal Jual</th>
+                                    <th className="whitespace-nowrap p-2">Komponen &amp; Referensi</th>
+                                    <th className="whitespace-nowrap p-2">Jadwal</th>
+                                    <th className="whitespace-nowrap p-2 text-center">Qty / Satuan</th>
+                                    <th className="whitespace-nowrap p-2 text-right">Harga Jual</th>
+                                    <th className="whitespace-nowrap p-2 text-right">HPP Biaya</th>
+                                    <th className="whitespace-nowrap p-2 text-right">Subtotal Jual</th>
                                   </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
                                   {comps.map((c, idx) => (
                                     <tr key={idx} className="hover:bg-slate-50/60">
                                       <td className="p-2 break-words">
-                                        <strong className="text-slate-900 block">{c.description}</strong>
+                                        <strong className="text-slate-900 block">{c.name || c.description || "Komponen"}</strong>
                                         <span className="text-[10px] text-slate-400 font-mono">
-                                          {LA_COMPONENT_TYPE_LABELS[c.type as LaComponentType] || c.type} {c.reference ? `· ${c.reference}` : ""}
+                                          {[
+                                            LA_COMPONENT_TYPE_LABELS[c.type as LaComponentType] || c.type,
+                                            c.route,
+                                            c.roomType,
+                                            c.confirmationCode || c.reference,
+                                          ]
+                                            .filter(Boolean)
+                                            .join(" · ")}
                                         </span>
                                       </td>
                                       <td className="p-2 font-mono text-[10.5px] text-slate-600">
-                                        {c.startDate ? `${formatDmy(c.startDate)}${c.endDate ? ` s/d ${formatDmy(c.endDate)}` : ""}` : formatDmy(selectedBooking.invoiceDate)}
+                                        {c.startDate ? `${formatDmy(c.startDate)}${c.endDate && c.endDate !== c.startDate ? ` s/d ${formatDmy(c.endDate)}` : ""}` : formatDmy(selectedBooking.invoiceDate)}
                                       </td>
                                       <td className="p-2.5 text-center font-mono font-medium">
-                                        {c.quantity} {c.unit || "unit"}
+                                        {c.quantity} {c.unit || "unit"}{c.daysOrNights && c.daysOrNights > 1 ? ` × ${c.daysOrNights}` : ""}
                                       </td>
                                       <td className="p-2.5 text-right font-mono text-slate-700">
                                         {money(c.sellRate, sellCur(selectedBooking))}
@@ -2041,6 +3398,73 @@ function BookingDetailFullscreenModal({
                     );
                   })()}
                 </div>
+              </div>
+
+              {/* RIWAYAT EDIT LOG PERUBAHAN DATA & ITEM BOOKING */}
+              <div className="rounded-xl border border-[#E2E6ED] bg-[#FFFFFF] p-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3 border-b border-[#E2E6ED] pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <History size={15} className="text-[#FF5A00]" />
+                    <h4 className="text-xs font-black uppercase tracking-wider text-[#002B8F]">
+                      Riwayat Edit Log Perubahan Data ({editLogs.length})
+                    </h4>
+                  </div>
+                  {!bookingCancelled && (
+                    <button
+                      type="button"
+                      onClick={() => setShowEditBookingModal(true)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#FFB98A] bg-[#FFF2EA] px-2.5 py-1 text-[11px] font-bold text-[#E04E00] hover:bg-[#FFE4CC] transition"
+                    >
+                      <PencilLine size={12} />
+                      <span>Edit &amp; Catat Log</span>
+                    </button>
+                  )}
+                </div>
+
+                {editLogs.length > 0 ? (
+                  <div className="space-y-2.5">
+                    {editLogs.map((log) => (
+                      <div
+                        key={log.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-2 py-0.5">
+                            <History size={11} />
+                            <span>{log.editedDate ? formatDmy(log.editedDate) : log.editedAt.slice(0, 10)}</span>
+                            <span className="text-indigo-400">·</span>
+                            <span>{log.id}</span>
+                          </span>
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {log.editedAt ? new Date(log.editedAt).toLocaleString("id-ID") : ""}
+                          </span>
+                        </div>
+                        <div className="text-slate-900 font-semibold">
+                          Catatan: &ldquo;{log.editNote}&rdquo;
+                        </div>
+                        {Array.isArray(log.changes) && log.changes.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {log.changes.map((c, idx) => (
+                              <span
+                                key={`${log.id}-${idx}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-700"
+                              >
+                                <strong className="text-slate-900">{c.label}:</strong>
+                                <span className="line-through text-slate-400">{c.before}</span>
+                                <span className="text-slate-400">→</span>
+                                <span className="font-bold text-indigo-700">{c.after}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    Belum ada riwayat edit item pada booking ini. Klik <strong>Edit Item / Data</strong> jika ada salah input — setiap perubahan akan tercatat lengkap dan disinkronkan otomatis ke dokumen Invoice/CL/Kwitansi.
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -2122,20 +3546,20 @@ function BookingDetailFullscreenModal({
               {/* Official Document Generator Shortcuts */}
               <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
                 <div className="flex items-center gap-2 mb-3 border-b border-slate-100 pb-2">
-                  <FileText size={15} className="text-[#16325c]" />
+                  <FileText size={15} className="text-[#0D47C9]" />
                   <h4 className="text-xs font-black uppercase tracking-wider text-slate-800">
                     Dokumen Resmi Transaksi (Standar Cetak A4)
                   </h4>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="rounded-xl border border-slate-200 p-3 hover:border-blue-400 transition bg-slate-50/50">
                     <div className="font-bold text-slate-900 text-xs flex items-center gap-1.5 mb-1">
                       <FileText size={14} className="text-blue-600" />
                       <span>Commercial Invoice</span>
                     </div>
                     <p className="text-[11px] text-slate-500 mb-2.5">
-                      Tagihan resmi ke klien tersinkronisasi item layanan, tenor &amp; kas terbayar.
+                      Tagihan resmi ke klien tersinkronisasi item layanan, biaya admin terotorisasi kontrak &amp; kas terbayar.
                     </p>
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <button
@@ -2153,16 +3577,30 @@ function BookingDetailFullscreenModal({
                         <span>Pratinjau / Cetak Invoice</span>
                         <ArrowRight size={12} />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onNavigate(`/invoice?bookingId=${selectedBooking.id}&new=invoice`);
-                          handleCloseDetail();
-                        }}
-                        className="text-[10.5px] font-semibold text-slate-500 hover:text-slate-800 hover:underline"
-                      >
-                        Edit Custom
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {!bookingCancelled && selectedBooking.clientId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClientFeeAuthError("");
+                              setShowClientFeeAuthModal(true);
+                            }}
+                            className="text-[10.5px] font-bold text-orange-700 hover:underline"
+                          >
+                            + Otorisasi Biaya Client
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onNavigate(`/invoice?bookingId=${selectedBooking.id}&new=invoice`);
+                            handleCloseDetail();
+                          }}
+                          className="text-[10.5px] font-semibold text-slate-500 hover:text-slate-800 hover:underline"
+                        >
+                          Edit Custom
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -2203,7 +3641,11 @@ function BookingDetailFullscreenModal({
                       type="button"
                       onClick={() => {
                         if (onOpenBookingDocument) {
-                          onOpenBookingDocument("RECEIPT", selectedBooking, actualInPayments[0]);
+                          onOpenBookingDocument(
+                            "RECEIPT",
+                            selectedBooking,
+                            actualInPayments.find((p) => !isAgentAdminFeeChargePayment(p)) || actualInPayments[0]
+                          );
                         } else {
                           onNavigate(`/invoice?bookingId=${selectedBooking.id}&new=receipt`);
                           handleCloseDetail();
@@ -2212,6 +3654,31 @@ function BookingDetailFullscreenModal({
                       className="inline-flex items-center gap-1 text-xs font-bold text-amber-700 hover:underline"
                     >
                       <span>Pratinjau / Cetak Kwitansi</span>
+                      <ArrowRight size={12} />
+                    </button>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 p-3 hover:border-[#002B8F] transition bg-[#F4F4F4]/60">
+                    <div className="font-bold text-[#002B8F] text-xs flex items-center gap-1.5 mb-1">
+                      <Printer size={14} className="text-[#E04E00]" />
+                      <span>Voucher Reservasi</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 mb-2.5">
+                      Voucher check-in resmi berisi HCN/RESV &amp; Contact Person (Nama &amp; No.) — tanpa informasi harga.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onOpenBookingDocument) {
+                          onOpenBookingDocument("VOUCHER", selectedBooking);
+                        } else {
+                          onNavigate(`/invoice?bookingId=${selectedBooking.id}&new=voucher`);
+                          handleCloseDetail();
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-bold text-[#002B8F] hover:underline"
+                    >
+                      <span>Pratinjau / Cetak Voucher</span>
                       <ArrowRight size={12} />
                     </button>
                   </div>
@@ -2233,7 +3700,8 @@ function BookingDetailFullscreenModal({
                         const isTemplateDoc =
                           docItem.documentType === "INVOICE" ||
                           docItem.documentType === "CL" ||
-                          docItem.documentType === "RECEIPT";
+                          docItem.documentType === "RECEIPT" ||
+                          (docItem.documentType === "VOUCHER" && Boolean(docItem.hasInvoiceData));
                         return (
                           <div
                             key={docItem.id}
@@ -2280,15 +3748,15 @@ function BookingDetailFullscreenModal({
                 <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/80 p-4 shadow-xs">
                   <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
                     <div className="flex items-center gap-2.5">
-                      <div className="grid h-8 w-8 place-items-center rounded-lg bg-[#0B1F3A] text-[#F97316] shadow-xs">
+                      <div className="grid h-8 w-8 place-items-center rounded-lg bg-[#002B8F] text-[#FF5A00] shadow-xs">
                         <FileText size={16} />
                       </div>
                       <div>
-                        <h4 className="text-xs font-extrabold text-[#0B1F3A] uppercase tracking-wider">
+                        <h4 className="text-xs font-extrabold text-[#002B8F] uppercase tracking-wider">
                           Statement of Account (Rekening Koran Booking &amp; Riwayat Pembayaran)
                         </h4>
                         <p className="text-[11px] text-slate-600">
-                          Dokumen sah A4 rekonsiliasi order produk {selectedBooking.service} ({selectedBooking.reference}) beserta seluruh riwayat mutasi kas Pay In &amp; Pay Out aktual dan saldo berjalan.
+                          Dokumen sah A4 rekonsiliasi order produk {getServiceDisplayLabel(selectedBooking.service)} ({selectedBooking.reference}) beserta seluruh riwayat mutasi kas Pay In &amp; Pay Out aktual dan saldo berjalan.
                         </p>
                       </div>
                     </div>
@@ -2304,7 +3772,7 @@ function BookingDetailFullscreenModal({
                         setStatementTab("Client");
                         setStatementModalOpen(true);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] px-3 py-1.5 text-xs font-bold text-white shadow-xs transition"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] hover:bg-[#E04E00] px-3 py-1.5 text-xs font-bold text-white shadow-xs transition"
                       title="Pratinjau rekening koran klien / agen"
                     >
                       <Eye size={13} /> Statement Klien (Billed To)
@@ -2315,7 +3783,7 @@ function BookingDetailFullscreenModal({
                         setStatementTab("Vendor");
                         setStatementModalOpen(true);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-slate-50 transition"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#002B8F] hover:bg-slate-50 transition"
                       title="Pratinjau rekening koran vendor / supplier"
                     >
                       <Eye size={13} /> Statement Vendor (HPP)
@@ -2326,7 +3794,7 @@ function BookingDetailFullscreenModal({
                         setStatementTab("Internal");
                         setStatementModalOpen(true);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-slate-50 transition"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#002B8F] hover:bg-slate-50 transition"
                       title="Pratinjau rekap audit internal"
                     >
                       <Eye size={13} /> Audit Internal Booking
@@ -2337,72 +3805,123 @@ function BookingDetailFullscreenModal({
             </div>
           )}
         </div>
+        </div>
 
         {/* ============================================================= */}
-        {/* 5. STICKY BOTTOM ACTIONS FOOTER                                */}
+        {/* 5. STICKY UNIFIED ACTION FOOTER (Every action in one place)   */}
         {/* ============================================================= */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white px-4 py-3 shrink-0">
-          <div className="flex items-center gap-4 text-xs">
-            <div>
-              <span className="text-slate-500">Dana Bersih di Kas:</span>{" "}
-              <strong className="font-mono text-sky-800 font-bold">
-                {money(actualNetCashCur, sellCur(selectedBooking))} ({money(actualNetCashIdr, "IDR")})
-              </strong>
+        <div className="sticky bottom-0 z-20 shrink-0 border-t border-slate-200 bg-white px-4 py-2.5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 tabular-nums">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5">
+              <span>
+                Dana Bersih:{" "}
+                <strong className="font-mono text-sky-800 font-bold">
+                  {money(actualNetCashCur, sellCur(selectedBooking))}
+                </strong>
+              </span>
+              <span>
+                Sisa Piutang:{" "}
+                <strong className={`font-mono font-bold ${remainingClientReceivable <= 0 ? "text-emerald-700" : "text-slate-900"}`}>
+                  {remainingClientReceivable <= 0 ? "Lunas" : money(remainingClientReceivable, sellCur(selectedBooking))}
+                </strong>
+              </span>
             </div>
-            <div className="hidden sm:block">
-              <span className="text-slate-500">Sisa Piutang Klien:</span>{" "}
-              <strong className={`font-mono font-bold ${remainingClientReceivable <= 0 ? "text-emerald-700" : "text-slate-900"}`}>
-                {remainingClientReceivable <= 0 ? "Lunas" : money(remainingClientReceivable, sellCur(selectedBooking))}
-              </strong>
-            </div>
+            <span className="hidden sm:inline text-[10px] font-semibold text-slate-400">
+              {navPosition && navPosition.total > 1 ? "← → Ganti booking · " : ""}Esc Tutup
+            </span>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              type="button"
-              onClick={() => {
-                setStatementTab("Client");
-                setStatementModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] hover:bg-[#142D4C] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs transition"
-              title="Pratinjau & Cetak Statement of Account A4 Dokumen Resmi"
-            >
-              <Printer size={14} /> Statement SOA (A4)
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* Primary money & edit actions */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!bookingCancelled && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openPayment("in", selectedBooking)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 transition shadow-xs"
+                  >
+                    <ArrowDownLeft size={13} /> Pay In
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openPayment("out", selectedBooking)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700 transition shadow-xs"
+                  >
+                    <ArrowUpRight size={13} /> Pay Out
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowEditBookingModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#E04E00] transition shadow-xs"
+                    title="Edit item layanan, harga, atau pihak terkait + Catatan Edit Log"
+                  >
+                    <PencilLine size={13} /> Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowBookingCorrection(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 transition"
+                    title="Koreksi Booking / Buat Pengganti / Batalkan"
+                  >
+                    <Ban size={13} /> Koreksi
+                  </button>
+                </>
+              )}
+            </div>
 
-            {!bookingCancelled && (
-              <>
+            {/* Docs, Mobile Pass & SOA actions */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {canShowMobilePass && (
                 <button
                   type="button"
-                  onClick={() => {
-                    openPayment("in", selectedBooking);
-                    handleCloseDetail();
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 transition shadow-xs"
+                  onClick={() => onOpenMobilePass?.(selectedBooking)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-50 transition"
+                  title="View Boarding Pass Mobile"
                 >
-                  <ArrowDownLeft size={14} /> Pay In (Uang Masuk)
+                  <Smartphone size={13} /> Pass
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    openPayment("out", selectedBooking);
-                    handleCloseDetail();
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-amber-700 transition shadow-xs"
-                >
-                  <ArrowUpRight size={14} /> Pay Out (Vendor)
-                </button>
-              </>
-            )}
-
-            <button
-              type="button"
-              onClick={handleCloseDetail}
-              className="rounded-lg border border-slate-300 px-4 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 transition"
-            >
-              Tutup (Esc)
-            </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (onOpenBookingDocument) {
+                    onOpenBookingDocument("VOUCHER", selectedBooking);
+                  } else {
+                    onNavigate(`/invoice?bookingId=${selectedBooking.id}&new=voucher`);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-50 transition"
+                title="Cetak Voucher Reservasi tanpa harga"
+              >
+                <Printer size={13} /> Voucher
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onOpenBookingDocument) {
+                    onOpenBookingDocument("INVOICE", selectedBooking);
+                  } else {
+                    onNavigate(`/invoice?bookingId=${selectedBooking.id}&new=invoice`);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-50 transition"
+                title="Buat / pratinjau Invoice, CL, atau Kwitansi"
+              >
+                <FileText size={13} /> Dokumen
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStatementTab("Client");
+                  setStatementModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#002B8F] hover:bg-[#0D47C9] px-3 py-1.5 text-xs font-bold text-white shadow-xs transition"
+                title="Pratinjau & Cetak Statement of Account A4"
+              >
+                <Printer size={13} /> SOA
+              </button>
+            </div>
           </div>
         </div>
 
@@ -2434,6 +3953,133 @@ function BookingDetailFullscreenModal({
           </Suspense>
         )}
 
+        {showClientFeeAuthModal && (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4">
+            <form
+              onSubmit={handleSaveClientFeeAuthorization}
+              className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-2xl space-y-3"
+            >
+              <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#002B8F]">
+                    Otorisasi Biaya Admin Client ({selectedBooking.reference})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Mencatat baris invoice terpisah (COA 4310) hanya dengan persetujuan kontrak &amp; bukti resmi.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowClientFeeAuthModal(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              {clientFeeAuthError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+                  {clientFeeAuthError}
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label className="text-xs font-semibold text-slate-700 space-y-1">
+                  <span>Mata Uang</span>
+                  <select
+                    value={clientFeeAuthCur}
+                    onChange={(e) => {
+                      const nextC = e.target.value as "IDR" | "SAR" | "USD";
+                      setClientFeeAuthCur(nextC);
+                      setClientFeeAuthRate(nextC === "IDR" ? "1" : String(getDefaultManualRate(nextC)));
+                    }}
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="SAR">SAR</option>
+                    <option value="USD">USD</option>
+                    <option value="IDR">IDR</option>
+                  </select>
+                </label>
+                <label className="text-xs font-semibold text-slate-700 space-y-1">
+                  <span>Nominal Biaya</span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    value={clientFeeAuthAmt}
+                    onChange={(e) => setClientFeeAuthAmt(e.target.value)}
+                    placeholder="25.00"
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-700 space-y-1">
+                  <span>Kurs ke IDR</span>
+                  <input
+                    type="number"
+                    min="1"
+                    step="0.01"
+                    required
+                    readOnly={clientFeeAuthCur === "IDR"}
+                    value={clientFeeAuthCur === "IDR" ? "1" : clientFeeAuthRate}
+                    onChange={(e) => setClientFeeAuthRate(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </label>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="text-xs font-semibold text-slate-700 space-y-1">
+                  <span>Nomor Otorisasi Kontrak (Wajib)</span>
+                  <input
+                    type="text"
+                    required
+                    value={clientFeeAuthRef}
+                    onChange={(e) => setClientFeeAuthRef(e.target.value)}
+                    placeholder="Mis. AUTH-ADD-2026-01"
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-700 space-y-1">
+                  <span>Ref Bukti Transfer / Bank (Wajib)</span>
+                  <input
+                    type="text"
+                    required
+                    value={clientFeeAuthEvidence}
+                    onChange={(e) => setClientFeeAuthEvidence(e.target.value)}
+                    placeholder="Mis. MT103-WIRE-8821"
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  />
+                </label>
+              </div>
+              <label className="block text-xs font-semibold text-slate-700 space-y-1">
+                <span>Deskripsi Baris Invoice Client</span>
+                <input
+                  type="text"
+                  required
+                  value={clientFeeAuthDesc}
+                  onChange={(e) => setClientFeeAuthDesc(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                />
+              </label>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={clientFeeAuthSaving}
+                  onClick={() => setShowClientFeeAuthModal(false)}
+                  className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={clientFeeAuthSaving}
+                  className="rounded-lg bg-[#002B8F] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#0D47C9] disabled:opacity-50"
+                >
+                  {clientFeeAuthSaving ? "Menyimpan..." : "Terbitkan Baris Biaya Client"}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
         {/* ============================================================= */}
         {/* 7. SAFE PAYMENT & BOOKING CORRECTION MODALS                   */}
         {/* ============================================================= */}
@@ -2446,9 +4092,37 @@ function BookingDetailFullscreenModal({
             onClose={() => setCorrectionPayment(null)}
             onCompleted={async (message, targetBookingId) => {
               setCorrectionPayment(null);
+              setDocsReloadTick((t) => t + 1);
               if (targetBookingId && onSelectBookingId) {
                 onSelectBookingId(targetBookingId);
               }
+              await onRefresh?.();
+              onToast?.(message);
+            }}
+          />
+        )}
+
+        {showEditBookingModal && (
+          <BookingEditModal
+            booking={selectedBooking}
+            bookingPayments={bookingAllPayments}
+            parties={data.parties}
+            allBookings={data.bookings}
+            visaProducts={Array.isArray(data.settings?.visaProducts) ? (data.settings.visaProducts as string[]) : undefined}
+            hotelMaster={
+              Array.isArray(data.settings?.hotelMaster)
+                ? (data.settings.hotelMaster as Array<{
+                    name: string;
+                    city: string;
+                    defaultDoubleSell?: number;
+                    defaultDoubleCost?: number;
+                  }>)
+                : undefined
+            }
+            onClose={() => setShowEditBookingModal(false)}
+            onCompleted={async (message) => {
+              setShowEditBookingModal(false);
+              setDocsReloadTick((t) => t + 1);
               await onRefresh?.();
               onToast?.(message);
             }}
@@ -2464,6 +4138,7 @@ function BookingDetailFullscreenModal({
             onClose={() => setShowBookingCorrection(false)}
             onCompleted={async (message, replacementBookingId) => {
               setShowBookingCorrection(false);
+              setDocsReloadTick((t) => t + 1);
               if (replacementBookingId && onSelectBookingId) {
                 onSelectBookingId(replacementBookingId);
               }
@@ -2473,6 +4148,119 @@ function BookingDetailFullscreenModal({
           />
         )}
       </div>
+    </div>
+  );
+}
+
+function BookingTableHcnInput({
+  booking,
+  onSaved,
+  onToast,
+  compact = true,
+}: {
+  booking: Booking;
+  onSaved?: () => Promise<void> | void;
+  onToast?: (msg: string) => void;
+  compact?: boolean;
+}) {
+  const serverValue = extractBookingHcnResv(booking);
+  const [draft, setDraft] = useState<string>(serverValue);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(serverValue);
+  }, [serverValue, booking.id]);
+
+  const cancelled = isBookingCancelled(booking);
+  const normalizedDraft = normalizeHcnResvNumber(draft);
+  const isDirty = normalizedDraft !== serverValue;
+
+  const commitValue = async (rawNext: string) => {
+    const cleanNext = normalizeHcnResvNumber(rawNext);
+    if (cleanNext === serverValue || saving || cancelled) {
+      setDraft(serverValue);
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await apiFetch(`/api/bookings/${booking.id}/hcn`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hcnResvNumber: cleanNext }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || "Gagal menyimpan nomor HCN / RESV.");
+      }
+      setDraft(cleanNext);
+      await onSaved?.();
+      onToast?.(
+        cleanNext
+          ? `HCN / RESV ${booking.reference} disimpan: ${cleanNext}`
+          : `HCN / RESV ${booking.reference} dikosongkan.`
+      );
+    } catch (err) {
+      setDraft(serverValue);
+      onToast?.(err instanceof Error ? err.message : "Gagal menyimpan nomor HCN / RESV.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className={`flex items-center gap-1 ${compact ? "min-w-[132px] max-w-[175px]" : "min-w-[180px] max-w-[260px] flex-1"}`}
+      onClick={(e) => e.stopPropagation()}
+      onMouseEnter={(e) => e.stopPropagation()}
+    >
+      <input
+        type="text"
+        value={draft}
+        disabled={cancelled || saving}
+        maxLength={120}
+        aria-label={`Nomor HCN atau RESV untuk booking ${booking.reference}`}
+        placeholder={cancelled ? "Cancelled" : "Isi HCN / RESV..."}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.currentTarget.blur();
+          } else if (e.key === "Escape") {
+            setDraft(serverValue);
+            e.currentTarget.blur();
+          }
+        }}
+        onBlur={() => {
+          if (isDirty) {
+            void commitValue(draft);
+          }
+        }}
+        className={`w-full rounded-md border px-2 py-1 font-mono text-[11px] transition focus:outline-none ${
+          cancelled
+            ? "border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed"
+            : isDirty
+            ? "border-amber-400 bg-amber-50/70 text-slate-900 font-semibold focus:border-[#002B8F]"
+            : draft
+            ? "border-slate-300 bg-white text-[#002B8F] font-bold focus:border-[#002B8F]"
+            : "border-dashed border-slate-300 bg-white/80 text-slate-700 placeholder:font-sans placeholder:text-slate-400 focus:border-solid focus:border-[#002B8F]"
+        }`}
+      />
+      {saving ? (
+        <Loader2 size={12} className="shrink-0 animate-spin text-slate-500" />
+      ) : isDirty && !cancelled ? (
+        <button
+          type="button"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            void commitValue(draft);
+          }}
+          className="grid h-6 w-6 shrink-0 place-items-center rounded bg-[#002B8F] text-white hover:bg-[#0D47C9] transition"
+          title="Simpan Nomor HCN / RESV"
+          aria-label={`Simpan HCN RESV ${booking.reference}`}
+        >
+          <Check size={12} />
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -2499,14 +4287,15 @@ export function BookingModule({
   firebaseUser = null,
   onSignInFirebase,
   onOpenStorageVault,
+  onOpenMobilePass,
 }: BookingModuleProps) {
   // Mode switcher: "table" vs "calendar"
   const [viewMode, setViewMode] = useState<"table" | "calendar">("table");
 
-  // Selected booking for detailed view modal (Fullscreen default)
+  // Selected booking for in-place right slide-over drawer (NOT fullscreen)
   const [selectedBooking, setSelectedBooking] = useState<Booking | null>(null);
   const [detailTab, setDetailTab] = useState<"actual-payments" | "tenor-schedule" | "service-specs" | "parties-docs">("actual-payments");
-  const [detailFullscreen, setDetailFullscreen] = useState(true);
+  const [detailFullscreen, setDetailFullscreen] = useState(false);
   const [actualPaymentDirection, setActualPaymentDirection] = useState<"ALL" | "IN" | "OUT">("ALL");
   const [actualPaymentSearch, setActualPaymentSearch] = useState("");
   const [copiedRef, setCopiedRef] = useState(false);
@@ -2578,15 +4367,7 @@ export function BookingModule({
     if (onSelectBooking) onSelectBooking(b ? b.id : null);
   };
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && selectedBooking) {
-        handleCloseDetail();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedBooking, handleCloseDetail]);
+  // Escape is handled inside BookingDetailFullscreenModal (respecting nested modals & ArrowLeft/ArrowRight)
 
   const handleCopyRef = (ref: string) => {
     navigator.clipboard?.writeText(ref);
@@ -2620,6 +4401,7 @@ export function BookingModule({
   const [statusFilter, setStatusFilter] = useState<"ACTIVE" | "ALL" | "EXPIRED" | "ARCHIVED">(
     syncedDateRange?.isFiltered ? "ALL" : "ACTIVE"
   );
+  const [hideTableFilters, setHideTableFilters] = useState(false);
 
   // Batch Selection & Actions State
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
@@ -2642,7 +4424,7 @@ export function BookingModule({
   const [batchDocHeader, setBatchDocHeader] = useState(true);
   const [batchDocTotals, setBatchDocTotals] = useState(true);
   const [batchDocPaymentCol, setBatchDocPaymentCol] = useState(true);
-  const [batchDocVendorHpp, setBatchDocVendorHpp] = useState(true);
+  const [batchDocAudience, setBatchDocAudience] = useState<"CLIENT" | "VENDOR" | "INTERNAL">("CLIENT");
 
   useEffect(() => {
     const validIds = new Set(bookings.map((b) => b.id));
@@ -2765,6 +4547,7 @@ export function BookingModule({
         const details = parseServiceDetails(b);
         const searchTerms = [
           b.reference,
+          extractBookingHcnResv(b, details),
           b.description,
           b.service,
           partyName(b.clientId),
@@ -2957,6 +4740,7 @@ export function BookingModule({
       const details = parseServiceDetails(b);
       const searchTerms = [
         b.reference,
+        extractBookingHcnResv(b, details),
         b.description,
         b.service,
         partyName(b.clientId),
@@ -3030,7 +4814,7 @@ export function BookingModule({
     if (!selectedIds.length) return;
     setBatchBusy(true);
     try {
-      const res = await fetch("/api/bookings/batch-archive", {
+      const res = await apiFetch("/api/bookings/batch-archive", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ bookingIds: selectedIds, archived }),
@@ -3068,7 +4852,7 @@ export function BookingModule({
     setBatchBusy(true);
     setBatchEditError(null);
     try {
-      const res = await fetch("/api/bookings/batch-edit", {
+      const res = await apiFetch("/api/bookings/batch-edit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -3091,7 +4875,7 @@ export function BookingModule({
     setBatchBusy(true);
     setBatchDeleteError(null);
     try {
-      const res = await fetch("/api/bookings/batch-delete", {
+      const res = await apiFetch("/api/bookings/batch-delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ bookingIds: selectedIds }),
@@ -3138,8 +4922,13 @@ export function BookingModule({
       );
     }
 
+    const showClientSide = batchDocAudience === "CLIENT" || batchDocAudience === "INTERNAL";
+    const showVendorSide = batchDocAudience === "VENDOR" || batchDocAudience === "INTERNAL";
+    const isInternalBatch = batchDocAudience === "INTERNAL";
+
     const headers = [
       "Reference",
+      "HCN / RESV No.",
       "Tanggal Invoice",
       "Start Date",
       "End Date",
@@ -3147,20 +4936,24 @@ export function BookingModule({
       "Start / ETA",
       "End / ETD",
       "Layanan",
-      "Client / Agen",
-      ...(batchDocVendorHpp ? ["Vendor"] : []),
+      ...(showClientSide ? ["Client / Agen"] : []),
+      ...(showVendorSide ? ["Vendor"] : []),
       "Rincian",
       "Status",
-      "Status Dokumen",
-      "Cur Jual",
-      "Nilai Jual",
-      ...(batchDocVendorHpp ? ["Cur HPP", "Nilai HPP", "Terbayar Vendor", "Vendor (%)"] : []),
-      ...(batchDocPaymentCol ? ["Terbayar Agent", "Agent (%)", "Sisa Tagihan", "Status Bayar"] : []),
+      ...(isInternalBatch ? ["Status Dokumen"] : []),
+      ...(showClientSide ? ["Cur Jual", "Nilai Jual"] : []),
+      ...(showVendorSide ? ["Cur HPP", "Nilai HPP", ...(batchDocPaymentCol ? ["Terbayar Vendor", "Sisa Hutang Vendor", "Vendor (%)"] : [])] : []),
+      ...(showClientSide && batchDocPaymentCol ? ["Terbayar Agent", "Agent (%)", "Sisa Piutang Agent", "Status Bayar"] : []),
+      ...(isInternalBatch ? ["Biaya Admin Pay Out (IDR)"] : []),
     ];
 
-    let totalSellByCur: Record<string, number> = {};
-    let totalHppByCur: Record<string, number> = {};
-    let totalPaidByCur: Record<string, number> = {};
+    const totalSellByCur: Record<string, number> = {};
+    const totalHppByCur: Record<string, number> = {};
+    const totalPaidByCur: Record<string, number> = {};
+    const totalArByCur: Record<string, number> = {};
+    const totalOutPaidByCur: Record<string, number> = {};
+    const totalApByCur: Record<string, number> = {};
+    let totalBatchAdmIdr = 0;
 
     const rows = selectedBookingsList.map((b) => {
       const inProg = computeBookingSideProgress(b, data.payments, "in");
@@ -3170,6 +4963,12 @@ export function BookingModule({
       const hppVal = outProg.totalBill;
       const sc = inProg.originCurrency;
       const cc = outProg.originCurrency;
+      const bookingAdmIdr = isInternalBatch
+        ? (data.payments || [])
+            .filter((p) => Number(p.bookingId) === Number(b.id) && !isPaymentVoidedOrReversal(p) && (p.direction || "").toLowerCase() === "out")
+            .reduce((s, p) => s + Math.max(0, computePaymentAdminFeeBaseIdr(p)), 0)
+        : 0;
+      totalBatchAdmIdr += bookingAdmIdr;
       const temporal = getBookingTemporalInfo(b);
       const docAlert = complianceByBookingId.get(b.id);
       const docStatusText = !docAlert
@@ -3177,12 +4976,20 @@ export function BookingModule({
         : docAlert.severity === "OK"
         ? "Lengkap"
         : `${docAlert.severity}: Kurang ${docAlert.missingLabels.join(", ")}`;
-      totalSellByCur[sc] = (totalSellByCur[sc] || 0) + sellVal;
-      totalHppByCur[cc] = (totalHppByCur[cc] || 0) + hppVal;
-      totalPaidByCur[sc] = (totalPaidByCur[sc] || 0) + paid;
+      if (showClientSide) {
+        totalSellByCur[sc] = (totalSellByCur[sc] || 0) + sellVal;
+        totalPaidByCur[sc] = (totalPaidByCur[sc] || 0) + paid;
+        totalArByCur[sc] = (totalArByCur[sc] || 0) + inProg.remainingOriginal;
+      }
+      if (showVendorSide) {
+        totalHppByCur[cc] = (totalHppByCur[cc] || 0) + hppVal;
+        totalOutPaidByCur[cc] = (totalOutPaidByCur[cc] || 0) + outProg.paidOriginal;
+        totalApByCur[cc] = (totalApByCur[cc] || 0) + outProg.remainingOriginal;
+      }
       const payLabel = inProg.status;
       return [
         b.reference,
+        extractBookingHcnResv(b) || "—",
         b.invoiceDate,
         temporal.startDate,
         temporal.endDate,
@@ -3190,42 +4997,71 @@ export function BookingModule({
         temporal.startEta || "—",
         temporal.endEtd || "—",
         b.service,
-        partyName(b.clientId),
-        ...(batchDocVendorHpp ? [partyName(b.vendorId)] : []),
+        ...(showClientSide ? [partyName(b.clientId)] : []),
+        ...(showVendorSide ? [partyName(b.vendorId)] : []),
         b.description,
         b.status,
-        docStatusText,
-        sc,
-        sellVal,
-        ...(batchDocVendorHpp ? [cc, hppVal, outProg.paidOriginal, outProg.percentage] : []),
-        ...(batchDocPaymentCol ? [paid, inProg.percentage, inProg.remainingOriginal, payLabel] : []),
+        ...(isInternalBatch ? [docStatusText] : []),
+        ...(showClientSide ? [sc, sellVal] : []),
+        ...(showVendorSide ? [cc, hppVal, ...(batchDocPaymentCol ? [outProg.paidOriginal, outProg.remainingOriginal, outProg.percentage] : [])] : []),
+        ...(showClientSide && batchDocPaymentCol ? [paid, inProg.percentage, inProg.remainingOriginal, payLabel] : []),
+        ...(isInternalBatch ? [bookingAdmIdr] : []),
       ];
     });
 
     if (batchDocTotals) {
       rows.push([]);
-      const sellSummary = Object.entries(totalSellByCur).map(([c, v]) => money(v, c)).join(" + ");
-      const hppSummary = Object.entries(totalHppByCur).map(([c, v]) => money(v, c)).join(" + ");
-      const paidSummary = Object.entries(totalPaidByCur).map(([c, v]) => money(v, c)).join(" + ");
-      rows.push([
-        "RINGKASAN TOTAL",
-        `${selectedBookingsList.length} Booking`,
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        ...(batchDocVendorHpp ? [""] : []),
-        "",
-        "",
-        "",
-        "TOTAL JUAL",
-        sellSummary,
-        ...(batchDocVendorHpp ? ["TOTAL HPP", hppSummary, "", ""] : []),
-        ...(batchDocPaymentCol ? [paidSummary, "", "", ""] : []),
-      ]);
+      const allCurrencies = Array.from(new Set([...Object.keys(totalSellByCur), ...Object.keys(totalHppByCur)]));
+      allCurrencies.forEach((cur) => {
+        const sVal = Math.round((totalSellByCur[cur] || 0) * 100) / 100;
+        const hVal = Math.round((totalHppByCur[cur] || 0) * 100) / 100;
+        const pInVal = Math.round((totalPaidByCur[cur] || 0) * 100) / 100;
+        const arVal = Math.round((totalArByCur[cur] || 0) * 100) / 100;
+        const pOutVal = Math.round((totalOutPaidByCur[cur] || 0) * 100) / 100;
+        const apVal = Math.round((totalApByCur[cur] || 0) * 100) / 100;
+        rows.push([
+          `TOTAL MATA UANG ${cur}`,
+          "",
+          `${selectedBookingsList.length} Booking`,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          ...(showClientSide ? [""] : []),
+          ...(showVendorSide ? [""] : []),
+          "",
+          "",
+          ...(isInternalBatch ? [""] : []),
+          ...(showClientSide ? [cur, sVal] : []),
+          ...(showVendorSide ? [cur, hVal, ...(batchDocPaymentCol ? [pOutVal, apVal, hVal > 0 ? Math.round((pOutVal / hVal) * 1000) / 10 : 0] : [])] : []),
+          ...(showClientSide && batchDocPaymentCol ? [pInVal, sVal > 0 ? Math.round((pInVal / sVal) * 1000) / 10 : 0, arVal, "Per Kurs"] : []),
+          ...(isInternalBatch ? [cur === "IDR" || allCurrencies.length === 1 ? totalBatchAdmIdr : ""] : []),
+        ]);
+      });
+      if (isInternalBatch && (allCurrencies.length > 1 || !allCurrencies.includes("IDR"))) {
+        rows.push([
+          "TOTAL BIAYA ADMIN PAY OUT (IDR)",
+          "",
+          `${selectedBookingsList.length} Booking`,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          ...(showClientSide ? [""] : []),
+          ...(showVendorSide ? [""] : []),
+          "",
+          "",
+          "",
+          ...(showClientSide ? ["IDR", ""] : []),
+          ...(showVendorSide ? ["IDR", "", ...(batchDocPaymentCol ? ["", "", ""] : [])] : []),
+          ...(showClientSide && batchDocPaymentCol ? ["", "", "", "Non-Tagihan"] : []),
+          Math.round(totalBatchAdmIdr * 100) / 100,
+        ]);
+      }
     }
 
     const xml = `<?xml version="1.0" encoding="UTF-8"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Batch Bookings"><Table>${metaRows.map(rowXml).join("")}${rowXml(headers)}${rows.map(rowXml).join("")}</Table></Worksheet></Workbook>`;
@@ -3233,7 +5069,7 @@ export function BookingModule({
     const a = document.createElement("a");
     a.href = url;
     const safeName = (customName || "").trim().replace(/\.xls$/i, "").replace(/[^\w\-(). ]+/g, "_");
-    a.download = safeName ? `${safeName}.xls` : `TAMIMA-Bookings-Batch-${today()}.xls`;
+    a.download = safeName ? `${safeName}.xls` : `TAMIMA-Bookings-Batch-${batchDocAudience}-${today()}.xls`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     onToast?.("File Excel daftar booking berhasil diunduh.");
@@ -3274,7 +5110,7 @@ export function BookingModule({
         <div className="flex flex-wrap items-center gap-2.5">
           {/* VIEW MODE SWITCHER */}
           <div
-            className="segmented flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200"
+            className="flex items-center p-1 bg-[#ECEEF2] rounded-lg border border-[#E2E6ED]"
             role="group"
             aria-label="Pilihan Tampilan Booking"
           >
@@ -3282,8 +5118,8 @@ export function BookingModule({
               type="button"
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition ${
                 viewMode === "table"
-                  ? "bg-white text-[#16325c] shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
+                  ? "bg-[#002B8F] text-white shadow-xs"
+                  : "text-[#002B8F]/75 hover:text-[#002B8F] hover:bg-[#FFFFFF]"
               }`}
               onClick={() => setViewMode("table")}
             >
@@ -3294,8 +5130,8 @@ export function BookingModule({
               type="button"
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition ${
                 viewMode === "calendar"
-                  ? "bg-white text-[#16325c] shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
+                  ? "bg-[#002B8F] text-white shadow-xs"
+                  : "text-[#002B8F]/75 hover:text-[#002B8F] hover:bg-[#FFFFFF]"
               }`}
               onClick={() => setViewMode("calendar")}
             >
@@ -3308,7 +5144,7 @@ export function BookingModule({
             <button
               type="button"
               onClick={onNewBooking}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#16325c] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#20447c]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#E04E00]"
             >
               <Plus size={15} />
               <span>Booking Baru</span>
@@ -3321,14 +5157,14 @@ export function BookingModule({
       {/* MODE 1: TABEL DATA SELURUH BOOKING                                   */}
       {/* ===================================================================== */}
       {viewMode === "table" && (
-        <section className="panel table-panel overflow-hidden border border-slate-200 bg-white rounded-xl shadow-xs">
-          <div className="border-b border-slate-200 bg-slate-50/50 p-4">
+        <section className="panel table-panel border border-[#E2E6ED] bg-[#FFFFFF] rounded-xl shadow-xs">
+          <div className="border-b border-[#E2E6ED] bg-white text-[#1E1E1E] p-4">
             <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
               <div>
-                <h2 className="text-sm font-black text-slate-800">
+                <h2 className="text-sm font-black text-[#002B8F]">
                   Tabel Data Seluruh Booking
                 </h2>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-[#525B69]">
                   {statusFilter === "ACTIVE"
                     ? "Menampilkan booking aktif saja (default). Aktifkan filter 'Semua' untuk melihat booking expired."
                     : statusFilter === "ALL"
@@ -3341,10 +5177,10 @@ export function BookingModule({
 
               {/* QUICK STATUS SWITCHER: AKTIF vs ALL vs EXPIRED vs ARCHIVED */}
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[11px] font-bold text-slate-500">
+                <span className="text-[11px] font-bold text-[#525B69]">
                   Status Tampil:
                 </span>
-                <div className="segmented inline-flex p-0.5 bg-slate-200/70 rounded-lg text-xs">
+                <div className="inline-flex flex-wrap gap-1 p-1 bg-[#ECEEF2] border border-[#E2E6ED] rounded-lg text-xs">
                   <button
                     type="button"
                     onClick={() => {
@@ -3353,8 +5189,8 @@ export function BookingModule({
                     }}
                     className={`px-3 py-1 text-xs font-bold rounded-md transition ${
                       statusFilter === "ACTIVE"
-                        ? "bg-white text-emerald-800 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
+                        ? "bg-[#FF5A00] text-white shadow-xs"
+                        : "text-[#1E1E1E] hover:bg-white"
                     }`}
                   >
                     Aktif Saja (Default)
@@ -3367,8 +5203,8 @@ export function BookingModule({
                     }}
                     className={`px-3 py-1 text-xs font-bold rounded-md transition ${
                       statusFilter === "ALL"
-                        ? "bg-white text-[#16325c] shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
+                        ? "bg-[#FF5A00] text-white shadow-xs"
+                        : "text-[#1E1E1E] hover:bg-white"
                     }`}
                   >
                     Semua Booking ({bookings.length})
@@ -3381,8 +5217,8 @@ export function BookingModule({
                     }}
                     className={`px-3 py-1 text-xs font-bold rounded-md transition ${
                       statusFilter === "EXPIRED"
-                        ? "bg-white text-slate-800 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
+                        ? "bg-[#FF5A00] text-white shadow-xs"
+                        : "text-[#1E1E1E] hover:bg-white"
                     }`}
                   >
                     Expired Saja ({expiredCount})
@@ -3395,18 +5231,31 @@ export function BookingModule({
                     }}
                     className={`px-3 py-1 text-xs font-bold rounded-md transition ${
                       statusFilter === "ARCHIVED"
-                        ? "bg-white text-amber-800 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
+                        ? "bg-[#FF5A00] text-white shadow-xs"
+                        : "text-[#1E1E1E] hover:bg-white"
                     }`}
                   >
                     Diarsipkan ({archivedCount})
                   </button>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setHideTableFilters((v) => !v)}
+                  aria-expanded={!hideTableFilters}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#CBD2DF] bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#002B8F] hover:bg-[#EBF1FD]"
+                  title={hideTableFilters ? "Tampilkan filter booking" : "Sembunyikan filter booking"}
+                >
+                  {hideTableFilters ? <Eye size={13} /> : <EyeOff size={13} />}
+                  <span>{hideTableFilters ? "Tampilkan Filter" : "Hide Filter"}</span>
+                </button>
               </div>
             </div>
+          </div>
 
-            {/* FILTER SEARCH TOOLBAR */}
-            <div className="mt-4 pt-3 border-t border-slate-200/70">
+          {/* FILTER SEARCH TOOLBAR */}
+          {!hideTableFilters && (
+          <div className="border-b border-[#E2E6ED] bg-[#ECEEF2] px-4 py-3 text-[#002B8F]">
+            <div>
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
                 {/* Search query */}
                 <div className="col-span-1 sm:col-span-2">
@@ -3423,7 +5272,7 @@ export function BookingModule({
                         setPageNumber(1);
                       }}
                       placeholder="Cari reference, client, hotel, rute..."
-                      className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#16325c] focus:outline-none"
+                      className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#0D47C9] focus:outline-none"
                     />
                     {search && (
                       <button
@@ -3446,12 +5295,12 @@ export function BookingModule({
                       setPageNumber(1);
                     }}
                     aria-label="Filter Layanan"
-                    className="w-full py-1.5 px-2 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#16325c] focus:outline-none"
+                    className="w-full py-1.5 px-2 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#0D47C9] focus:outline-none"
                   >
                     <option value="ALL">Semua Layanan</option>
                     {SERVICE_KEYS.map((s) => (
                       <option key={s} value={s}>
-                        {s}
+                        {getServiceDisplayLabel(s)}
                       </option>
                     ))}
                   </select>
@@ -3466,7 +5315,7 @@ export function BookingModule({
                       setPageNumber(1);
                     }}
                     aria-label="Filter Status Pembayaran"
-                    className="w-full py-1.5 px-2 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#16325c] focus:outline-none"
+                    className="w-full py-1.5 px-2 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#0D47C9] focus:outline-none"
                   >
                     <option value="ALL">Semua Pembayaran</option>
                     <option value="PAID">Lunas (Paid)</option>
@@ -3484,7 +5333,7 @@ export function BookingModule({
                       setPageNumber(1);
                     }}
                     aria-label="Filter Client Agen"
-                    className="w-full py-1.5 px-2 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#16325c] focus:outline-none"
+                    className="w-full py-1.5 px-2 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#0D47C9] focus:outline-none"
                   >
                     <option value="ALL">Semua Client / Agen</option>
                     {data.parties
@@ -3506,7 +5355,7 @@ export function BookingModule({
                       setPageNumber(1);
                     }}
                     aria-label="Filter Periode"
-                    className="w-full py-1.5 px-2 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#16325c] focus:outline-none"
+                    className="w-full py-1.5 px-2 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#0D47C9] focus:outline-none"
                   >
                     <option value="ALL">Semua Periode</option>
                     <option value="TODAY">Hari Ini</option>
@@ -3540,7 +5389,7 @@ export function BookingModule({
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="inline-flex items-center gap-1 font-bold text-slate-600">
-                    <Filter size={12} className="text-[#16325c]" />
+                    <Filter size={12} className="text-[#0D47C9]" />
                     <span>
                       Menampilkan <strong>{filteredBookings.length}</strong> dari{" "}
                       {bookings.length} booking
@@ -3605,39 +5454,27 @@ export function BookingModule({
                   <TableExportButton
                     size="xs"
                     disabled={filteredBookings.length === 0}
-                    getData={() => ({
-                      filename: `TAMIMA-Bookings-${today()}`,
-                      sheetName: "Daftar Booking",
-                      title: "TAMIMA — Daftar Booking & Transaksi",
-                      subtitle: `Total ${filteredBookings.length} booking hasil filter (${statusFilter})`,
-                      headers: [
-                        "Reference",
-                        "Layanan",
-                        "Client / Agen",
-                        "Vendor",
-                        "Tanggal Invoice",
-                        "Start Date",
-                        "End Date",
-                        "Durasi (Hari)",
-                        "Start / ETA",
-                        "End / ETD",
-                        "Rincian Order",
-                        "Deskripsi",
-                        "Nilai Jual",
-                        "Mata Uang Jual",
-                        "HPP",
-                        "Mata Uang Biaya",
-                        "Terbayar Agent",
-                        "Agent (%)",
-                        "Terbayar Vendor",
-                        "Vendor (%)",
-                        "Status Pembayaran",
-                        "Status Booking",
-                        "Status Dokumen",
-                      ],
-                      rows: filteredBookings.map((b) => {
+                    getData={() => {
+                      const sellTotals: Record<string, number> = {};
+                      const hppTotals: Record<string, number> = {};
+                      const inPaidTotals: Record<string, number> = {};
+                      const arTotals: Record<string, number> = {};
+                      const outPaidTotals: Record<string, number> = {};
+                      const apTotals: Record<string, number> = {};
+                      let totalAdminPayOutIdr = 0;
+                      const bookingRows = filteredBookings.map((b) => {
                         const inProg = computeBookingSideProgress(b, data.payments, "in");
                         const outProg = computeBookingSideProgress(b, data.payments, "out");
+                        const bookingAdmIdr = (data.payments || [])
+                          .filter((p) => Number(p.bookingId) === Number(b.id) && !isPaymentVoidedOrReversal(p) && (p.direction || "").toLowerCase() === "out")
+                          .reduce((s, p) => s + Math.max(0, computePaymentAdminFeeBaseIdr(p)), 0);
+                        totalAdminPayOutIdr += bookingAdmIdr;
+                        sellTotals[inProg.originCurrency] = (sellTotals[inProg.originCurrency] || 0) + inProg.totalBill;
+                        inPaidTotals[inProg.originCurrency] = (inPaidTotals[inProg.originCurrency] || 0) + inProg.paidOriginal;
+                        arTotals[inProg.originCurrency] = (arTotals[inProg.originCurrency] || 0) + inProg.remainingOriginal;
+                        hppTotals[outProg.originCurrency] = (hppTotals[outProg.originCurrency] || 0) + outProg.totalBill;
+                        outPaidTotals[outProg.originCurrency] = (outPaidTotals[outProg.originCurrency] || 0) + outProg.paidOriginal;
+                        apTotals[outProg.originCurrency] = (apTotals[outProg.originCurrency] || 0) + outProg.remainingOriginal;
                         const temporal = getBookingTemporalInfo(b);
                         const docAlert = complianceByBookingId.get(b.id);
                         const docStatusText = !docAlert
@@ -3647,6 +5484,7 @@ export function BookingModule({
                           : `${docAlert.severity}: Kurang ${docAlert.missingLabels.join(", ")}`;
                         return [
                           b.reference,
+                          extractBookingHcnResv(b) || "—",
                           b.service,
                           partyName(b.clientId),
                           partyName(b.vendorId),
@@ -3663,26 +5501,135 @@ export function BookingModule({
                           outProg.totalBill,
                           outProg.originCurrency,
                           inProg.paidOriginal,
+                          inProg.remainingOriginal,
                           inProg.percentage,
                           outProg.paidOriginal,
+                          outProg.remainingOriginal,
                           outProg.percentage,
+                          bookingAdmIdr,
                           inProg.status,
                           b.status,
                           docStatusText,
                         ];
-                      }),
-                    })}
+                      });
+                      const allCurs = Array.from(new Set([...Object.keys(sellTotals), ...Object.keys(hppTotals)]));
+                      allCurs.forEach((cur) => {
+                        const s = Math.round((sellTotals[cur] || 0) * 100) / 100;
+                        const h = Math.round((hppTotals[cur] || 0) * 100) / 100;
+                        const pi = Math.round((inPaidTotals[cur] || 0) * 100) / 100;
+                        const ar = Math.round((arTotals[cur] || 0) * 100) / 100;
+                        const po = Math.round((outPaidTotals[cur] || 0) * 100) / 100;
+                        const ap = Math.round((apTotals[cur] || 0) * 100) / 100;
+                        bookingRows.push([
+                          `RINGKASAN ${cur}`,
+                          "",
+                          "",
+                          `${filteredBookings.length} Booking`,
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          `Total per Mata Uang Asal (${cur})`,
+                          "",
+                          s,
+                          cur,
+                          h,
+                          cur,
+                          pi,
+                          ar,
+                          s > 0 ? Math.round((pi / s) * 1000) / 10 : 0,
+                          po,
+                          ap,
+                          h > 0 ? Math.round((po / h) * 1000) / 10 : 0,
+                          cur === "IDR" || allCurs.length === 1 ? Math.round(totalAdminPayOutIdr * 100) / 100 : "",
+                          "SUMMARY",
+                          "",
+                          "",
+                        ]);
+                      });
+                      if (allCurs.length > 1 || !allCurs.includes("IDR")) {
+                        bookingRows.push([
+                          "TOTAL BIAYA ADMIN PAY OUT (IDR)",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "Non-Tagihan Invoice Vendor/Agent",
+                          "",
+                          "",
+                          "IDR",
+                          "",
+                          "IDR",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          "",
+                          Math.round(totalAdminPayOutIdr * 100) / 100,
+                          "ADMIN_IDR",
+                          "",
+                          "",
+                        ]);
+                      }
+                      return {
+                        filename: `TAMIMA-Bookings-${today()}`,
+                        sheetName: "Daftar Booking",
+                        title: "TAMIMA — Daftar Booking & Transaksi Multi-Kurs",
+                        subtitle: `Total ${filteredBookings.length} booking hasil filter (${statusFilter}) · Total Biaya Admin Pay Out: ${money(totalAdminPayOutIdr, "IDR")}`,
+                        headers: [
+                          "Reference",
+                          "HCN / RESV No.",
+                          "Layanan",
+                          "Client / Agen",
+                          "Vendor",
+                          "Tanggal Invoice",
+                          "Start Date",
+                          "End Date",
+                          "Durasi (Hari)",
+                          "Start / ETA",
+                          "End / ETD",
+                          "Rincian Order",
+                          "Deskripsi",
+                          "Nilai Jual (Tertagih)",
+                          "Mata Uang Jual",
+                          "HPP (Tertagih Vendor)",
+                          "Mata Uang Biaya",
+                          "Terbayar Agent",
+                          "Sisa Piutang Agent",
+                          "Agent (%)",
+                          "Terbayar Vendor",
+                          "Sisa Hutang Vendor",
+                          "Vendor (%)",
+                          "Biaya Admin Pay Out (IDR)",
+                          "Status Pembayaran",
+                          "Status Booking",
+                          "Status Dokumen",
+                        ],
+                        rows: bookingRows,
+                      };
+                    }}
                   />
                 </div>
               </div>
             </div>
           </div>
+          )}
 
           {/* BATCH SELECTION ACTION BAR */}
           {selectedIds.length > 0 && (
-            <div className="border-b border-slate-200 bg-[#0B1F3A] px-4 py-2.5 text-white flex flex-wrap items-center justify-between gap-2.5">
+            <div className="border-b border-[#002B8F] bg-gradient-to-r from-[#002B8F] to-[#0D47C9] px-4 py-2.5 text-white flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex items-center gap-2.5 flex-wrap">
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-[#F97316] px-2.5 py-1 text-xs font-extrabold text-white">
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5A00] px-2.5 py-1 text-xs font-extrabold text-white">
                   {selectedIds.length} Booking Dipilih
                 </span>
                 {selectedIds.length < filteredBookings.length && (
@@ -3712,7 +5659,7 @@ export function BookingModule({
                   type="button"
                   disabled={batchBusy}
                   onClick={() => setBatchPreviewFormat("pdf")}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] px-2.5 py-1.5 text-xs font-bold text-white transition disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] hover:bg-[#E04E00] px-2.5 py-1.5 text-xs font-bold text-white transition disabled:opacity-50"
                 >
                   <Eye size={13} /> Preview &amp; Export / Print
                 </button>
@@ -3761,31 +5708,32 @@ export function BookingModule({
             </div>
           )}
 
-          {/* TABLE CONTENT (Zero horizontal scroll) */}
-          <div className="table-wrap overflow-x-visible">
-            <table className="w-full text-left text-xs">
+          {/* TABLE CONTENT (Adaptive responsive scroll wrapper) */}
+          <div className="table-wrap">
+            <table className="w-full min-w-[1040px] text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                  <th className="py-2.5 pl-2.5 pr-1.5 w-8 text-center">
+                <tr className="border-b border-[#D3E0F7] bg-[#EEF3FC] text-[10px] font-extrabold uppercase tracking-wider text-[#002B8F]">
+                  <th className="whitespace-nowrap py-2.5 pl-2.5 pr-1.5 w-8 text-center">
                     <input
                       type="checkbox"
                       aria-label="Pilih semua booking di halaman ini"
                       checked={allOnPageSelected}
                       onChange={toggleAllOnPage}
-                      className="h-3.5 w-3.5 rounded border-slate-300 accent-[#0B1F3A] cursor-pointer"
+                      className="h-3.5 w-3.5 rounded border-slate-400 accent-[#FF5A00] cursor-pointer"
                     />
                   </th>
-                  <th className="py-2.5 px-2">Reference &amp; Layanan</th>
-                  <th className="py-2.5 px-2">Client / Agen</th>
-                  <th className="py-2.5 px-2">Tanggal &amp; Waktu</th>
-                  <th className="py-2.5 px-2">Rincian Order</th>
-                  <th className="py-2.5 px-2 text-right">Nilai Jual</th>
-                  <th className="py-2.5 px-2">Pembayaran</th>
-                  <th className="py-2.5 px-2 text-center">Status</th>
-                  <th className="py-2.5 px-2 text-center">Aksi</th>
+                  <th className="whitespace-nowrap py-2.5 px-2">Reference &amp; Layanan</th>
+                  <th className="whitespace-nowrap py-2.5 px-2">HCN / RESV No.</th>
+                  <th className="whitespace-nowrap py-2.5 px-2">Client / Agen</th>
+                  <th className="whitespace-nowrap py-2.5 px-2">Tanggal &amp; Waktu</th>
+                  <th className="whitespace-nowrap py-2.5 px-2">Rincian Order</th>
+                  <th className="whitespace-nowrap py-2.5 px-2 text-right">Nilai Jual</th>
+                  <th className="whitespace-nowrap py-2.5 px-2">Pembayaran</th>
+                  <th className="whitespace-nowrap py-2.5 px-2 text-center">Status</th>
+                  <th className="whitespace-nowrap py-2.5 px-2 text-center">Aksi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-[#E2E6ED]/70">
                 {paginatedBookings.map((b) => {
                   const inProg = computeBookingSideProgress(b, data.payments, "in");
                   const outProg = computeBookingSideProgress(b, data.payments, "out");
@@ -3825,7 +5773,7 @@ export function BookingModule({
                           aria-label={`Pilih booking ${b.reference}`}
                           checked={isSelectedRow}
                           onChange={() => toggleBookingSelection(b.id)}
-                          className="h-3.5 w-3.5 rounded border-slate-300 accent-[#0B1F3A] cursor-pointer"
+                          className="h-3.5 w-3.5 rounded border-slate-300 accent-[#002B8F] cursor-pointer"
                         />
                       </td>
                       {/* 1. Reference & Service */}
@@ -3837,14 +5785,39 @@ export function BookingModule({
                             <ServiceIconComp size={14} />
                           </div>
                           <div className="min-w-0">
-                            <span className="font-mono text-[11px] font-black text-[#16325c] break-all">
+                            <span className="font-mono text-[11px] font-black text-[#0D47C9] break-all">
                               {b.reference}
                             </span>
                             <span className="block text-[10px] font-bold text-slate-500">
-                              {b.service}
+                              {getServiceDisplayLabel(b.service)}
                             </span>
+                            {(() => {
+                              const rowLogs = extractBookingEditLogs(b);
+                              if (!rowLogs.length) return null;
+                              return (
+                                <span
+                                  className="inline-flex items-center gap-0.5 rounded bg-indigo-50 px-1 py-0.2 text-[9px] font-bold text-indigo-700 border border-indigo-200 mt-0.5"
+                                  title={`Terakhir diedit: ${rowLogs[0]?.editNote || ""}`}
+                                >
+                                  <History size={9} /> Edit {rowLogs.length}x
+                                </span>
+                              );
+                            })()}
                           </div>
                         </div>
+                      </td>
+
+                      {/* 1b. Inline HCN / RESV Number Field */}
+                      <td
+                        className="py-2 px-2"
+                        onClick={(e) => e.stopPropagation()}
+                        onMouseEnter={(e) => e.stopPropagation()}
+                      >
+                        <BookingTableHcnInput
+                          booking={b}
+                          onSaved={onRefresh}
+                          onToast={onToast}
+                        />
                       </td>
 
                       {/* 2. Client / Agent */}
@@ -3920,10 +5893,10 @@ export function BookingModule({
                           {isBookingCancelled(b) ? "Cancelled" : isPaid ? "Paid 100%" : isPartial ? `Agent ${formatPaymentPct(inProg.percentage)}` : "Agent 0%"}
                         </span>
                         <div className="text-[9.5px] text-slate-600 mt-0.5 font-mono">
-                          {money(paid, sellCur(b))}
+                          Bayar: {money(paid, sellCur(b))} · Sisa: {money(inProg.remainingOriginal, sellCur(b))}
                         </div>
-                        <div className="text-[9px] text-slate-400">
-                          Vendor: {formatPaymentPct(outProg.percentage)}
+                        <div className="text-[9px] text-slate-400 font-mono">
+                          Vendor: {formatPaymentPct(outProg.percentage)} (Sisa {money(outProg.remainingOriginal, costCur(b))})
                         </div>
                       </td>
 
@@ -3959,18 +5932,33 @@ export function BookingModule({
                         })()}
                       </td>
 
-                      {/* 8. Action button */}
+                      {/* 8. Action buttons */}
                       <td className="py-2.5 px-2 text-center">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleSelectBooking(b);
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-bold text-[#16325c] hover:bg-slate-50"
-                        >
-                          <Eye size={11} /> Rincian
-                        </button>
+                        <div className="inline-flex items-center justify-center gap-1">
+                          {onOpenBookingDocument && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenBookingDocument("VOUCHER", b);
+                              }}
+                              title="Cetak Voucher Reservasi (HCN/RESV & Contact Person tanpa harga)"
+                              className="inline-flex items-center gap-1 rounded-md border border-[#002B8F]/25 bg-[#F4F4F4] px-2 py-1 text-[10.5px] font-bold text-[#002B8F] hover:bg-[#ECEEF2] whitespace-nowrap"
+                            >
+                              <Printer size={11} /> Voucher
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSelectBooking(b);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-bold text-[#0D47C9] hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            <Eye size={11} /> Rincian
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -3993,7 +5981,7 @@ export function BookingModule({
                   <button
                     type="button"
                     onClick={resetFilters}
-                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#16325c] hover:bg-slate-50"
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#0D47C9] hover:bg-slate-50"
                   >
                     <RotateCcw size={13} /> Reset Filter
                   </button>
@@ -4004,7 +5992,7 @@ export function BookingModule({
 
           {/* TABLE FOOTER & PAGINATION */}
           {filteredBookings.length > 0 && (
-            <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50/60 px-4 py-3 text-xs text-slate-600">
+            <div className="flex items-center justify-between border-t border-[#E2E6ED] bg-[#ECEEF2] px-4 py-3 text-xs text-[#002B8F]">
               <span>
                 Menampilkan {(pageNumber - 1) * pageSize + 1}–
                 {Math.min(pageNumber * pageSize, filteredBookings.length)} dari{" "}
@@ -4044,16 +6032,16 @@ export function BookingModule({
       {viewMode === "calendar" && (
         <section className="space-y-4">
           {/* CALENDAR TOOLBAR & NAVIGATION */}
-          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs">
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 rounded-xl border border-[#E2E6ED] bg-white text-[#1E1E1E] p-3.5 shadow-xs">
             <div className="flex items-center gap-2.5">
-              <div className="grid h-9 w-9 place-items-center rounded-lg bg-[#16325c] text-white">
+              <div className="grid h-9 w-9 place-items-center rounded-lg bg-[#EBF1FD] text-[#002B8F] border border-[#C7D9FA]">
                 <CalendarRange size={18} />
               </div>
               <div>
-                <h3 className="text-sm font-black text-slate-900">
+                <h3 className="text-sm font-black text-[#002B8F]">
                   Live Calendar (7 Hari Horizontal)
                 </h3>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-[#525B69]">
                   Pilih salah satu tanggal di barisan horizontal di bawah untuk memuat data ordernya.
                 </p>
               </div>
@@ -4068,7 +6056,7 @@ export function BookingModule({
                   setCalendarCenterDate(newCenter);
                   setSelectedCalendarDate(newCenter);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1 rounded-lg border border-[#CBD2DF] bg-white px-2.5 py-1.5 text-xs font-bold text-[#002B8F] hover:bg-[#EBF1FD]"
                 title="Mundur 7 hari"
               >
                 <ChevronLeft size={14} /> 7 Hari Lalu
@@ -4083,8 +6071,8 @@ export function BookingModule({
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition shadow-xs ${
                   selectedCalendarDate === today()
-                    ? "bg-[#FFE01B] text-[#0f172a] border border-amber-300"
-                    : "bg-[#16325c] text-white hover:bg-[#20447c]"
+                    ? "bg-[#FF5A00] text-white border border-[#E04E00]"
+                    : "bg-[#EBF1FD] text-[#002B8F] border border-[#C7D9FA] hover:bg-[#DCE7FC]"
                 }`}
                 title="Posisikan dan pilih Hari Ini"
               >
@@ -4100,7 +6088,7 @@ export function BookingModule({
                   setCalendarCenterDate(newCenter);
                   setSelectedCalendarDate(newCenter);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1 rounded-lg border border-[#CBD2DF] bg-white px-2.5 py-1.5 text-xs font-bold text-[#002B8F] hover:bg-[#EBF1FD]"
                 title="Maju 7 hari"
               >
                 7 Hari Depan <ChevronRight size={14} />
@@ -4111,12 +6099,12 @@ export function BookingModule({
                 value={calendarServiceFilter}
                 onChange={(e) => setCalendarServiceFilter(e.target.value)}
                 aria-label="Filter Layanan Kalender"
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium focus:outline-none"
+                className="rounded-lg border border-[#CBD2DF] bg-white text-[#1E1E1E] px-2.5 py-1.5 text-xs font-semibold focus:border-[#0D47C9] focus:outline-none"
               >
                 <option value="ALL">Semua Layanan</option>
                 {SERVICE_KEYS.map((s) => (
                   <option key={s} value={s}>
-                    {s}
+                    {getServiceDisplayLabel(s)}
                   </option>
                 ))}
               </select>
@@ -4124,10 +6112,10 @@ export function BookingModule({
           </div>
 
           {/* 7-DAY HORIZONTAL DATE STRIP (URUT HORIZONTAL KANAN-KIRI) */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="rounded-2xl border border-[#E2E6ED] bg-[#FFFFFF] p-4 shadow-xs">
             <div className="flex items-center justify-between gap-2 mb-3">
-              <span className="text-xs font-black uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                <CalendarRange size={15} className="text-[#16325c]" />
+              <span className="text-xs font-black uppercase tracking-wider text-[#002B8F] flex items-center gap-1.5">
+                <CalendarRange size={15} className="text-[#FF5A00]" />
                 Pilih Tanggal (7 Hari Urut Horizontal)
               </span>
               <span className="text-[11px] text-slate-500">
@@ -4150,10 +6138,10 @@ export function BookingModule({
                     onClick={() => setSelectedCalendarDate(day.dateStr)}
                     className={`relative flex flex-col items-center justify-center rounded-xl p-3 text-center transition-all cursor-pointer ${
                       isSelected
-                        ? "bg-[#16325c] text-white shadow-lg ring-3 ring-[#16325c]/30 scale-[1.02]"
+                        ? "bg-[#002B8F] text-white shadow-lg ring-3 ring-[#FF5A00]/35 scale-[1.02]"
                         : isToday
-                        ? "bg-amber-50 text-slate-900 border-2 border-[#FFE01B] hover:bg-amber-100/60 shadow-xs"
-                        : "bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100 hover:border-slate-300"
+                        ? "bg-[#FFF2EA] text-[#002B8F] border-2 border-[#FF5A00] hover:bg-[#FFE4CC] shadow-xs"
+                        : "bg-[#F4F4F4] text-[#002B8F] border border-[#E2E6ED] hover:bg-[#ECEEF2] hover:border-[#CBD2DF]"
                     }`}
                   >
                     {/* Badge Today or Center indicator */}
@@ -4162,8 +6150,8 @@ export function BookingModule({
                         <span
                           className={`rounded px-1.5 py-0.2 text-[8px] font-black uppercase tracking-wider ${
                             isSelected
-                              ? "bg-[#FFE01B] text-[#0f172a]"
-                              : "bg-[#16325c] text-white"
+                              ? "bg-[#FF5A00] text-white"
+                              : "bg-[#002B8F] text-white"
                           }`}
                         >
                           HARI INI
@@ -4199,7 +6187,7 @@ export function BookingModule({
                         isSelected
                           ? "text-white"
                           : isToday
-                          ? "text-[#16325c]"
+                          ? "text-[#0D47C9]"
                           : "text-slate-800"
                       }`}
                     >
@@ -4238,7 +6226,7 @@ export function BookingModule({
 
                     {/* Selected downward pointer triangle */}
                     {isSelected && (
-                      <div className="hidden md:block absolute -bottom-2 left-1/2 -translate-x-1/2 w-0 h-0 border-l-[6px] border-l-transparent border-r-[6px] border-r-transparent border-t-[8px] border-t-[#16325c]" />
+                      <div className="hidden md:block absolute -bottom-2 left-1/2 -translate-x-1/2 w-0 h-0 border-l-[6px] border-l-transparent border-r-[6px] border-r-transparent border-t-[8px] border-t-[#0D47C9]" />
                     )}
                   </button>
                 );
@@ -4252,7 +6240,7 @@ export function BookingModule({
             <div className="border-b border-slate-200 bg-gradient-to-r from-slate-50 to-sky-50/40 p-4">
               <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-[#16325c] text-white shadow-xs">
+                  <div className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-[#0D47C9] text-white shadow-xs">
                     <Calendar size={22} />
                   </div>
                   <div>
@@ -4285,7 +6273,7 @@ export function BookingModule({
                       value={calendarQuery}
                       onChange={(e) => setCalendarQuery(e.target.value)}
                       placeholder="Cari booking di tanggal ini..."
-                      className="pl-8 pr-7 py-1 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#16325c] focus:outline-none w-48 sm:w-56"
+                      className="pl-8 pr-7 py-1 text-xs rounded-lg border border-slate-300 bg-white font-medium focus:border-[#0D47C9] focus:outline-none w-48 sm:w-56"
                     />
                     {calendarQuery && (
                       <button
@@ -4324,7 +6312,7 @@ export function BookingModule({
                         }}
                         onMouseEnter={(e) => handleMouseEnterBooking(b, e)}
                         onMouseLeave={handleMouseLeaveBooking}
-                        className="group relative flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 shadow-xs transition hover:border-[#F97316] hover:shadow-sm cursor-pointer"
+                        className="group relative flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 shadow-xs transition hover:border-[#FF5A00] hover:shadow-sm cursor-pointer"
                       >
                         <div>
                           {/* Top row: Service badge & Reference */}
@@ -4333,9 +6321,9 @@ export function BookingModule({
                               className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-extrabold border ${badgeColor}`}
                             >
                               <ServiceIconComp size={12} />
-                              {b.service}
+                              {getServiceDisplayLabel(b.service)}
                             </span>
-                            <span className="font-mono text-xs font-black text-[#0B1F3A] group-hover:text-[#EA580C] group-hover:underline">
+                            <span className="font-mono text-xs font-black text-[#002B8F] group-hover:text-[#E04E00] group-hover:underline">
                               {b.reference}
                             </span>
                           </div>
@@ -4407,7 +6395,7 @@ export function BookingModule({
                               />
                               {isPaid ? "Lunas 100%" : isPartial ? `Sebagian ${formatPaymentPct(inProg.percentage)}` : "Belum Bayar"}
                             </span>
-                            <span className="text-[10px] font-bold text-[#EA580C] group-hover:underline mt-1 flex items-center gap-0.5">
+                            <span className="text-[10px] font-bold text-[#E04E00] group-hover:underline mt-1 flex items-center gap-0.5">
                               Lihat Rincian <ArrowRight size={10} />
                             </span>
                           </div>
@@ -4443,7 +6431,7 @@ export function BookingModule({
                       <button
                         type="button"
                         onClick={onNewBooking}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#F97316] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#EA580C] shadow-xs"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#E04E00] shadow-xs"
                       >
                         <Plus size={14} /> Buat Booking untuk Tanggal Ini
                       </button>
@@ -4458,13 +6446,20 @@ export function BookingModule({
 
       {/* BATCH EDIT MODAL */}
       {batchEditOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !batchBusy) setBatchEditOpen(false);
+          }}
+        >
           <form
             onSubmit={handleBatchEditSubmit}
-            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+            className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
           >
-            <div className="flex items-center justify-between bg-[#0B1F3A] px-5 py-3.5 text-white">
-              <div>
+            <div className="flex shrink-0 items-center justify-between gap-2 bg-gradient-to-r from-[#002B8F] to-[#0D47C9] px-5 py-3.5 text-white">
+              <div className="min-w-0">
                 <h3 className="text-sm font-black">Edit {selectedIds.length} Booking Sekaligus</h3>
                 <p className="text-[11px] text-slate-300">
                   Centang hanya kolom yang ingin diterapkan ke semua booking terpilih.
@@ -4473,13 +6468,13 @@ export function BookingModule({
               <button
                 type="button"
                 onClick={() => setBatchEditOpen(false)}
-                className="rounded-lg p-1 text-slate-300 hover:bg-white/10 hover:text-white"
+                className="shrink-0 rounded-lg p-1 text-slate-300 hover:bg-white/10 hover:text-white"
               >
                 <X size={16} />
               </button>
             </div>
 
-            <div className="p-5 space-y-3.5 text-xs">
+            <div className="min-h-0 flex-1 overflow-y-auto p-5 space-y-3.5 text-xs">
               {batchEditError && (
                 <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-red-700 font-semibold">
                   {batchEditError}
@@ -4492,7 +6487,7 @@ export function BookingModule({
                     type="checkbox"
                     checked={applyStatus}
                     onChange={(e) => setApplyStatus(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-[#0B1F3A]"
+                    className="h-3.5 w-3.5 accent-[#002B8F]"
                   />
                   Ubah Status Booking
                 </label>
@@ -4517,7 +6512,7 @@ export function BookingModule({
                     type="checkbox"
                     checked={applyDate}
                     onChange={(e) => setApplyDate(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-[#0B1F3A]"
+                    className="h-3.5 w-3.5 accent-[#002B8F]"
                   />
                   Ubah Tanggal Booking / Invoice
                 </label>
@@ -4537,7 +6532,7 @@ export function BookingModule({
                     type="checkbox"
                     checked={applyClient}
                     onChange={(e) => setApplyClient(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-[#0B1F3A]"
+                    className="h-3.5 w-3.5 accent-[#002B8F]"
                   />
                   Ubah Client / Agen
                 </label>
@@ -4565,7 +6560,7 @@ export function BookingModule({
                     type="checkbox"
                     checked={applyVendor}
                     onChange={(e) => setApplyVendor(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-[#0B1F3A]"
+                    className="h-3.5 w-3.5 accent-[#002B8F]"
                   />
                   Ubah Vendor / Supplier
                 </label>
@@ -4599,8 +6594,9 @@ export function BookingModule({
               </button>
               <button
                 type="submit"
+                data-enter-approve="true"
                 disabled={batchBusy}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-1.5 text-xs font-extrabold text-white hover:bg-[#16325c] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#002B8F] px-4 py-1.5 text-xs font-extrabold text-white hover:bg-[#0D47C9] disabled:opacity-50"
               >
                 {batchBusy ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
                 Simpan Perubahan ({selectedIds.length})
@@ -4612,23 +6608,30 @@ export function BookingModule({
 
       {/* BATCH DELETE CONFIRMATION MODAL */}
       {batchDeleteOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between bg-red-700 px-5 py-3.5 text-white">
-              <div className="flex items-center gap-2">
-                <AlertTriangle size={16} />
-                <h3 className="text-sm font-black">Hapus {selectedIds.length} Booking?</h3>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !batchBusy) setBatchDeleteOpen(false);
+          }}
+        >
+          <div className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+            <div className="flex shrink-0 items-center justify-between gap-2 bg-red-700 px-5 py-3.5 text-white">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle size={16} className="shrink-0" />
+                <h3 className="text-sm font-black truncate">Hapus {selectedIds.length} Booking?</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setBatchDeleteOpen(false)}
-                className="rounded-lg p-1 text-red-100 hover:bg-white/10"
+                className="shrink-0 rounded-lg p-1 text-red-100 hover:bg-white/10"
               >
                 <X size={16} />
               </button>
             </div>
 
-            <div className="p-5 space-y-3 text-xs text-slate-700">
+            <div className="min-h-0 flex-1 overflow-y-auto p-5 space-y-3 text-xs text-slate-700">
               <p>
                 Tindakan ini akan menghapus permanen booking berikut dari database. Booking yang
                 sudah memiliki transaksi pembayaran, dokumen, atau link HHR otomatis dilindungi oleh
@@ -4639,7 +6642,7 @@ export function BookingModule({
                   <div key={b.id} className="flex items-center justify-between text-[11px]">
                     <span className="font-mono font-bold text-slate-900">{b.reference}</span>
                     <span className="text-slate-500 truncate max-w-[200px]">
-                      {partyName(b.clientId)} · {b.service}
+                      {partyName(b.clientId)} · {getServiceDisplayLabel(b.service)}
                     </span>
                   </div>
                 ))}
@@ -4662,6 +6665,7 @@ export function BookingModule({
               </button>
               <button
                 type="button"
+                data-enter-approve="true"
                 disabled={batchBusy}
                 onClick={handleBatchDeleteConfirm}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-red-700 disabled:opacity-50"
@@ -4678,6 +6682,54 @@ export function BookingModule({
       {batchPreviewFormat && selectedBookingsList.length > 0 && (
         <FloatingPrintPreviewModal
           onClose={() => setBatchPreviewFormat(null)}
+          whatsappDraft={() => {
+            const audience =
+              batchDocAudience === "VENDOR"
+                ? "VENDOR"
+                : batchDocAudience === "INTERNAL"
+                  ? "INTERNAL"
+                  : "CLIENT";
+            const totalsMap: Record<string, number> = {};
+            selectedBookingsList.forEach((b) => {
+              if (isBookingCancelled(b)) return;
+              const c = batchDocAudience === "VENDOR" ? costCur(b) : sellCur(b);
+              const v = batchDocAudience === "VENDOR" ? num(b.hpp) : num(b.sell);
+              totalsMap[c] = (totalsMap[c] || 0) + v;
+            });
+            const totalLabel =
+              Object.entries(totalsMap)
+                .map(([c, val]) =>
+                  c === "IDR"
+                    ? `Rp ${Math.round(val).toLocaleString("id-ID")}`
+                    : `${c} ${val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                )
+                .join(" · ") || "-";
+            const refs = selectedBookingsList.slice(0, 5).map((b) => b.reference).join(", ");
+            return buildGenericPreviewWhatsAppContext({
+              docType: "BATCH_BOOKING",
+              title:
+                audience === "VENDOR"
+                  ? "Jadwal & Rekap Reservasi"
+                  : audience === "INTERNAL"
+                    ? "Rekapitulasi Booking Internal"
+                    : "Rekapitulasi Jadwal & Booking",
+              badgeText: `${selectedBookingsList.length} BOOKING`,
+              filename: `TAMIMA-Bookings-Batch-${today()}`,
+              companyName: "TAMIMA",
+              audience,
+              summaryLines: [
+                { label: "Jumlah Booking", value: `${selectedBookingsList.length} booking` },
+                {
+                  label: "Referensi",
+                  value: selectedBookingsList.length > 5 ? `${refs} (+${selectedBookingsList.length - 5} lainnya)` : refs,
+                },
+                {
+                  label: audience === "VENDOR" ? "Total Nilai Layanan" : audience === "INTERNAL" ? "Total Selling" : "Total Tagihan",
+                  value: totalLabel,
+                },
+              ],
+            });
+          }}
           title="Daftar Booking Terpilih"
           subtitle={`${selectedBookingsList.length} booking siap cetak / export`}
           badgeText={`BATCH (${selectedBookingsList.length} BOOKING)`}
@@ -4685,7 +6737,7 @@ export function BookingModule({
           initialFormat={batchPreviewFormat}
           initialOrientation="auto"
           onExportXls={exportSelectedBookingsXls}
-          renderKey={`${selectedIds.join(",")}-${batchDocHeader}-${batchDocTotals}-${batchDocPaymentCol}-${batchDocVendorHpp}`}
+          renderKey={`${selectedIds.join(",")}-${batchDocHeader}-${batchDocTotals}-${batchDocPaymentCol}-${batchDocAudience}`}
           contentToggles={[
             {
               id: "batchHeader",
@@ -4696,7 +6748,7 @@ export function BookingModule({
             },
             {
               id: "batchTotals",
-              label: "Ringkasan Total Jual & HPP",
+              label: "Ringkasan Total",
               description: "Tampilkan baris akumulasi total per mata uang",
               checked: batchDocTotals,
               onChange: setBatchDocTotals,
@@ -4704,30 +6756,53 @@ export function BookingModule({
             {
               id: "batchPaymentCol",
               label: "Kolom Status Pembayaran & Terbayar",
-              description: "Sertakan status Paid/Partial/Unpaid dan nominal masuk",
+              description: "Sertakan status Paid/Partial/Unpaid dan nominal pembayaran",
               checked: batchDocPaymentCol,
               onChange: setBatchDocPaymentCol,
             },
             {
-              id: "batchVendorHpp",
-              label: "Tampilkan Vendor & Nilai HPP (Internal)",
-              description: "Matikan toggle ini jika dokumen hanya untuk Client/Eksternal",
-              checked: batchDocVendorHpp,
-              onChange: setBatchDocVendorHpp,
+              id: "batchAudienceClient",
+              label: "Mode Ekspor Agent / Client (Aman)",
+              description: "Hanya data Client & Harga Jual — menyembunyikan Vendor, HPP & info internal",
+              checked: batchDocAudience === "CLIENT",
+              onChange: (on) => setBatchDocAudience(on ? "CLIENT" : "INTERNAL"),
+            },
+            {
+              id: "batchAudienceVendor",
+              label: "Mode Ekspor Vendor / Hotel (Aman)",
+              description: "Hanya data Vendor & Biaya HPP — menyembunyikan Agent, Harga Jual & margin",
+              checked: batchDocAudience === "VENDOR",
+              onChange: (on) => setBatchDocAudience(on ? "VENDOR" : "CLIENT"),
+            },
+            {
+              id: "batchAudienceInternal",
+              label: "Mode Audit Internal Lengkap",
+              description: "Menampilkan Client, Vendor, Nilai Jual & HPP (Hanya untuk internal perusahaan)",
+              checked: batchDocAudience === "INTERNAL",
+              onChange: (on) => setBatchDocAudience(on ? "INTERNAL" : "CLIENT"),
             },
           ]}
           renderDocument={({ paperSize, orientation }) => {
+            const showClientSide = batchDocAudience === "CLIENT" || batchDocAudience === "INTERNAL";
+            const showVendorSide = batchDocAudience === "VENDOR" || batchDocAudience === "INTERNAL";
+            const isInternalBatch = batchDocAudience === "INTERNAL";
             const sellTotals: Record<string, number> = {};
             const hppTotals: Record<string, number> = {};
-            const paidTotals: Record<string, number> = {};
+            const paidInTotals: Record<string, number> = {};
+            const paidOutTotals: Record<string, number> = {};
             selectedBookingsList.forEach((b) => {
               const sc = sellCur(b);
               const cc = costCur(b);
               if (!isBookingCancelled(b)) {
-                sellTotals[sc] = (sellTotals[sc] || 0) + num(b.sell);
-                hppTotals[cc] = (hppTotals[cc] || 0) + num(b.hpp);
+                if (showClientSide) sellTotals[sc] = (sellTotals[sc] || 0) + num(b.sell);
+                if (showVendorSide) hppTotals[cc] = (hppTotals[cc] || 0) + num(b.hpp);
               }
-              paidTotals[sc] = (paidTotals[sc] || 0) + computeBookingSideProgress(b, data.payments, "in").paidOriginal;
+              if (showClientSide) {
+                paidInTotals[sc] = (paidInTotals[sc] || 0) + computeBookingSideProgress(b, data.payments, "in").paidOriginal;
+              }
+              if (showVendorSide) {
+                paidOutTotals[cc] = (paidOutTotals[cc] || 0) + computeBookingSideProgress(b, data.payments, "out").paidOriginal;
+              }
             });
 
             return (
@@ -4746,11 +6821,11 @@ export function BookingModule({
                       alignItems: "flex-start",
                       paddingBottom: "10px",
                       marginBottom: "12px",
-                      borderBottom: "2px solid #0B1F3A",
+                      borderBottom: "2px solid #002B8F",
                     }}
                   >
                     <div>
-                      <div style={{ fontSize: "15px", fontWeight: 900, color: "#0B1F3A" }}>
+                      <div style={{ fontSize: "15px", fontWeight: 900, color: "#002B8F" }}>
                         TAMIMA · REKAPITULASI BOOKING TERPILIH
                       </div>
                       <div style={{ fontSize: "10px", color: "#64748b", marginTop: "2px" }}>
@@ -4768,7 +6843,7 @@ export function BookingModule({
                         padding: "3px 8px",
                       }}
                     >
-                      {batchDocVendorHpp ? "INTERNAL RECAP" : "CLIENT SCHEDULE"}
+                      {isInternalBatch ? "INTERNAL RECAP" : batchDocAudience === "VENDOR" ? "VENDOR SCHEDULE" : "CLIENT SCHEDULE"}
                     </span>
                   </div>
                 )}
@@ -4783,14 +6858,19 @@ export function BookingModule({
                   <thead>
                     <tr style={{ background: "#f1f5f9", borderBottom: "1.5px solid #cbd5e1", textAlign: "left" }}>
                       <th style={{ padding: "6px 8px" }}>Reference / Tgl</th>
+                      <th style={{ padding: "6px 8px" }}>HCN / RESV No.</th>
                       <th style={{ padding: "6px 8px" }}>Layanan &amp; Rincian</th>
                       <th style={{ padding: "6px 8px" }}>
-                        {batchDocVendorHpp ? "Client / Vendor" : "Client / Agen"}
+                        {isInternalBatch ? "Client / Vendor" : batchDocAudience === "VENDOR" ? "Vendor / Supplier" : "Client / Agen"}
                       </th>
                       <th style={{ padding: "6px 8px" }}>Status</th>
-                      <th style={{ padding: "6px 8px", textAlign: "right" }}>Nilai Jual</th>
-                      {batchDocVendorHpp && (
-                        <th style={{ padding: "6px 8px", textAlign: "right" }}>HPP</th>
+                      {showClientSide && (
+                        <th style={{ padding: "6px 8px", textAlign: "right" }}>Nilai Jual</th>
+                      )}
+                      {showVendorSide && (
+                        <th style={{ padding: "6px 8px", textAlign: "right" }}>
+                          {isInternalBatch ? "HPP" : "Nilai Layanan"}
+                        </th>
                       )}
                       {batchDocPaymentCol && (
                         <th style={{ padding: "6px 8px", textAlign: "right" }}>Terbayar &amp; Status</th>
@@ -4800,36 +6880,47 @@ export function BookingModule({
                   <tbody>
                     {selectedBookingsList.map((b) => {
                       const inProg = computeBookingSideProgress(b, data.payments, "in");
-                      const paid = inProg.paidOriginal;
-                      const payLabel = `${inProg.status} (${formatPaymentPct(inProg.percentage)})`;
+                      const outProg = computeBookingSideProgress(b, data.payments, "out");
+                      const payProg = batchDocAudience === "VENDOR" ? outProg : inProg;
+                      const payCur = batchDocAudience === "VENDOR" ? costCur(b) : sellCur(b);
+                      const paid = payProg.paidOriginal;
+                      const payLabel = `${payProg.status} (${formatPaymentPct(payProg.percentage)})`;
+                      const hcnResv = extractBookingHcnResv(b);
                       return (
                         <tr key={b.id} style={{ borderBottom: "1px solid #e2e8f0" }}>
                           <td style={{ padding: "6px 8px", verticalAlign: "top" }}>
-                            <strong style={{ fontFamily: "monospace", color: "#0B1F3A" }}>
+                            <strong style={{ fontFamily: "monospace", color: "#002B8F" }}>
                               {b.reference}
                             </strong>
                             <div style={{ color: "#64748b", fontSize: "9px" }}>{b.invoiceDate}</div>
                           </td>
+                          <td style={{ padding: "6px 8px", verticalAlign: "top", fontFamily: "monospace", fontWeight: hcnResv ? 700 : 400, color: hcnResv ? "#002B8F" : "#94a3b8" }}>
+                            {hcnResv || "—"}
+                          </td>
                           <td style={{ padding: "6px 8px", verticalAlign: "top" }}>
-                            <div style={{ fontWeight: 700 }}>{b.service}</div>
+                            <div style={{ fontWeight: 700 }}>{getServiceDisplayLabel(b.service)}</div>
                             <div style={{ color: "#475569", fontSize: "9px" }}>
                               {getBookingBriefDetail(b)}
                             </div>
                           </td>
                           <td style={{ padding: "6px 8px", verticalAlign: "top" }}>
-                            <div style={{ fontWeight: 600 }}>{partyName(b.clientId)}</div>
-                            {batchDocVendorHpp && (
-                              <div style={{ color: "#64748b", fontSize: "9px" }}>
-                                Vendor: {partyName(b.vendorId)}
+                            {showClientSide && (
+                              <div style={{ fontWeight: 600 }}>{partyName(b.clientId)}</div>
+                            )}
+                            {showVendorSide && (
+                              <div style={isInternalBatch ? { color: "#64748b", fontSize: "9px" } : { fontWeight: 600 }}>
+                                {isInternalBatch ? `Vendor: ${partyName(b.vendorId)}` : partyName(b.vendorId)}
                               </div>
                             )}
                           </td>
                           <td style={{ padding: "6px 8px", verticalAlign: "top" }}>{b.status}</td>
-                          <td style={{ padding: "6px 8px", textAlign: "right", fontFamily: "monospace", fontWeight: 700 }}>
-                            {money(b.sell, sellCur(b))}
-                          </td>
-                          {batchDocVendorHpp && (
-                            <td style={{ padding: "6px 8px", textAlign: "right", fontFamily: "monospace", color: "#475569" }}>
+                          {showClientSide && (
+                            <td style={{ padding: "6px 8px", textAlign: "right", fontFamily: "monospace", fontWeight: 700 }}>
+                              {money(b.sell, sellCur(b))}
+                            </td>
+                          )}
+                          {showVendorSide && (
+                            <td style={{ padding: "6px 8px", textAlign: "right", fontFamily: "monospace", color: isInternalBatch ? "#475569" : "#0f172a", fontWeight: isInternalBatch ? 400 : 700 }}>
                               {money(b.hpp, costCur(b))}
                             </td>
                           )}
@@ -4837,7 +6928,7 @@ export function BookingModule({
                             <td style={{ padding: "6px 8px", textAlign: "right" }}>
                               <div style={{ fontWeight: 700 }}>{payLabel}</div>
                               <div style={{ fontFamily: "monospace", fontSize: "9px", color: "#64748b" }}>
-                                {money(paid, sellCur(b))}
+                                {money(paid, payCur)}
                               </div>
                             </td>
                           )}
@@ -4862,20 +6953,22 @@ export function BookingModule({
                       fontSize: "10.5px",
                     }}
                   >
-                    <div>
-                      <span style={{ color: "#64748b", fontSize: "9px", fontWeight: 700, display: "block" }}>
-                        TOTAL NILAI JUAL
-                      </span>
-                      <strong>
-                        {Object.entries(sellTotals)
-                          .map(([c, v]) => money(v, c))
-                          .join(" · ") || "—"}
-                      </strong>
-                    </div>
-                    {batchDocVendorHpp && (
+                    {showClientSide && (
                       <div>
                         <span style={{ color: "#64748b", fontSize: "9px", fontWeight: 700, display: "block" }}>
-                          TOTAL HPP VENDOR
+                          TOTAL NILAI JUAL
+                        </span>
+                        <strong>
+                          {Object.entries(sellTotals)
+                            .map(([c, v]) => money(v, c))
+                            .join(" · ") || "—"}
+                        </strong>
+                      </div>
+                    )}
+                    {showVendorSide && (
+                      <div>
+                        <span style={{ color: "#64748b", fontSize: "9px", fontWeight: 700, display: "block" }}>
+                          {isInternalBatch ? "TOTAL HPP VENDOR" : "TOTAL NILAI LAYANAN"}
                         </span>
                         <strong>
                           {Object.entries(hppTotals)
@@ -4884,13 +6977,25 @@ export function BookingModule({
                         </strong>
                       </div>
                     )}
-                    {batchDocPaymentCol && (
+                    {batchDocPaymentCol && showClientSide && (
                       <div>
                         <span style={{ color: "#64748b", fontSize: "9px", fontWeight: 700, display: "block" }}>
                           TOTAL TERBAYAR KLIEN
                         </span>
                         <strong style={{ color: "#047857" }}>
-                          {Object.entries(paidTotals)
+                          {Object.entries(paidInTotals)
+                            .map(([c, v]) => money(v, c))
+                            .join(" · ") || "—"}
+                        </strong>
+                      </div>
+                    )}
+                    {batchDocPaymentCol && batchDocAudience === "VENDOR" && (
+                      <div>
+                        <span style={{ color: "#64748b", fontSize: "9px", fontWeight: 700, display: "block" }}>
+                          TOTAL TERBAYAR VENDOR
+                        </span>
+                        <strong style={{ color: "#047857" }}>
+                          {Object.entries(paidOutTotals)
                             .map(([c, v]) => money(v, c))
                             .join(" · ") || "—"}
                         </strong>
@@ -4905,7 +7010,10 @@ export function BookingModule({
       )}
 
       {/* ===================================================================== */}
-      {activeSelectedBooking && (
+      {activeSelectedBooking && (() => {
+        const navIdx = filteredBookings.findIndex((x) => x.id === activeSelectedBooking.id);
+        const hasNav = navIdx >= 0 && filteredBookings.length > 1;
+        return (
         <BookingDetailFullscreenModal
           selectedBooking={activeSelectedBooking}
           data={data}
@@ -4934,11 +7042,37 @@ export function BookingModule({
           onOpenStorageVault={onOpenStorageVault}
           onRefresh={onRefresh}
           onSelectBookingId={(id) => {
-            pendingSelectBookingIdRef.current = id;
+            const target = bookings.find((b) => b.id === id);
+            if (target) {
+              setSelectedBooking(target);
+              setDetailTab("actual-payments");
+              if (onSelectBooking) onSelectBooking(target.id);
+            } else {
+              pendingSelectBookingIdRef.current = id;
+            }
           }}
           onToast={onToast}
+          onOpenMobilePass={onOpenMobilePass}
+          navPosition={hasNav ? { index: navIdx, total: filteredBookings.length } : null}
+          onPrevBooking={
+            hasNav
+              ? () => {
+                  const prev = filteredBookings[(navIdx - 1 + filteredBookings.length) % filteredBookings.length];
+                  if (prev) handleSelectBooking(prev);
+                }
+              : undefined
+          }
+          onNextBooking={
+            hasNav
+              ? () => {
+                  const next = filteredBookings[(navIdx + 1) % filteredBookings.length];
+                  if (next) handleSelectBooking(next);
+                }
+              : undefined
+          }
         />
-      )}
+        );
+      })()}
 
 
       {/* HOVER SUMMARY POP-UP (TOOLTIP) */}
@@ -4955,3 +7089,144 @@ export function BookingModule({
     </div>
   );
 }
+
+export interface BookingDetailSlideOverProps {
+  booking: Booking;
+  bookingList?: Booking[];
+  data: BookingModuleData;
+  partyName: (id: number | null) => string;
+  accountName: (id: number | null) => string;
+  openPayment: (direction: "in" | "out", b?: Booking) => void;
+  onNavigate: (path: string) => void;
+  onOpenReceipt?: (payment: Payment) => void;
+  onOpenBookingDocument?: (
+    type: "INVOICE" | "CL" | "RECEIPT" | "VOUCHER",
+    booking: Booking,
+    payment?: Payment,
+    existingDoc?: { documentNumber: string; invoiceData?: string | null }
+  ) => void;
+  onOpenMobilePass?: (booking: Booking) => void;
+  onClose: () => void;
+  onSelectBookingId: (id: number) => void;
+  initialDetailTab?: "actual-payments" | "tenor-schedule" | "service-specs" | "parties-docs";
+  firebaseDocs?: BookingDocumentRef[];
+  jamaahManifests?: JamaahManifestEntry[];
+  pgDocs?: PostgresDocumentSummary[];
+  firebaseUser?: User | null;
+  onSignInFirebase?: () => Promise<void> | void;
+  onOpenStorageVault?: (bookingId: number) => void;
+  onRefresh?: () => Promise<void> | void;
+  onToast?: (message: string) => void;
+}
+
+export function BookingDetailSlideOver({
+  booking,
+  bookingList,
+  data,
+  partyName,
+  accountName,
+  openPayment,
+  onNavigate,
+  onOpenReceipt,
+  onOpenBookingDocument,
+  onOpenMobilePass,
+  onClose,
+  onSelectBookingId,
+  initialDetailTab,
+  firebaseDocs = [],
+  jamaahManifests = [],
+  pgDocs = [],
+  firebaseUser = null,
+  onSignInFirebase,
+  onOpenStorageVault,
+  onRefresh,
+  onToast,
+}: BookingDetailSlideOverProps) {
+  const [detailTab, setDetailTab] = useState<
+    "actual-payments" | "tenor-schedule" | "service-specs" | "parties-docs"
+  >(initialDetailTab || "actual-payments");
+  const [detailFullscreen, setDetailFullscreen] = useState(false);
+  const [actualPaymentDirection, setActualPaymentDirection] = useState<"ALL" | "IN" | "OUT">("ALL");
+  const [actualPaymentSearch, setActualPaymentSearch] = useState("");
+  const [copiedRef, setCopiedRef] = useState(false);
+
+  useEffect(() => {
+    setDetailTab(initialDetailTab || "actual-payments");
+  }, [initialDetailTab, booking.id]);
+
+  const handleCopyRef = useCallback(
+    (ref: string) => {
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        navigator.clipboard.writeText(ref).catch(() => {});
+      }
+      setCopiedRef(true);
+      onToast?.(`Ref ${ref} disalin ke clipboard.`);
+      setTimeout(() => setCopiedRef(false), 1800);
+    },
+    [onToast]
+  );
+
+  const list = bookingList && bookingList.length > 0 ? bookingList : data.bookings || [];
+  const navIdx = list.findIndex((b) => Number(b.id) === Number(booking.id));
+  const hasNav = navIdx >= 0 && list.length > 1;
+
+  const getAccountName = useCallback(
+    (id: number | null | undefined) => (id == null ? "—" : accountName(id)),
+    [accountName]
+  );
+
+  return (
+    <BookingDetailFullscreenModal
+      selectedBooking={booking}
+      data={data}
+      partyName={partyName}
+      getAccountName={getAccountName}
+      detailTab={detailTab}
+      setDetailTab={setDetailTab}
+      detailFullscreen={detailFullscreen}
+      setDetailFullscreen={setDetailFullscreen}
+      actualPaymentDirection={actualPaymentDirection}
+      setActualPaymentDirection={setActualPaymentDirection}
+      actualPaymentSearch={actualPaymentSearch}
+      setActualPaymentSearch={setActualPaymentSearch}
+      copiedRef={copiedRef}
+      handleCopyRef={handleCopyRef}
+      openPayment={openPayment}
+      onNavigate={onNavigate}
+      onOpenReceipt={onOpenReceipt}
+      onOpenBookingDocument={onOpenBookingDocument}
+      onOpenMobilePass={onOpenMobilePass}
+      handleCloseDetail={onClose}
+      firebaseDocs={firebaseDocs}
+      jamaahManifests={jamaahManifests}
+      pgDocs={pgDocs}
+      firebaseUser={firebaseUser}
+      onSignInFirebase={onSignInFirebase}
+      onOpenStorageVault={onOpenStorageVault}
+      onRefresh={onRefresh}
+      onSelectBookingId={(id) => {
+        onSelectBookingId(id);
+        setDetailTab("actual-payments");
+      }}
+      onToast={onToast}
+      navPosition={hasNav ? { index: navIdx, total: list.length } : null}
+      onPrevBooking={
+        hasNav
+          ? () => {
+              const prev = list[(navIdx - 1 + list.length) % list.length];
+              if (prev) onSelectBookingId(prev.id);
+            }
+          : undefined
+      }
+      onNextBooking={
+        hasNav
+          ? () => {
+              const next = list[(navIdx + 1) % list.length];
+              if (next) onSelectBookingId(next.id);
+            }
+          : undefined
+      }
+    />
+  );
+}
+

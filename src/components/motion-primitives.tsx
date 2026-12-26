@@ -27,7 +27,14 @@ export function MotionProvider({ children }: { children: React.ReactNode }) {
  */
 export function useLenisSmoothScroll(enabled = true) {
   useEffect(() => {
-    if (!enabled || typeof window === "undefined" || prefersReducedMotion()) return;
+    if (
+      !enabled ||
+      typeof window === "undefined" ||
+      prefersReducedMotion() ||
+      window.matchMedia("(pointer: coarse)").matches
+    ) {
+      return;
+    }
 
     const lenis = new Lenis({
       duration: 1.55,

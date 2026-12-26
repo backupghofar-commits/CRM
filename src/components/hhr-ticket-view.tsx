@@ -1,15 +1,22 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, AlertTriangle, Archive, ArchiveRestore, ArrowLeft, BadgeCheck, Calculator, Check, CheckSquare, ChevronLeft, ChevronRight, CopyCheck, Edit3, Eye, FileSpreadsheet, FileText, Loader2, Plus, Printer, QrCode, RefreshCw, Save, Search, ShieldCheck, Square, TrainFront, Trash2, Users, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, Archive, ArchiveRestore, ArrowLeft, BadgeCheck, Calculator, Check, CheckSquare, ChevronLeft, ChevronRight, CopyCheck, Edit3, Eye, EyeOff, FileSpreadsheet, FileText, Loader2, Plus, Printer, QrCode, RefreshCw, Save, Search, ShieldCheck, Square, TrainFront, Trash2, Users, X } from "lucide-react";
 import { HhrBoardingPass } from "@/components/hhr-boarding-pass";
 import { HhrGroupPrint } from "@/components/hhr-group-print";
 import { HhrGroupManifest } from "@/components/hhr-group-manifest";
+import { HhrQrImage } from "@/components/hhr-qr-image";
 import { FloatingPrintPreviewModal, type PreviewExportFormat } from "@/components/print-preview-modal";
 import { TableExportButton } from "@/components/table-export-button";
+import { buildGenericPreviewWhatsAppContext } from "@/lib/whatsapp-draft";
 import {
   QR_MATCH_LABEL,
+  computeJourneyDuration,
+  deduplicateQrAssets,
+  formatTimeDisplay,
+  resolveStationEndpoint,
   type DisplayRow, type HhrTicketListItem, type HhrTicketListResponse, type HhrTicketView, type QrAssetView, type RowKey, type TicketStatus,
 } from "@/lib/hhr-ticket-model";
 
@@ -50,43 +57,33 @@ function Cell({ row, valueClass = "text-[13px] font-bold", className = "" }: { r
 }
 
 function QrImage({ asset, size, onStatus }: { asset: QrAssetView; size: number; onStatus?: (id: number, ok: boolean) => void }) {
-  const [failed, setFailed] = useState(false);
-  // Enlarging a small crop keeps hard module edges; shrinking one uses the browser's normal smoothing.
-  const upscale = !!asset.imageWidth && asset.imageWidth < size;
-  if (failed || !asset.imageUrl) {
-    return <div className="mx-auto my-2 grid place-items-center border border-red-300 bg-red-50 p-2 text-[10px] font-bold text-red-700" style={{ width: size, height: size }}>{failed ? "Gambar QR asli gagal dimuat" : "Gambar QR asli belum tersedia"}</div>;
-  }
+  const sizeClass = size <= 80 ? "h-[72px] w-[72px]" : "h-[200px] w-[200px]";
+  const padClass = size <= 80 ? "p-1" : "p-2";
   return (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
-      data-qr-asset={asset.id}
-      src={asset.imageUrl}
-      alt={`QR asli HHR #${asset.id}`}
-      width={size}
-      style={{ width: size, height: "auto", imageRendering: upscale ? "pixelated" : "auto" }}
-      className="mx-auto my-2 block border border-slate-200 bg-white"
-      decoding="sync"
-      ref={(el) => { if (el && el.complete && el.naturalWidth > 0) onStatus?.(asset.id, true); }}
-      onLoad={() => onStatus?.(asset.id, true)}
-      onError={() => { setFailed(true); onStatus?.(asset.id, false); }}
-    />
+    <div className={`hhr-qr-frame mx-auto my-2 inline-block rounded border border-slate-200 bg-white ${padClass}`}>
+      <HhrQrImage
+        src={asset.imageUrl}
+        hd
+        dataQrAsset={asset.id}
+        alt={`QR asli HHR #${asset.id}`}
+        width={size}
+        height={size}
+        className={sizeClass}
+        onLoad={() => onStatus?.(asset.id, true)}
+        onError={() => onStatus?.(asset.id, false)}
+        fallback={
+          <div className={`grid place-items-center bg-red-50 p-2 text-center text-[10px] font-bold text-red-700 ${sizeClass}`}>
+            {asset.imageUrl ? "Gambar QR asli gagal dimuat" : "Gambar QR asli belum tersedia"}
+          </div>
+        }
+      />
+    </div>
   );
 }
 
 function QrCard({ view, onStatus, showMeta = true }: { view: HhrTicketView; onStatus?: (id: number, ok: boolean) => void; showMeta?: boolean }) {
   // Deduplicate QRs: if multiple identical QRs exist on the document, only show 1 QR to save scanning time and limits
-  const uniqueAssets = useMemo(() => {
-    const seen = new Set<string>();
-    const list: QrAssetView[] = [];
-    for (const a of view.qr.assets) {
-      const key = (a.payloadChecksum || a.payload || a.payloadBase64 || a.imageChecksum || String(a.id)).trim();
-      if (!seen.has(key)) {
-        seen.add(key);
-        list.push(a);
-      }
-    }
-    return list;
-  }, [view.qr.assets]);
+  const uniqueAssets = useMemo(() => deduplicateQrAssets(view.qr.assets), [view.qr.assets]);
 
   const [primary, ...extras] = uniqueAssets;
   const duplicatesConsolidated = view.qr.assets.length > uniqueAssets.length;
@@ -281,7 +278,7 @@ export function EditTicketModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs">
-      <div className="relative max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
+      <div className="relative max-h-[90dvh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-100 pb-4">
           <div>
             <h3 className="text-base font-extrabold text-[#16325c]">
@@ -593,6 +590,7 @@ export function TicketDocument({
   showFare = true,
   showQrMeta = true,
   hideEditButtons = false,
+  customTitle = "",
 }: {
   view: HhrTicketView;
   onQrStatus?: (id: number, ok: boolean) => void;
@@ -601,10 +599,33 @@ export function TicketDocument({
   showFare?: boolean;
   showQrMeta?: boolean;
   hideEditButtons?: boolean;
+  customTitle?: string;
 }) {
+  const agentTitle = customTitle.trim();
   const row = useMemo(() => Object.fromEntries(view.rows.map((r) => [r.key, r])) as Record<RowKey, DisplayRow>, [view.rows]);
   const verified = view.status === "VERIFIED";
   const engine = view.source.ocrEngine === "TEXT_LAYER" ? "teks PDF" : "OCR";
+  const originEndpoint = useMemo(
+    () => resolveStationEndpoint(view.fields.origin?.value != null ? String(view.fields.origin.value) : null),
+    [view.fields.origin]
+  );
+  const destEndpoint = useMemo(
+    () => resolveStationEndpoint(view.fields.destination?.value != null ? String(view.fields.destination.value) : null),
+    [view.fields.destination]
+  );
+  const departureDisplay = formatTimeDisplay(
+    view.fields.departure?.value != null ? String(view.fields.departure.value) : row.departure?.display
+  );
+  const arrivalDisplay = formatTimeDisplay(
+    view.fields.arrival?.value != null ? String(view.fields.arrival.value) : row.arrival?.display
+  );
+  const journeyDuration = computeJourneyDuration(departureDisplay, arrivalDisplay);
+  const routeAsReadNotes = [
+    row.route?.asRead ? `rute asli: “${row.route.asRead}”` : null,
+    row.departure?.asRead ? `berangkat asli: “${row.departure.asRead}”` : null,
+    row.arrival?.asRead ? `tiba asli: “${row.arrival.asRead}”` : null,
+    row.date?.asRead ? `tanggal asli: “${row.date.asRead}”` : null,
+  ].filter(Boolean) as string[];
 
   // Editable price state on voucher
   const [isEditingPrice, setIsEditingPrice] = useState(false);
@@ -657,13 +678,21 @@ export function TicketDocument({
     <article data-ticket-id={view.id} data-status={view.status} className="hhr-ticket-doc mx-auto w-full max-w-[860px] overflow-hidden rounded-lg border border-slate-200 bg-white text-slate-800 shadow-sm">
       <header className="flex flex-wrap items-start justify-between gap-3 bg-[#16325c] px-6 py-5 text-white">
         <div className="min-w-0">
-          <div data-issuer className="text-xl font-extrabold tracking-wide">{view.issuer.toUpperCase()}</div>
-          <div className="mt-1 text-[9px] tracking-wider text-sky-100/80">HARAMAIN HIGH SPEED RAILWAY · E-TICKET · SALINAN TAMPILAN TAMIMA</div>
+          <div data-issuer className="text-xl font-extrabold tracking-wide break-words">
+            {agentTitle ? agentTitle.toUpperCase() : view.issuer.toUpperCase()}
+          </div>
+          <div className="mt-1 text-[9px] tracking-wider text-sky-100/80">
+            {agentTitle
+              ? "HARAMAIN HIGH SPEED RAILWAY · E-TICKET"
+              : "HARAMAIN HIGH SPEED RAILWAY · E-TICKET · SALINAN TAMPILAN TAMIMA"}
+          </div>
         </div>
         <div className="text-right">
           <div className="text-lg font-extrabold">E-TICKET</div>
           <div className="font-mono text-xs font-bold">{view.ticketNumber ?? "—"}</div>
-          <div className="text-[9px] text-sky-100/70">TAMIMA-HHR-{view.id}</div>
+          <div className="text-[9px] text-sky-100/70">
+            {agentTitle ? `REF: ${view.bookingCode ?? view.id}` : `TAMIMA-HHR-${view.id}`}
+          </div>
         </div>
       </header>
 
@@ -679,21 +708,126 @@ export function TicketDocument({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-5 p-6 md:grid-cols-[1fr_232px] print:grid-cols-[1fr_232px]">
-        <dl className="grid min-w-0 grid-cols-3 gap-x-4 gap-y-3 content-start">
-          <Cell row={row.bookingCode} className="col-span-3" valueClass="font-mono text-[18px] font-extrabold tracking-wide" />
-          <Cell row={row.ticketNumber} className="col-span-3" valueClass="font-mono text-[15px] font-extrabold" />
-          <Cell row={row.passenger} className="col-span-3" valueClass="text-[14px] font-extrabold" />
-          <Cell row={row.passport} className="col-span-2" valueClass="font-mono text-[13px] font-bold" />
-          <Cell row={row.class} />
-          <Cell row={row.route} className="col-span-3" valueClass="text-[16px] font-extrabold text-[#16325c]" />
-          <Cell row={row.date} />
-          <Cell row={row.departure} />
-          <Cell row={row.arrival} />
-          <Cell row={row.train} />
-          <Cell row={row.coach} />
-          <Cell row={row.seat} />
-        </dl>
+      {/* ARM'S-LENGTH ROUTE & SCHEDULE HERO BAND */}
+      <section
+        aria-label="Route and Schedule"
+        data-field="route"
+        data-missing={row.route?.missing ? "true" : undefined}
+        className="border-b border-slate-200 bg-slate-50/80 px-6 py-5"
+      >
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 sm:gap-6">
+          {/* Origin */}
+          <div className="min-w-0 text-left">
+            <div className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-slate-500">
+              From · Depart
+            </div>
+            <div
+              className={`mt-1 text-[38px] font-black leading-none tracking-tight sm:text-[48px] print:text-[40px] ${
+                originEndpoint.missing ? "text-slate-300" : "text-[#16325c]"
+              }`}
+            >
+              {originEndpoint.code}
+            </div>
+            <div
+              data-field="departure"
+              data-missing={row.departure?.missing ? "true" : undefined}
+              className={`mt-2 text-[26px] font-black leading-none tabular-nums sm:text-[32px] print:text-[26px] ${
+                row.departure?.missing ? "text-slate-300" : "text-slate-900"
+              }`}
+            >
+              {departureDisplay}
+            </div>
+            <div className="mt-1.5 text-[11px] font-bold leading-tight text-slate-700 break-words">
+              {originEndpoint.missing ? "—" : originEndpoint.name}
+            </div>
+            {originEndpoint.subLabel && (
+              <div className="text-[9.5px] font-medium text-slate-500">{originEndpoint.subLabel}</div>
+            )}
+          </div>
+
+          {/* Track connector */}
+          <div className="flex min-w-[100px] max-w-[190px] flex-col items-center justify-center px-1 text-center sm:min-w-[150px]">
+            <div
+              data-field="date"
+              data-missing={row.date?.missing ? "true" : undefined}
+              className={`mb-2 text-[11px] font-extrabold uppercase tracking-wider whitespace-nowrap ${
+                row.date?.missing ? "text-slate-300" : "text-[#16325c]"
+              }`}
+            >
+              {row.date?.display ?? "—"}
+            </div>
+            <div className="relative flex w-full items-center">
+              <span className="h-2.5 w-2.5 shrink-0 rounded-full border-2 border-[#16325c] bg-white" />
+              <div className="h-[2.5px] flex-1 bg-[#16325c]/25" />
+              <span className="mx-1 grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[#16325c] text-white shadow-xs">
+                <TrainFront size={15} />
+              </span>
+              <div className="h-[2.5px] flex-1 bg-[#16325c]/25" />
+              <ChevronRight size={16} strokeWidth={3} className="-ml-1.5 shrink-0 text-[#16325c]" />
+            </div>
+            <div className="mt-2 flex flex-col items-center gap-0.5">
+              {journeyDuration && (
+                <span className="text-[11px] font-black tracking-wide text-slate-800 tabular-nums whitespace-nowrap">
+                  {journeyDuration}
+                </span>
+              )}
+              <span className="text-[8.5px] font-bold uppercase tracking-[0.12em] text-slate-400 whitespace-nowrap">
+                Haramain High Speed
+              </span>
+            </div>
+          </div>
+
+          {/* Destination */}
+          <div className="min-w-0 text-right">
+            <div className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-slate-500">
+              To · Arrive
+            </div>
+            <div
+              className={`mt-1 text-[38px] font-black leading-none tracking-tight sm:text-[48px] print:text-[40px] ${
+                destEndpoint.missing ? "text-slate-300" : "text-[#16325c]"
+              }`}
+            >
+              {destEndpoint.code}
+            </div>
+            <div
+              data-field="arrival"
+              data-missing={row.arrival?.missing ? "true" : undefined}
+              className={`mt-2 text-[26px] font-black leading-none tabular-nums sm:text-[32px] print:text-[26px] ${
+                row.arrival?.missing ? "text-slate-300" : "text-slate-900"
+              }`}
+            >
+              {arrivalDisplay}
+            </div>
+            <div className="mt-1.5 text-[11px] font-bold leading-tight text-slate-700 break-words">
+              {destEndpoint.missing ? "—" : destEndpoint.name}
+            </div>
+            {destEndpoint.subLabel && (
+              <div className="text-[9.5px] font-medium text-slate-500">{destEndpoint.subLabel}</div>
+            )}
+          </div>
+        </div>
+        {routeAsReadNotes.length > 0 && (
+          <div className="hhr-screen-only mt-2.5 border-t border-slate-200/70 pt-2 text-[9px] text-slate-400">
+            {routeAsReadNotes.join(" · ")}
+          </div>
+        )}
+      </section>
+
+      <div className="grid grid-cols-1 gap-6 p-6 md:grid-cols-[1fr_232px] print:grid-cols-[1fr_232px]">
+        <div className="min-w-0 space-y-5">
+          <dl className="grid min-w-0 grid-cols-3 gap-x-4 gap-y-2.5 content-start">
+            <Cell row={row.bookingCode} className="col-span-3" valueClass="font-mono text-[20px] font-black tracking-wider" />
+            <Cell row={row.ticketNumber} className="col-span-3" valueClass="font-mono text-[15px] font-extrabold" />
+            <Cell row={row.passenger} className="col-span-3" valueClass="text-[15px] font-extrabold" />
+            <Cell row={row.passport} className="col-span-2" valueClass="font-mono text-[13px] font-bold" />
+            <Cell row={row.class} />
+          </dl>
+          <dl className="grid min-w-0 grid-cols-3 gap-x-4 gap-y-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-3.5 content-start">
+            <Cell row={row.train} className="border-b-0 pb-0" valueClass="font-mono text-[16px] font-black text-[#16325c]" />
+            <Cell row={row.coach} className="border-b-0 pb-0" valueClass="font-mono text-[16px] font-black text-[#16325c]" />
+            <Cell row={row.seat} className="border-b-0 pb-0" valueClass="font-mono text-[16px] font-black text-[#16325c]" />
+          </dl>
+        </div>
         <QrCard view={view} onStatus={onQrStatus} showMeta={showQrMeta} />
       </div>
 
@@ -815,9 +949,9 @@ function ExtractionDetails({ view }: { view: HhrTicketView }) {
       <div>
         <h3 className="text-[12px] font-extrabold text-slate-700">Detail ekstraksi (data asli)</h3>
         <p className="text-[10px] text-slate-400">Nilai di tiket di atas hanya ditata ulang untuk dibaca; teks asli dari dokumen sumber ditampilkan apa adanya.</p>
-        <div className="mt-2 overflow-x-visible">
-          <table className="w-full text-left text-[10px] break-words">
-            <thead><tr className="text-[9px] uppercase tracking-wide text-slate-400"><th className="py-1 pr-2">Field</th><th className="pr-2">Tampil</th><th className="pr-2">Teks asli</th><th className="pr-2">Keyakinan</th><th>Metode</th></tr></thead>
+        <div className="mt-2 min-w-0 max-w-full overflow-x-auto">
+          <table className="w-full min-w-[600px] text-left text-[10px]">
+            <thead><tr className="text-[9px] uppercase tracking-wide text-slate-400"><th className="whitespace-nowrap py-1 pr-2">Field</th><th className="whitespace-nowrap pr-2">Tampil</th><th className="whitespace-nowrap pr-2">Teks asli</th><th className="whitespace-nowrap pr-2">Keyakinan</th><th className="whitespace-nowrap">Metode</th></tr></thead>
             <tbody>
               {view.rows.map((r) => (
                 <tr key={r.key} className="border-t border-slate-100">
@@ -953,7 +1087,7 @@ function BatchEditTicketsModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs">
-      <div className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
+      <div className="relative max-h-[90dvh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-200 pb-3">
           <div>
             <div className="flex items-center gap-2">
@@ -1280,13 +1414,28 @@ function HhrDocumentExportPreviewModal({
 
   // Working export/print content & layout toggles
   const [printAllSelected, setPrintAllSelected] = useState(true);
-  const [showFare, setShowFare] = useState(true);
+  const [showFare, setShowFare] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    return window.localStorage.getItem("tamima-hhr-show-fare") !== "0";
+  });
   const [showQrMeta, setShowQrMeta] = useState(true);
+  const [agentTitle, setAgentTitle] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    return window.localStorage.getItem("tamima-hhr-agent-title") || "";
+  });
   const [passLayout, setPassLayout] = useState<"1-per-page" | "2-per-page">("1-per-page");
 
   useEffect(() => {
     setOperator(window.localStorage.getItem("tamima-hhr-operator") || "Petugas Tamima");
   }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem("tamima-hhr-show-fare", showFare ? "1" : "0");
+  }, [showFare]);
+
+  useEffect(() => {
+    window.localStorage.setItem("tamima-hhr-agent-title", agentTitle);
+  }, [agentTitle]);
 
   useEffect(() => {
     let isMounted = true;
@@ -1297,13 +1446,13 @@ function HhrDocumentExportPreviewModal({
         if (ticketIds && ticketIds.length > 0) {
           const fetched: HhrTicketView[] = [];
           for (const id of ticketIds) {
-            const res = await fetch(`/api/hhr/tickets/${id}`, { cache: "no-store" });
+            const res = await apiFetch(`/api/hhr/tickets/${id}`, { cache: "no-store" });
             const data = await res.json();
             if (res.ok && data.ticket) fetched.push(data.ticket);
           }
           if (isMounted) setTickets(fetched);
         } else if (bookingCode) {
-          const res = await fetch(`/api/hhr/tickets/group/${encodeURIComponent(bookingCode.trim())}`, { cache: "no-store" });
+          const res = await apiFetch(`/api/hhr/tickets/group/${encodeURIComponent(bookingCode.trim())}`, { cache: "no-store" });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "Gagal memuat tiket rombongan.");
           if (isMounted) setTickets(data.tickets || []);
@@ -1335,12 +1484,13 @@ function HhrDocumentExportPreviewModal({
       if (!idsToExport.length) return;
       onToast?.(`Menyiapkan PDF (${idsToExport.length} tiket)...`);
       try {
-        const res = await fetch("/api/hhr/tickets/batch-pdf", {
+        const res = await apiFetch("/api/hhr/tickets/batch-pdf", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             ticketIds: idsToExport,
             hideFare: !showFare,
+            customTitle: agentTitle.trim() || undefined,
             actor: operator.trim() || "Operator",
           }),
         });
@@ -1362,7 +1512,7 @@ function HhrDocumentExportPreviewModal({
         onToast?.(err?.message || "Gagal mengunduh PDF.");
       }
     },
-    [targetTickets, showFare, operator, defaultFilename, onToast]
+    [targetTickets, showFare, agentTitle, operator, defaultFilename, onToast]
   );
 
   const headerExtras = (
@@ -1395,6 +1545,46 @@ function HhrDocumentExportPreviewModal({
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-0.5">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 whitespace-nowrap">
+            Judul Agen
+          </span>
+          <input
+            type="text"
+            value={agentTitle}
+            onChange={(e) => setAgentTitle(e.target.value)}
+            maxLength={120}
+            placeholder="Default (HHR / Tamima)"
+            aria-label="Judul Produk Agen"
+            className="h-6 w-44 sm:w-52 bg-transparent text-xs font-bold text-slate-900 outline-none placeholder:font-normal placeholder:text-slate-400"
+          />
+          {agentTitle && (
+            <button
+              type="button"
+              onClick={() => setAgentTitle("")}
+              className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              title="Reset ke judul default"
+              aria-label="Reset judul agen"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowFare((v) => !v)}
+          className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-bold transition ${
+            showFare
+              ? "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+              : "border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100"
+          }`}
+          title="Tampilkan atau sembunyikan harga/tarif di pratinjau, print, dan PDF"
+        >
+          {showFare ? <Eye size={13} /> : <EyeOff size={13} />}
+          <span>{showFare ? "Hide Harga" : "Harga Disembunyikan"}</span>
+        </button>
+
         {tickets.length > 1 && docFormat === "boarding-pass" && printAllSelected && (
           <select
             value={passLayout}
@@ -1472,7 +1662,39 @@ function HhrDocumentExportPreviewModal({
       contentToggles={contentToggles}
       onExportPdf={handleBatchPdfExport}
       onClose={onClose}
-      renderKey={`${docFormat}-${targetTickets.map((t) => t.id).join(",")}-${showFare}-${showQrMeta}-${passLayout}`}
+      whatsappDraft={() =>
+        buildGenericPreviewWhatsAppContext({
+          docType: "HHR_TICKET",
+          title:
+            agentTitle.trim() ||
+            (docFormat === "manifest"
+              ? "Manifest Tiket Kereta Cepat Haramain (HHR)"
+              : docFormat === "boarding-pass"
+                ? "Boarding Pass Kereta Cepat Haramain (HHR)"
+                : "Dokumen Resmi Tiket Kereta Cepat Haramain (HHR)"),
+          badgeText: "HHR TICKET",
+          filename: defaultFilename,
+          companyName: agentTitle.trim() || "TAMIMA",
+          audience: "CLIENT",
+          summaryLines: [
+            { label: "Kode Booking (PNR)", value: bookingCode || activeTicket?.bookingCode || "-" },
+            { label: "Jumlah Tiket", value: `${targetTickets.length} tiket` },
+            {
+              label: "Format Dokumen",
+              value:
+                docFormat === "manifest"
+                  ? "Manifest Grup"
+                  : docFormat === "boarding-pass"
+                    ? "Boarding Pass"
+                    : "Dokumen Resmi",
+            },
+            { label: "Tampilan Tarif", value: showFare ? "Ditampilkan" : "Disembunyikan" },
+          ],
+          closingHint:
+            "Harap simpan dan tunjukkan QR code tiket asli saat keberangkatan di stasiun Haramain. Selamat menunaikan ibadah.",
+        })
+      }
+      renderKey={`${docFormat}-${targetTickets.map((t) => t.id).join(",")}-${showFare}-${showQrMeta}-${passLayout}-${agentTitle}`}
       renderDocument={() => (
         <div className="space-y-6 print:space-y-0">
           {loading && (
@@ -1503,6 +1725,7 @@ function HhrDocumentExportPreviewModal({
                   operator={operator}
                   hideActions={true}
                   showFare={showFare}
+                  customTitle={agentTitle}
                 />
               ) : docFormat === "boarding-pass" ? (
                 <div
@@ -1526,6 +1749,7 @@ function HhrDocumentExportPreviewModal({
                         hideActions={true}
                         showFare={showFare}
                         showQrMeta={showQrMeta}
+                        customTitle={agentTitle}
                         className="my-0 print:my-0 shadow-md print:shadow-none"
                       />
                     </div>
@@ -1540,6 +1764,7 @@ function HhrDocumentExportPreviewModal({
                         showFare={showFare}
                         showQrMeta={showQrMeta}
                         hideEditButtons={true}
+                        customTitle={agentTitle}
                       />
                     </div>
                   ))}
@@ -1621,7 +1846,13 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
   const [loadingView, setLoadingView] = useState(false);
   const [qrStatus, setQrStatus] = useState<Record<number, boolean>>({});
   const [operator, setOperator] = useState("");
-  useEffect(() => { setOperator(window.localStorage.getItem("tamima-hhr-operator") || ""); }, []);
+  const [agentTitle, setAgentTitle] = useState("");
+  const [showFare, setShowFare] = useState(true);
+  useEffect(() => {
+    setOperator(window.localStorage.getItem("tamima-hhr-operator") || "");
+    setAgentTitle(window.localStorage.getItem("tamima-hhr-agent-title") || "");
+    setShowFare(window.localStorage.getItem("tamima-hhr-show-fare") !== "0");
+  }, []);
   const [filter, setFilter] = useState("");
   const [groupPrintBookingCode, setGroupPrintBookingCode] = useState<string | null>(null);
 
@@ -1643,7 +1874,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
   const loadList = useCallback(async () => {
     setLoadingList(true); setListError("");
     try {
-      const response = await fetch("/api/hhr/tickets", { cache: "no-store" });
+      const response = await apiFetch("/api/hhr/tickets", { cache: "no-store" });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || "Gagal memuat daftar tiket.");
       setList(body as HhrTicketListResponse);
@@ -1654,7 +1885,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
   const loadView = useCallback(async (id: number) => {
     setLoadingView(true); setViewError(""); setView(null); setQrStatus({});
     try {
-      const response = await fetch(`/api/hhr/tickets/${id}`, { cache: "no-store" });
+      const response = await apiFetch(`/api/hhr/tickets/${id}`, { cache: "no-store" });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || !body.ticket) throw new Error(body.error || "Gagal memuat tiket.");
       setView(body.ticket as HhrTicketView);
@@ -1686,7 +1917,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
   const handleUpdatePrice = useCallback(
     async (prices: { price?: number | string; vat?: number | string; total?: number | string; currency?: string }) => {
       if (!openId) return;
-      const res = await fetch(`/api/hhr/tickets/${openId}/price`, {
+      const res = await apiFetch(`/api/hhr/tickets/${openId}/price`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...prices, actor: operator.trim() || "Operator" }),
@@ -1703,7 +1934,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
   const handleUpdateFields = useCallback(
     async (fields: Record<string, string | number>) => {
       if (!openId) return;
-      const res = await fetch(`/api/hhr/tickets/${openId}/edit`, {
+      const res = await apiFetch(`/api/hhr/tickets/${openId}/edit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ fields, actor: operator.trim() || "Operator" }),
@@ -1719,7 +1950,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
 
   const handleBatchUpdateFields = useCallback(
     async (ticketIds: number[], fields: Record<string, string | number>) => {
-      const res = await fetch("/api/hhr/tickets/batch-edit", {
+      const res = await apiFetch("/api/hhr/tickets/batch-edit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1742,7 +1973,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
       if (!ticketIds.length || batchBusy) return;
       setBatchBusy(true);
       try {
-        const res = await fetch("/api/hhr/tickets/batch-archive", {
+        const res = await apiFetch("/api/hhr/tickets/batch-archive", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1773,7 +2004,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
     if (!deleteConfirmIds?.length || batchBusy) return;
     setBatchBusy(true);
     try {
-      const res = await fetch("/api/hhr/tickets/batch-delete", {
+      const res = await apiFetch("/api/hhr/tickets/batch-delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1797,12 +2028,18 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
   const close = () => { setOpenId(null); setView(null); setViewError(""); setIsDetailModalOpen(false); };
   const reportQr = useCallback((id: number, ok: boolean) => setQrStatus((current) => (current[id] === ok ? current : { ...current, [id]: ok })), []);
 
-  const qrReady = !!view && view.qr.assets.every((a) => qrStatus[a.id] === true);
-  const qrFailed = !!view && view.qr.assets.some((a) => qrStatus[a.id] === false);
+  const displayedQrAssets = useMemo(() => {
+    if (!view) return [];
+    const unique = deduplicateQrAssets(view.qr.assets);
+    return viewFormat === "boarding-pass" ? unique.slice(0, 1) : unique;
+  }, [view, viewFormat]);
+
+  const qrReady = !!view && displayedQrAssets.every((a) => qrStatus[a.id] === true);
+  const qrFailed = !!view && displayedQrAssets.some((a) => qrStatus[a.id] === false);
 
   const print = () => {
     if (!view) return;
-    void fetch("/api/hhr/audit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+    void apiFetch("/api/hhr/audit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
       event: "PRINT", actor: operator.trim() || "Operator", ticketId: null, entityId: view.id, entityType: "reconciliation",
       bookingCode: view.bookingCode, ticketNumber: view.ticketNumber, passengerName: view.fields.passengerName ? String(view.fields.passengerName.value) : null,
       result: "PRINTED", detail: `Tiket Tamima dicetak dari Ticket View (${viewFormat}, status ${view.status}).`,
@@ -1924,6 +2161,53 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
             {view && !qrReady && !qrFailed && view.qr.assets.length > 0 && <span className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-600"><Loader2 size={12} className="animate-spin" /> Memuat QR asli…</span>}
+            <label className="hhr-no-print flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10px] text-slate-500">
+              <span className="font-bold uppercase tracking-wider whitespace-nowrap">Judul Agen</span>
+              <input
+                value={agentTitle}
+                onChange={(e) => {
+                  setAgentTitle(e.target.value);
+                  window.localStorage.setItem("tamima-hhr-agent-title", e.target.value);
+                }}
+                maxLength={120}
+                placeholder="Nama produk agent"
+                className="w-[150px] bg-transparent text-[11px] font-bold text-slate-900 outline-none placeholder:font-normal placeholder:text-slate-400"
+                aria-label="Judul Produk Agen"
+              />
+              {agentTitle && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAgentTitle("");
+                    window.localStorage.setItem("tamima-hhr-agent-title", "");
+                  }}
+                  className="rounded text-slate-400 hover:text-slate-700"
+                  title="Reset ke judul default"
+                  aria-label="Reset judul agen"
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                setShowFare((prev) => {
+                  const next = !prev;
+                  window.localStorage.setItem("tamima-hhr-show-fare", next ? "1" : "0");
+                  return next;
+                });
+              }}
+              className={`hhr-no-print inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                showFare
+                  ? "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  : "border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100"
+              }`}
+              title="Tampilkan atau sembunyikan harga tiket di layar, print, dan PDF"
+            >
+              {showFare ? <Eye size={13} /> : <EyeOff size={13} />}
+              <span>{showFare ? "Hide Harga" : "Harga Disembunyikan"}</span>
+            </button>
             <label className="hhr-no-print flex items-center gap-1.5 text-[10px] text-slate-500">Operator
               <input value={operator} onChange={(e) => { setOperator(e.target.value); window.localStorage.setItem("tamima-hhr-operator", e.target.value); }} placeholder="Nama petugas" className="w-[130px] rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] outline-none focus:border-[#6380a8]" aria-label="Nama operator" />
             </label>
@@ -1967,10 +2251,10 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
 
         {/* TAMPILKAN BOARDING PASS ATAU TICKET DOCUMENT */}
         {view && viewFormat === "boarding-pass" && (
-          <HhrBoardingPass view={view} onQrStatus={reportQr} onPrint={print} onUpdatePrice={handleUpdatePrice} />
+          <HhrBoardingPass view={view} onQrStatus={reportQr} onPrint={print} onUpdatePrice={handleUpdatePrice} showFare={showFare} customTitle={agentTitle} />
         )}
         {view && viewFormat === "document" && (
-          <TicketDocument view={view} onQrStatus={reportQr} onUpdatePrice={handleUpdatePrice} onUpdateFields={handleUpdateFields} />
+          <TicketDocument view={view} onQrStatus={reportQr} onUpdatePrice={handleUpdatePrice} onUpdateFields={handleUpdateFields} showFare={showFare} customTitle={agentTitle} />
         )}
 
         {view && isDetailModalOpen && (
@@ -1987,7 +2271,11 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
           <HhrDocumentExportPreviewModal
             bookingCode={previewModalData.bookingCode}
             ticketIds={previewModalData.ticketIds}
-            onClose={() => setPreviewModalData(null)}
+            onClose={() => {
+              setPreviewModalData(null);
+              setAgentTitle(window.localStorage.getItem("tamima-hhr-agent-title") || "");
+              setShowFare(window.localStorage.getItem("tamima-hhr-show-fare") !== "0");
+            }}
             onToast={onToast}
           />
         )}
@@ -1995,7 +2283,11 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
         {groupPrintBookingCode && (
           <HhrGroupPrint
             bookingCode={groupPrintBookingCode}
-            onClose={() => setGroupPrintBookingCode(null)}
+            onClose={() => {
+              setGroupPrintBookingCode(null);
+              setAgentTitle(window.localStorage.getItem("tamima-hhr-agent-title") || "");
+              setShowFare(window.localStorage.getItem("tamima-hhr-show-fare") !== "0");
+            }}
             onToast={onToast}
           />
         )}
@@ -2203,9 +2495,9 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
 
       {/* FLOATING BULK ACTIONS TOOLBAR (WHEN TICKETS CHECKED) */}
       {selectedTicketIds.size > 0 && (
-        <div className="hhr-no-print fixed bottom-3 inset-x-3 sm:inset-x-auto sm:bottom-6 sm:left-1/2 sm:-translate-x-1/2 z-40 flex flex-wrap items-center justify-center gap-2 rounded-2xl border-2 border-[#0B1F3A] bg-white px-3.5 py-2.5 shadow-2xl sm:max-w-[95vw]">
+        <div className="hhr-no-print fixed bottom-3 inset-x-3 sm:inset-x-auto sm:bottom-6 sm:left-1/2 sm:-translate-x-1/2 z-40 flex flex-wrap items-center justify-center gap-2 rounded-2xl border-2 border-[#002B8F] bg-white px-3.5 py-2.5 shadow-2xl sm:max-w-[95vw]">
           <div className="flex items-center gap-2 pr-2 border-r border-slate-200">
-            <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#0B1F3A] text-xs font-black text-white">
+            <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#002B8F] text-xs font-black text-white">
               {selectedTicketIds.size}
             </span>
             <span className="text-xs font-bold text-slate-800 whitespace-nowrap">
@@ -2231,7 +2523,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
             onClick={() => {
               setPreviewModalData({ ticketIds: Array.from(selectedTicketIds), initialFormat: "pdf" });
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-3 py-1.5 text-xs font-extrabold text-white shadow-xs transition hover:bg-slate-800 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#002B8F] px-3 py-1.5 text-xs font-extrabold text-white shadow-xs transition hover:bg-slate-800 disabled:opacity-50"
           >
             <Eye size={13} /> Preview &amp; Print / PDF ({selectedTicketIds.size})
           </button>

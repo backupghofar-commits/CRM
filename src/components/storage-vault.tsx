@@ -55,6 +55,7 @@ import {
   FloatingPrintPreviewModal,
   type PreviewExportFormat,
 } from "@/components/print-preview-modal";
+import { buildGenericPreviewWhatsAppContext } from "@/lib/whatsapp-draft";
 
 export interface StorageBookingLike {
   id: number;
@@ -792,11 +793,11 @@ export function StorageVaultPage({
         <section className="panel" style={{ padding: "20px" }}>
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-start gap-3">
-              <div className="grid h-10 w-10 place-items-center rounded-xl bg-[#0B1F3A] text-white shrink-0">
+              <div className="grid h-10 w-10 place-items-center rounded-xl bg-[#002B8F] text-white shrink-0">
                 <HardDrive size={19} />
               </div>
               <div>
-                <h2 className="text-base font-extrabold text-[#0B1F3A]">
+                <h2 className="text-base font-extrabold text-[#002B8F]">
                   Hubungkan Akun Google untuk Membuka Ruang Penyimpanan Firebase
                 </h2>
                 <p className="text-xs text-slate-600 mt-0.5">
@@ -829,25 +830,26 @@ export function StorageVaultPage({
           </div>
         </section>
       ) : (
-        <section className="panel" style={{ padding: "18px 20px" }}>
-          <div className="panel-heading" style={{ marginBottom: "14px" }}>
+        <section className="panel">
+          <div className="panel-heading">
             <div>
               <h2>Upload Master &amp; Scan Manifestasi Data Jamaah</h2>
               <p>
                 Dukung file <strong>.xlsx</strong>, <strong>.xls</strong>, <strong>.csv</strong>, maupun <strong>.pdf (scan dokumen asli)</strong> atau foto PNG/JPG. Sistem otomatis memindai data jamaah sesuai booking terkait.
               </p>
             </div>
-            <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-[#0B1F3A] cursor-pointer">
+            <label className="inline-flex items-center gap-2 rounded-lg border border-[#C7D9FA] bg-[#EBF1FD] px-3 py-1.5 text-xs font-bold text-[#002B8F] cursor-pointer">
               <input
                 type="checkbox"
                 checked={autoScanEnabled}
                 onChange={(e) => setAutoScanEnabled(e.target.checked)}
-                className="accent-[#F97316]"
+                className="accent-[#FF5A00]"
               />
-              <ScanLine size={14} className="text-[#F97316]" />
+              <ScanLine size={14} className="text-[#FF5A00]" />
               <span>Auto-Scan Manifest Jamaah</span>
             </label>
           </div>
+          <div style={{ padding: "18px 20px" }}>
 
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mb-3 text-xs">
             <div>
@@ -857,7 +859,7 @@ export function StorageVaultPage({
               <select
                 value={selectedBookingId}
                 onChange={(e) => setSelectedBookingId(Number(e.target.value))}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-[#0B1F3A] focus:border-[#F97316] focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-[#002B8F] focus:border-[#FF5A00] focus:outline-none"
               >
                 {sortedBookings.map((b) => (
                   <option key={b.id} value={b.id}>
@@ -880,7 +882,7 @@ export function StorageVaultPage({
                     void runScanOnFile(selectedFile, nextCat);
                   }
                 }}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-[#0B1F3A] focus:border-[#F97316] focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-[#002B8F] focus:border-[#FF5A00] focus:outline-none"
               >
                 {BOOKING_DOC_CATEGORIES.map((c) => (
                   <option key={c.value} value={c.value}>
@@ -900,7 +902,7 @@ export function StorageVaultPage({
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="Contoh: Manifest Paspor Batch 1"
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800 focus:border-[#F97316] focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800 focus:border-[#FF5A00] focus:outline-none"
               />
             </div>
 
@@ -914,7 +916,7 @@ export function StorageVaultPage({
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="No. SPJ / Keterangan"
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800 focus:border-[#F97316] focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800 focus:border-[#FF5A00] focus:outline-none"
               />
             </div>
           </div>
@@ -933,8 +935,8 @@ export function StorageVaultPage({
             }}
             className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-dashed px-4 py-4 transition ${
               dragging
-                ? "border-[#F97316] bg-orange-50/70"
-                : "border-slate-300 bg-slate-50/70 hover:border-slate-400"
+                ? "border-[#FF5A00] bg-[#FFF2EA]"
+                : "border-[#CBD2DF] bg-[#F4F4F4] hover:border-[#FF5A00]"
             }`}
           >
             <input
@@ -946,7 +948,7 @@ export function StorageVaultPage({
             />
             <div className="min-w-0 flex-1 text-xs">
               {selectedFile ? (
-                <div className="flex flex-wrap items-center gap-2 font-bold text-[#0B1F3A]">
+                <div className="flex flex-wrap items-center gap-2 font-bold text-[#002B8F]">
                   <FileCheck2 size={16} className="text-emerald-600 shrink-0" />
                   <span className="truncate">{selectedFile.name}</span>
                   <span className="font-mono text-[11px] text-slate-500">
@@ -974,7 +976,7 @@ export function StorageVaultPage({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="font-extrabold text-[#0B1F3A] underline"
+                    className="font-extrabold text-[#E04E00] underline"
                   >
                     pilih file dari komputer
                   </button>
@@ -1031,7 +1033,7 @@ export function StorageVaultPage({
           {uploading && (
             <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
               <div
-                className="h-full bg-[#F97316] transition-all duration-150"
+                className="h-full bg-[#FF5A00] transition-all duration-150"
                 style={{ width: `${Math.max(8, uploadProgress)}%` }}
               />
             </div>
@@ -1042,8 +1044,8 @@ export function StorageVaultPage({
             <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <strong className="text-xs font-extrabold text-[#0B1F3A] flex items-center gap-1.5">
-                    <Users size={14} className="text-[#F97316]" />
+                  <strong className="text-xs font-extrabold text-[#002B8F] flex items-center gap-1.5">
+                    <Users size={14} className="text-[#FF5A00]" />
                     <span>
                       Hasil Scanning Manifestasi Data Jamaah ({stagedEntries.length} Baris) → Booking {selectedBookingObj?.reference}
                     </span>
@@ -1260,6 +1262,7 @@ export function StorageVaultPage({
               )}
             </div>
           )}
+          </div>
         </section>
       )}
 
@@ -1275,8 +1278,8 @@ export function StorageVaultPage({
         <section className="panel" style={{ padding: "14px 18px" }}>
           <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <div className="flex items-center gap-2">
-              <FolderOpen size={15} className="text-[#0B1F3A]" />
-              <strong className="text-xs font-extrabold uppercase tracking-wider text-[#0B1F3A]">
+              <FolderOpen size={15} className="text-[#002B8F]" />
+              <strong className="text-xs font-extrabold uppercase tracking-wider text-[#002B8F]">
                 Folder Penyimpanan per Booking ({bookingFolders.length})
               </strong>
             </div>
@@ -1284,7 +1287,7 @@ export function StorageVaultPage({
               <button
                 type="button"
                 onClick={() => setFilterBookingId("ALL")}
-                className="text-xs font-bold text-[#EA580C] hover:underline"
+                className="text-xs font-bold text-[#E04E00] hover:underline"
               >
                 Tampilkan Semua Folder
               </button>
@@ -1302,13 +1305,13 @@ export function StorageVaultPage({
                   }
                   className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
                     active
-                      ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
-                      : "border-slate-200 bg-slate-50 text-[#0B1F3A] hover:border-slate-300"
+                      ? "border-[#002B8F] bg-[#002B8F] text-white"
+                      : "border-[#E2E6ED] bg-[#F4F4F4] text-[#002B8F] hover:border-[#FF5A00]"
                   }`}
                 >
                   <FolderOpen
                     size={14}
-                    className={active ? "text-[#F97316]" : "text-amber-600"}
+                    className={active ? "text-[#FF5A00]" : "text-[#FF5A00]"}
                   />
                   <div>
                     <div className="font-bold font-mono leading-tight">
@@ -1361,7 +1364,7 @@ export function StorageVaultPage({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Cari nama jamaah, paspor, visa, file, ref..."
-                className="w-56 rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-800 focus:border-[#0B1F3A] focus:outline-none"
+                className="w-56 rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-800 focus:border-[#002B8F] focus:outline-none"
               />
             </div>
 
@@ -1513,7 +1516,7 @@ export function StorageVaultPage({
                         <button
                           type="button"
                           onClick={() => onOpenBooking?.(docItem.bookingId)}
-                          className="mono font-bold text-[#0B1F3A] hover:underline"
+                          className="mono font-bold text-[#002B8F] hover:underline"
                         >
                           {docItem.bookingReference}
                         </button>
@@ -1570,10 +1573,10 @@ export function StorageVaultPage({
                             type="button"
                             disabled={busy}
                             onClick={() => void handleToggleDocStatus(docItem)}
-                            className={`rounded-md border px-2 py-1 text-[10.5px] font-bold transition ${
+                                className={`rounded-md border px-2 py-1 text-[10.5px] font-bold transition ${
                               isVerified
                                 ? "border-emerald-300 bg-emerald-50 text-emerald-800"
-                                : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                                : "border-[#E2E6ED] bg-[#FFFFFF] text-[#002B8F] hover:border-[#FF5A00] hover:bg-[#FFF2EA]"
                             }`}
                           >
                             {isVerified ? (
@@ -1587,7 +1590,7 @@ export function StorageVaultPage({
                             href={docItem.downloadUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-bold text-[#0B1F3A] hover:bg-slate-50"
+                            className="inline-flex items-center gap-1 rounded-md border border-[#E2E6ED] bg-[#FFFFFF] px-2 py-1 text-[10.5px] font-bold text-[#002B8F] hover:border-[#FF5A00] hover:bg-[#FFF2EA]"
                           >
                             <ExternalLink size={12} /> Buka
                           </a>
@@ -1647,7 +1650,7 @@ export function StorageVaultPage({
                         <button
                           type="button"
                           onClick={() => onOpenBooking?.(m.bookingId)}
-                          className="mono font-bold text-[#0B1F3A] hover:underline"
+                          className="mono font-bold text-[#002B8F] hover:underline"
                         >
                           {m.bookingReference}
                         </button>
@@ -1717,7 +1720,7 @@ export function StorageVaultPage({
                             type="button"
                             disabled={busy}
                             onClick={() => setEditingManifest({ ...m })}
-                            className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-bold text-[#0B1F3A] hover:bg-slate-50"
+                            className="rounded-md border border-[#E2E6ED] bg-[#FFFFFF] px-2 py-1 text-[10.5px] font-bold text-[#002B8F] hover:border-[#FF5A00] hover:bg-[#FFF2EA]"
                           >
                             Edit
                           </button>
@@ -1760,11 +1763,11 @@ export function StorageVaultPage({
         >
           <form
             onSubmit={handleSaveEditedManifest}
-            className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4"
+            className="max-h-[90dvh] w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
-                <h3 className="text-sm font-extrabold text-[#0B1F3A]">
+                <h3 className="text-sm font-extrabold text-[#002B8F]">
                   Edit Data Jamaah — {editingManifest.bookingReference}
                 </h3>
                 <p className="text-[11px] text-slate-500">
@@ -2014,11 +2017,11 @@ export function StorageVaultPage({
         >
           <form
             onSubmit={handleAddManualManifest}
-            className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4"
+            className="max-h-[90dvh] w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
-                <h3 className="text-sm font-extrabold text-[#0B1F3A]">
+                <h3 className="text-sm font-extrabold text-[#002B8F]">
                   Tambah Manifestasi Data Jamaah — {selectedBookingObj?.reference}
                 </h3>
                 <p className="text-[11px] text-slate-500">
@@ -2228,15 +2231,36 @@ export function StorageVaultPage({
           initialOrientation="landscape"
           onExportXls={(name) => downloadTableAsExcel(exportManifestPayload(name))}
           onClose={() => setManifestPreviewFormat(null)}
+          whatsappDraft={() => {
+            const refLabel =
+              filterBookingId === "ALL"
+                ? "Seluruh Booking"
+                : bookingFolders.find((f) => String(f.bookingId) === filterBookingId)
+                    ?.bookingReference || `BK-${filterBookingId}`;
+            return buildGenericPreviewWhatsAppContext({
+              docType: "MANIFEST",
+              title: "Manifestasi Data Jamaah",
+              badgeText: "MANIFEST JAMAAH",
+              filename: exportManifestPayload().filename,
+              companyName: companyProfile?.companyName || "TAMIMA",
+              audience: "INTERNAL",
+              summaryLines: [
+                { label: "Total Jamaah", value: `${filteredManifests.length} pax` },
+                { label: "Cakupan Booking", value: refLabel },
+                { label: "Filter Kategori", value: filterCategory },
+              ],
+              closingHint: "Mohon dicek kembali kelengkapan data paspor, visa, dan kamar jamaah.",
+            });
+          }}
           renderKey={`${filteredManifests.length}-${filterBookingId}-${filterCategory}`}
           renderDocument={() => (
             <div className="p-6 text-slate-900 bg-white space-y-4">
-              <div className="flex items-start justify-between border-b-2 border-[#0B1F3A] pb-3">
+              <div className="flex items-start justify-between border-b-2 border-[#002B8F] pb-3">
                 <div>
-                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-[#EA580C]">
+                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-[#E04E00]">
                     TAMIMA BUSINESS OPERATIONS · RUANG PENYIMPANAN
                   </div>
-                  <h2 className="text-lg font-black text-[#0B1F3A]">
+                  <h2 className="text-lg font-black text-[#002B8F]">
                     MANIFESTASI DATA JAMAAH
                   </h2>
                   <p className="text-xs text-slate-600">
@@ -2261,18 +2285,18 @@ export function StorageVaultPage({
 
               <table className="w-full border-collapse text-[10.5px]">
                 <thead>
-                  <tr className="bg-[#0B1F3A] text-white text-left">
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">No</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">Booking</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">Nama Jamaah</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">No. Paspor</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">No. Visa</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">Voucher / SPJ</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">L/P</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">Tgl Lahir</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">Exp Paspor</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">Kamar</th>
-                    <th className="px-2 py-1.5 border border-[#0B1F3A]">Status</th>
+                  <tr className="bg-[#002B8F] text-white text-left">
+                    <th className="px-2 py-1.5 border border-[#002B8F]">No</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">Booking</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">Nama Jamaah</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">No. Paspor</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">No. Visa</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">Voucher / SPJ</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">L/P</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">Tgl Lahir</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">Exp Paspor</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">Kamar</th>
+                    <th className="px-2 py-1.5 border border-[#002B8F]">Status</th>
                   </tr>
                 </thead>
                 <tbody>

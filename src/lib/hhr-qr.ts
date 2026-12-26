@@ -1,7 +1,16 @@
 import { and, asc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { hhrBookings, hhrQrAssets, hhrSourceDocuments } from "@/db/schema";
-import { QrProcessingError, scanFileForQr, sha256, type QrFinding, type QrPageNotFound, type QrScanResult } from "@/lib/hhr-qr-engine";
+import {
+  QrProcessingError,
+  buildHdQrPng,
+  scanFileForQr,
+  sha256,
+  type HdQrSource,
+  type QrFinding,
+  type QrPageNotFound,
+  type QrScanResult,
+} from "@/lib/hhr-qr-engine";
 
 /* ==========================================================================
    HHR QR EXTRACTION — PERSISTENCE & ASSOCIATION
@@ -241,4 +250,113 @@ export async function readHhrQrOriginalImage(assetId: number): Promise<{ bytes: 
   if (!parsed || parsed.mimeType !== row.mime.toLowerCase()) return null;
   if (sha256(parsed.bytes) !== row.checksum) throw new Error("Stored QR image failed its integrity check.");
   return { bytes: parsed.bytes, mimeType: parsed.mimeType, checksum: row.checksum, fileName: `hhr-qr-${id}.png` };
+}
+
+export type HhrQrHdImage = {
+  bytes: Buffer;
+  mimeType: string;
+  checksum: string;
+  originalChecksum: string;
+  width: number;
+  height: number;
+  originalWidth: number;
+  originalHeight: number;
+  scaleFactor: number;
+  source: HdQrSource;
+  fileName: string;
+};
+
+const MAX_HD_QR_CACHE_ENTRIES = 100;
+const hdQrCache = new Map<string, HhrQrHdImage>();
+const hdQrInFlight = new Map<string, Promise<HhrQrHdImage>>();
+
+function storeHdQrCache(key: string, value: HhrQrHdImage): void {
+  if (hdQrCache.size >= MAX_HD_QR_CACHE_ENTRIES && !hdQrCache.has(key)) {
+    const oldestKey = hdQrCache.keys().next().value;
+    if (oldestKey !== undefined) hdQrCache.delete(oldestKey);
+  }
+  hdQrCache.set(key, value);
+}
+
+/**
+ * Returns a verified lossless HD PNG (>= 1024px) derived strictly from the original QR pixels
+ * (native PDF XObject when present, clipped high-DPI PDF render, or exact integer nearest-neighbor
+ * upscaling). Stored immutable rows in `hhr_qr_assets` are never modified.
+ */
+export async function readHhrQrHdImage(assetId: number): Promise<HhrQrHdImage | null> {
+  const id = Number(assetId);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const [row] = await db.select({
+    sourceDocumentId: hhrQrAssets.sourceDocumentId,
+    page: hhrQrAssets.qrPage,
+    image: hhrQrAssets.qrOriginalImage,
+    mime: hhrQrAssets.qrImageMime,
+    checksum: hhrQrAssets.qrImageChecksum,
+    payloadB64: hhrQrAssets.qrPayloadB64,
+    bbox: hhrQrAssets.qrBbox,
+  }).from(hhrQrAssets).where(and(eq(hhrQrAssets.id, id), eq(hhrQrAssets.qrDecodeStatus, "DECODED")));
+  if (!row?.image || !row.mime || !row.checksum) return null;
+  const parsed = dataUrlBytes(row.image);
+  if (!parsed || parsed.mimeType !== row.mime.toLowerCase()) return null;
+  if (sha256(parsed.bytes) !== row.checksum) throw new Error("Stored QR image failed its integrity check.");
+
+  const originalChecksum = row.checksum;
+  const cacheKey = `${id}:${originalChecksum}`;
+  const cached = hdQrCache.get(cacheKey);
+  if (cached) return cached;
+  const existing = hdQrInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const task = (async (): Promise<HhrQrHdImage> => {
+    let sourcePdfBytes: Buffer | null = null;
+    if (row.sourceDocumentId && row.page && row.page >= 1) {
+      const [doc] = await db.select({
+        mimeType: hhrSourceDocuments.mimeType,
+        fileData: hhrSourceDocuments.fileData,
+        checksum: hhrSourceDocuments.checksum,
+      }).from(hhrSourceDocuments).where(eq(hhrSourceDocuments.id, row.sourceDocumentId));
+      if (doc?.mimeType === "application/pdf" && doc.fileData) {
+        const parsedDoc = dataUrlBytes(doc.fileData);
+        if (parsedDoc && (!doc.checksum || sha256(parsedDoc.bytes) === doc.checksum)) {
+          sourcePdfBytes = parsedDoc.bytes;
+        }
+      }
+    }
+    const meta = parseMeta(row.bbox);
+    const expectedPayloadBytes = row.payloadB64 ? Buffer.from(row.payloadB64, "base64") : null;
+    const hd = await buildHdQrPng({
+      storedPng: parsed.bytes,
+      expectedPayloadBytes,
+      sourcePdfBytes,
+      sourcePage: row.page,
+      meta: {
+        box: meta.box,
+        pageWidth: meta.pageWidth,
+        pageHeight: meta.pageHeight,
+        renderScale: meta.renderScale,
+      },
+    });
+    const result: HhrQrHdImage = {
+      bytes: hd.image,
+      mimeType: "image/png",
+      checksum: sha256(hd.image),
+      originalChecksum,
+      width: hd.width,
+      height: hd.height,
+      originalWidth: hd.originalWidth,
+      originalHeight: hd.originalHeight,
+      scaleFactor: hd.scaleFactor,
+      source: hd.source,
+      fileName: `hhr-qr-${id}-hd.png`,
+    };
+    storeHdQrCache(cacheKey, result);
+    return result;
+  })();
+
+  hdQrInFlight.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    hdQrInFlight.delete(cacheKey);
+  }
 }

@@ -143,9 +143,9 @@ export function buildExcelXmlContent(payload: TableExportPayload): string {
  xmlns:x="urn:schemas-microsoft-com:office:excel"
  xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
  <Styles>
-  <Style ss:ID="Title"><Font ss:Bold="1" ss:Size="13" ss:Color="#0B1F3A"/></Style>
+  <Style ss:ID="Title"><Font ss:Bold="1" ss:Size="13" ss:Color="#002B8F"/></Style>
   <Style ss:ID="Subtitle"><Font ss:Size="9.5" ss:Color="#64748B"/></Style>
-  <Style ss:ID="Header"><Interior ss:Color="#0B1F3A" ss:Pattern="Solid"/><Font ss:Bold="1" ss:Color="#FFFFFF" ss:Size="10"/><Alignment ss:Vertical="Center" ss:WrapText="1"/></Style>
+  <Style ss:ID="Header"><Interior ss:Color="#002B8F" ss:Pattern="Solid"/><Font ss:Bold="1" ss:Color="#FFFFFF" ss:Size="10"/><Alignment ss:Vertical="Center" ss:WrapText="1"/></Style>
   <Style ss:ID="Cell"><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#E2E8F0"/></Borders><Alignment ss:Vertical="Center" ss:WrapText="1"/></Style>
   <Style ss:ID="Num"><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#E2E8F0"/></Borders><Alignment ss:Horizontal="Right" ss:Vertical="Center"/></Style>
  </Styles>

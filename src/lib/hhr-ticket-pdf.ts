@@ -1,5 +1,15 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFPage } from "pdf-lib";
-import { QR_MATCH_LABEL, type DisplayRow, type HhrTicketView, type QrAssetView, type RowKey } from "@/lib/hhr-ticket-model";
+import {
+  QR_MATCH_LABEL,
+  computeJourneyDuration,
+  deduplicateQrAssets,
+  formatTimeDisplay,
+  resolveStationEndpoint,
+  type DisplayRow,
+  type HhrTicketView,
+  type QrAssetView,
+  type RowKey,
+} from "@/lib/hhr-ticket-model";
 
 /* ==========================================================================
    TAMIMA HHR TICKET — PDF EXPORT  (presentation layer)
@@ -99,6 +109,19 @@ function drawLine(ctx: Ctx, x1: number, y1: number, x2: number, y2: number, colo
   ctx.page.drawLine({ start: { x: x1, y: top(y1) }, end: { x: x2, y: top(y2) }, thickness, color });
 }
 
+function drawImageContained(page: PDFPage, img: PDFImage, boxX: number, boxTopY: number, boxW: number, boxH: number) {
+  if (img.width <= 0 || img.height <= 0) return;
+  const scale = Math.min(boxW / img.width, boxH / img.height);
+  const dw = img.width * scale;
+  const dh = img.height * scale;
+  page.drawImage(img, {
+    x: boxX + (boxW - dw) / 2,
+    y: top(boxTopY) - boxH + (boxH - dh) / 2,
+    width: dw,
+    height: dh,
+  });
+}
+
 /** Label + value cell. Returns nothing; the caller owns the row geometry. */
 function cell(ctx: Ctx, row: DisplayRow | undefined, x: number, y: number, w: number, opts: { size: number; mono?: boolean }) {
   if (!row) return;
@@ -108,38 +131,66 @@ function cell(ctx: Ctx, row: DisplayRow | undefined, x: number, y: number, w: nu
   drawText(ctx, f.text, x, y + 8 + opts.size + 3, font, f.size, row.missing ? MUTED : INK);
 }
 
-function drawRoute(ctx: Ctx, view: HhrTicketView, x: number, y: number, w: number) {
-  drawText(ctx, "ROUTE", x, y + 7, ctx.fonts.b, 6.5, MUTED);
-  const origin = view.fields.origin ? String(view.fields.origin.value) : "";
-  const destination = view.fields.destination ? String(view.fields.destination.value) : "";
-  const baseline = y + 8 + 14 + 3;
-  if (!origin && !destination) { drawText(ctx, "—", x, baseline, ctx.fonts.b, 14, MUTED); return; }
-  const font = ctx.fonts.b;
-  const o = pdfSafe(font, origin || "—");
-  const d = pdfSafe(font, destination || "—");
-  if (o.lossy || d.lossy) ctx.lossy = true;
-  const avail = w - 6 - 34;
-  const both = (sz: number, a: string, b: string) => font.widthOfTextAtSize(a, sz) + font.widthOfTextAtSize(b, sz);
-  let size = 14;
-  while (size > 8 && both(size, o.text, d.text) > avail) size -= 0.5;
-  let ot = o.text;
-  let dt = d.text;
-  if (both(size, ot, dt) > avail) {
-    // Still too wide at the smallest size: shorten (and say so in the footer) instead of running off the page.
-    const cut = (text: string, max: number) => { let t = text; while (t.length > 1 && font.widthOfTextAtSize(`${t}...`, size) > max) t = t.slice(0, -1); return `${t}...`; };
-    const half = avail / 2;
-    const ow0 = font.widthOfTextAtSize(ot, size);
-    const dw0 = font.widthOfTextAtSize(dt, size);
-    if (ow0 <= half) dt = cut(dt, avail - ow0); else if (dw0 <= half) ot = cut(ot, avail - dw0); else { ot = cut(ot, half); dt = cut(dt, half); }
-    ctx.truncated = true;
+const HERO_BG = rgb(0.965, 0.975, 0.99);
+
+function drawRouteHeroBand(ctx: Ctx, view: HhrTicketView, dateRow: DisplayRow | undefined, depRow: DisplayRow | undefined, arrRow: DisplayRow | undefined, x: number, y: number, w: number): number {
+  const h = 104;
+  drawRect(ctx, x, y, w, h, { fill: HERO_BG, border: LINE, borderWidth: 0.9 });
+
+  const originEp = resolveStationEndpoint(view.fields.origin ? String(view.fields.origin.value) : null);
+  const destEp = resolveStationEndpoint(view.fields.destination ? String(view.fields.destination.value) : null);
+  const depText = formatTimeDisplay(view.fields.departure ? String(view.fields.departure.value) : depRow?.display);
+  const arrText = formatTimeDisplay(view.fields.arrival ? String(view.fields.arrival.value) : arrRow?.display);
+  const duration = computeJourneyDuration(depText, arrText);
+  const dateText = dateRow && !dateRow.missing ? dateRow.display : "-";
+
+  const padX = 18;
+  const colW = 165;
+  const leftX = x + padX;
+  const rightX = x + w - padX;
+  const centerX = x + w / 2;
+
+  // Origin (left)
+  drawText(ctx, "FROM  |  DEPART", leftX, y + 17, ctx.fonts.b, 6.8, MUTED, "left");
+  const oCodeText = originEp.missing ? "-" : originEp.code;
+  const oCode = fit(ctx, oCodeText, ctx.fonts.b, 34, colW, 18);
+  drawText(ctx, oCode.text, leftX, y + 51, ctx.fonts.b, oCode.size, originEp.missing ? MUTED : NAVY, "left");
+  const oTimeText = depText === "—" ? "-" : depText;
+  const oTime = fit(ctx, oTimeText, ctx.fonts.b, 22, colW, 12);
+  drawText(ctx, oTime.text, leftX, y + 76, ctx.fonts.b, oTime.size, depText === "—" ? MUTED : INK, "left");
+  const oName = originEp.missing ? "-" : originEp.subLabel ? `${originEp.name} - ${originEp.subLabel}` : originEp.name;
+  const oNameFit = fit(ctx, oName, ctx.fonts.b, 7.6, colW, 6);
+  drawText(ctx, oNameFit.text, leftX, y + 91, ctx.fonts.b, oNameFit.size, MUTED, "left");
+
+  // Destination (right)
+  drawText(ctx, "TO  |  ARRIVE", rightX, y + 17, ctx.fonts.b, 6.8, MUTED, "right");
+  const dCodeText = destEp.missing ? "-" : destEp.code;
+  const dCode = fit(ctx, dCodeText, ctx.fonts.b, 34, colW, 18);
+  drawText(ctx, dCode.text, rightX, y + 51, ctx.fonts.b, dCode.size, destEp.missing ? MUTED : NAVY, "right");
+  const dTimeText = arrText === "—" ? "-" : arrText;
+  const dTime = fit(ctx, dTimeText, ctx.fonts.b, 22, colW, 12);
+  drawText(ctx, dTime.text, rightX, y + 76, ctx.fonts.b, dTime.size, arrText === "—" ? MUTED : INK, "right");
+  const dName = destEp.missing ? "-" : destEp.subLabel ? `${destEp.name} - ${destEp.subLabel}` : destEp.name;
+  const dNameFit = fit(ctx, dName, ctx.fonts.b, 7.6, colW, 6);
+  drawText(ctx, dNameFit.text, rightX, y + 91, ctx.fonts.b, dNameFit.size, MUTED, "right");
+
+  // Center track & date/duration
+  const dateFit = fit(ctx, dateText.toUpperCase(), ctx.fonts.b, 9.2, 148, 6.5);
+  drawText(ctx, dateFit.text, centerX, y + 36, ctx.fonts.b, dateFit.size, dateRow?.missing ? MUTED : NAVY, "center");
+
+  const trackHalf = 62;
+  const ty = y + 51;
+  drawLine(ctx, centerX - trackHalf, ty, centerX + trackHalf, ty, NAVY, 1.5);
+  drawRect(ctx, centerX - trackHalf - 3, ty - 3, 6, 6, { fill: WHITE, border: NAVY, borderWidth: 1.2 });
+  drawLine(ctx, centerX + trackHalf - 6, ty - 4, centerX + trackHalf, ty, NAVY, 1.5);
+  drawLine(ctx, centerX + trackHalf - 6, ty + 4, centerX + trackHalf, ty, NAVY, 1.5);
+
+  if (duration) {
+    drawText(ctx, duration, centerX, y + 67, ctx.fonts.b, 9.5, INK, "center");
   }
-  const ow = font.widthOfTextAtSize(ot, size);
-  const ay = baseline - size * 0.32;
-  drawText(ctx, ot, x, baseline, font, size, INK);
-  drawLine(ctx, x + ow + 8, ay, x + ow + 24, ay, NAVY, 1.3);
-  drawLine(ctx, x + ow + 20, ay - 3.2, x + ow + 24, ay, NAVY, 1.3);
-  drawLine(ctx, x + ow + 20, ay + 3.2, x + ow + 24, ay, NAVY, 1.3);
-  drawText(ctx, dt, x + ow + 32, baseline, font, size, INK);
+  drawText(ctx, "HARAMAIN HIGH SPEED", centerX, y + 81, ctx.fonts.b, 6.2, MUTED, "center");
+
+  return y + h;
 }
 
 function engineLabel(engine: string) { return engine === "TEXT_LAYER" ? "teks PDF" : "OCR"; }
@@ -147,9 +198,10 @@ function engineLabel(engine: string) { return engine === "TEXT_LAYER" ? "teks PD
 export async function buildHhrTicketPdf(
   view: HhrTicketView,
   images: PdfQrImage[],
-  opts?: { hideFare?: boolean }
+  opts?: { hideFare?: boolean; customTitle?: string }
 ): Promise<{ bytes: Uint8Array; lossy: boolean; truncated: boolean }> {
   const hideFare = opts?.hideFare === true;
+  const customTitle = (opts?.customTitle || "").trim().slice(0, 120);
   const pdf = await PDFDocument.create();
   const page = pdf.addPage([PW, PH]);
   const fonts: Fonts = {
@@ -162,12 +214,23 @@ export async function buildHhrTicketPdf(
 
   /* ---- header band ---- */
   drawRect(ctx, 0, 0, PW, 86, { fill: NAVY });
-  const brand = fit(ctx, view.issuer.toUpperCase(), fonts.b, 19, 330, 11);
+  const headerBrandText = (customTitle || view.issuer || "Haramain High Speed Railway").toUpperCase();
+  const brand = fit(ctx, headerBrandText, fonts.b, customTitle ? 16 : 19, 330, 10);
   drawText(ctx, brand.text, M, 38, fonts.b, brand.size, WHITE);
-  drawText(ctx, "HARAMAIN HIGH SPEED RAILWAY  |  E-TICKET  |  SALINAN TAMPILAN TAMIMA", M, 55, fonts.r, 6.8, rgb(0.78, 0.85, 0.95));
+  drawText(
+    ctx,
+    customTitle
+      ? "HARAMAIN HIGH SPEED RAILWAY  |  E-TICKET"
+      : "HARAMAIN HIGH SPEED RAILWAY  |  E-TICKET  |  SALINAN TAMPILAN TAMIMA",
+    M,
+    55,
+    fonts.r,
+    6.8,
+    rgb(0.78, 0.85, 0.95)
+  );
   drawText(ctx, "E-TICKET", PW - M, 34, fonts.b, 16, WHITE, "right");
   drawText(ctx, view.ticketNumber ?? "-", PW - M, 52, fonts.mb, 10, WHITE, "right");
-  drawText(ctx, `TAMIMA-HHR-${view.id}`, PW - M, 68, fonts.r, 7, rgb(0.78, 0.85, 0.95), "right");
+  drawText(ctx, customTitle ? `REF: ${view.bookingCode ?? view.id}` : `TAMIMA-HHR-${view.id}`, PW - M, 68, fonts.r, 7, rgb(0.78, 0.85, 0.95), "right");
 
   /* ---- status strip ---- */
   const chip = verified ? "VERIFIED" : view.status === "ARCHIVED" ? "ARCHIVED" : "REVIEW REQUIRED";
@@ -189,41 +252,42 @@ export async function buildHhrTicketPdf(
   drawText(ctx, chip, M + chipW / 2, stripY + 17.5, fonts.b, 8.5, WHITE, "center");
   messageLines.forEach((line, i) => drawText(ctx, line, M + chipW + 12, stripY + 16 + i * 9.6, fonts.r, 7.5, verified ? rgb(0.09, 0.4, 0.3) : rgb(0.5, 0.3, 0.05)));
 
+  /* ---- arm's-length route & schedule hero band ---- */
+  const heroBottom = drawRouteHeroBand(ctx, view, row("date"), row("departure"), row("arrival"), M, stripY + stripH + 14, CW);
+
   /* ---- body: details (left) + original QR (right) ---- */
-  const bodyY = stripY + stripH + 18;
+  const bodyY = heroBottom + 16;
   const LW = 318;
   const RX = M + LW + 16;
   const RW = PW - M - RX;
   let y = bodyY;
   const rule = (at: number) => drawLine(ctx, M, at, M + LW, at);
 
-  cell(ctx, row("bookingCode"), M, y, LW, { size: 16, mono: true }); y += 38; rule(y - 3);
-  cell(ctx, row("ticketNumber"), M, y, LW, { size: 13, mono: true }); y += 34; rule(y - 3);
-  cell(ctx, row("passenger"), M, y, LW, { size: 12 }); y += 34; rule(y - 3);
-  cell(ctx, row("passport"), M, y, 190, { size: 11, mono: true }); cell(ctx, row("class"), M + 190, y, LW - 190, { size: 11 }); y += 34; rule(y - 3);
-  drawRoute(ctx, view, M, y, LW); y += 38; rule(y - 3);
+  cell(ctx, row("bookingCode"), M, y, LW, { size: 17, mono: true }); y += 40; rule(y - 4);
+  cell(ctx, row("ticketNumber"), M, y, LW, { size: 13.5, mono: true }); y += 36; rule(y - 4);
+  cell(ctx, row("passenger"), M, y, LW, { size: 13 }); y += 36; rule(y - 4);
+  cell(ctx, row("passport"), M, y, 190, { size: 11.5, mono: true }); cell(ctx, row("class"), M + 190, y, LW - 190, { size: 11.5 }); y += 40;
   const third = LW / 3;
-  cell(ctx, row("date"), M, y, third, { size: 10.5 }); cell(ctx, row("departure"), M + third, y, third, { size: 10.5 }); cell(ctx, row("arrival"), M + third * 2, y, third, { size: 10.5 }); y += 34; rule(y - 3);
-  cell(ctx, row("train"), M, y, third, { size: 10.5 }); cell(ctx, row("coach"), M + third, y, third, { size: 10.5 }); cell(ctx, row("seat"), M + third * 2, y, third, { size: 10.5 }); y += 34;
+  drawRect(ctx, M, y, LW, 44, { fill: HERO_BG, border: LINE, borderWidth: 0.8 });
+  cell(ctx, row("train"), M + 10, y + 7, third - 10, { size: 14, mono: true });
+  cell(ctx, row("coach"), M + third + 8, y + 7, third - 8, { size: 14, mono: true });
+  cell(ctx, row("seat"), M + third * 2 + 8, y + 7, third - 12, { size: 14, mono: true });
+  y += 44;
   const leftBottom = y;
 
   // QR card: deduplicate identical QRs so only 1 QR is printed when a file has duplicates
-  const uniqueImages: PdfQrImage[] = [];
-  const seenImageKeys = new Set<string>();
-  for (const img of images) {
-    const k = (img.asset.payloadChecksum || img.asset.payload || img.asset.imageChecksum || String(img.asset.id)).trim();
-    if (!seenImageKeys.has(k)) {
-      seenImageKeys.add(k);
-      uniqueImages.push(img);
-    }
-  }
+  const byId = new Map<number, PdfQrImage>();
+  for (const img of images) byId.set(img.asset.id, img);
+  const uniqueImages = deduplicateQrAssets(images.map((img) => img.asset))
+    .map((asset) => byId.get(asset.id))
+    .filter((entry): entry is PdfQrImage => Boolean(entry));
   const shown = uniqueImages.slice(0, MAX_QR_IN_PDF);
   const [primary, ...extras] = shown;
-  const S = Math.min(150, RW - 30);
+  const S = Math.min(156, RW - 24);
   const captionLines = wrap(ctx, "Gambar QR asli dari dokumen sumber. Tidak dibuat ulang dan tidak diubah.", fonts.r, 6.5, RW - 20);
-  let cardH = 24 + S + 12 + captionLines.length * 8 + 10 + 9 + 9 + 12;
+  let cardH = 24 + S + 14 + captionLines.length * 8 + 10 + 9 + 9 + 12;
   if (extras.length) cardH += 8 + 46 + 10;
-  if (!primary) cardH = 24 + S + 12 + 40;
+  if (!primary) cardH = 24 + S + 14 + 40;
   drawRect(ctx, RX, bodyY - 4, RW, cardH, { border: LINE, borderWidth: 1 });
   drawText(ctx, "QR ASLI HHR", RX + RW / 2, bodyY + 10, fonts.b, 8, NAVY, "center");
   const qrTop = bodyY + 20;
@@ -231,9 +295,9 @@ export async function buildHhrTicketPdf(
   if (primary) {
     const embedded: PDFImage = await pdf.embedPng(primary.bytes);
     const qx = RX + (RW - S) / 2;
-    drawRect(ctx, qx - 2, qrTop - 2, S + 4, S + 4, { fill: WHITE, border: LINE, borderWidth: 0.6 });
-    page.drawImage(embedded, { x: qx, y: top(qrTop) - S, width: S, height: S });
-    cy = qrTop + S + 14;
+    drawRect(ctx, qx - 4, qrTop - 4, S + 8, S + 8, { fill: WHITE, border: LINE, borderWidth: 0.6 });
+    drawImageContained(page, embedded, qx, qrTop, S, S);
+    cy = qrTop + S + 16;
     captionLines.forEach((line, i) => drawText(ctx, line, RX + RW / 2, cy + i * 8, fonts.r, 6.5, MUTED, "center"));
     cy += captionLines.length * 8 + 4;
     drawText(ctx, `sha256 ${(primary.asset.imageChecksum ?? "").slice(0, 16)}...`, RX + RW / 2, cy, fonts.m, 6.2, MUTED, "center");
@@ -252,7 +316,8 @@ export async function buildHhrTicketPdf(
       let ex = RX + (RW - total) / 2;
       for (const extra of extras) {
         const img = await pdf.embedPng(extra.bytes);
-        page.drawImage(img, { x: ex, y: top(cy) - small, width: small, height: small });
+        drawRect(ctx, ex - 1, cy - 1, small + 2, small + 2, { fill: WHITE, border: LINE, borderWidth: 0.4 });
+        drawImageContained(page, img, ex, cy, small, small);
         drawText(ctx, extra.asset.match === "PAGE" ? "hal. saja" : "tertaut", ex + small / 2, cy + small + 7, fonts.r, 5.5, MUTED, "center");
         ex += small + gap;
       }
@@ -304,7 +369,7 @@ export async function buildHhrTicketPdf(
   footerLines.forEach((line, i) => drawText(ctx, line, M, footerTop + i * 8.6 + 2, i >= probe.length ? fonts.b : fonts.r, 6.8, i >= probe.length ? rgb(0.6, 0.3, 0.05) : MUTED));
   drawText(ctx, `Dibuat ${generated} UTC - TAMIMA-HHR-${view.id} - Halaman 1/1`, PW - M, PH - M + 2, fonts.r, 6.5, MUTED, "right");
 
-  pdf.setTitle(`Tamima HHR Ticket ${view.ticketNumber ?? view.id}`);
+  pdf.setTitle(customTitle ? `${customTitle} - ${view.ticketNumber ?? view.id}` : `Tamima HHR Ticket ${view.ticketNumber ?? view.id}`);
   pdf.setSubject(
     pdfSafe(
       fonts.r,

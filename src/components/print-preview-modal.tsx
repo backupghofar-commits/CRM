@@ -10,6 +10,7 @@ import {
   FileText,
   Loader2,
   Maximize2,
+  MessageCircle,
   Minimize2,
   Printer,
   RotateCcw,
@@ -29,6 +30,11 @@ import {
   type ResolvedPrintOrientation,
 } from "@/lib/print-layout";
 import { exportElementToPdf } from "@/lib/report-pdf";
+import { WhatsAppDraftPanel } from "@/components/whatsapp-draft-panel";
+import {
+  buildGenericPreviewWhatsAppContext,
+  type WhatsAppDraftContext,
+} from "@/lib/whatsapp-draft";
 
 export type PreviewExportFormat = "pdf" | "print" | "xls";
 
@@ -50,8 +56,10 @@ export interface FloatingPrintPreviewModalProps {
   initialOrientation?: PrintOrientationMode;
   headerExtras?: ReactNode;
   contentToggles?: PreviewContentToggle[];
+  sidebarExtras?: ReactNode;
   onExportXls?: (filename: string) => void;
   onExportPdf?: (filename: string, printCtx: PrintExportSettings) => Promise<void> | void;
+  whatsappDraft?: WhatsAppDraftContext | (() => WhatsAppDraftContext);
   onClose: () => void;
   renderDocument: (ctx: {
     paperSize: PaperSize;
@@ -71,8 +79,10 @@ export function FloatingPrintPreviewModal({
   initialOrientation = "auto",
   headerExtras,
   contentToggles = [],
+  sidebarExtras,
   onExportXls,
   onExportPdf,
+  whatsappDraft,
   onClose,
   renderDocument,
   renderKey = "",
@@ -100,6 +110,7 @@ export function FloatingPrintPreviewModal({
     "Memeriksa ukuran halaman..."
   );
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [showWaDraft, setShowWaDraft] = useState(false);
   const [pdfExportStatus, setPdfExportStatus] = useState<{
     type: "success" | "error";
     message: string;
@@ -282,7 +293,7 @@ export function FloatingPrintPreviewModal({
 
   const modalContent = (
     <div
-      className="print-doc-portal-root print-doc-overlay fixed inset-0 z-[95] flex items-center justify-center bg-[#0B1F3A]/55 p-2 sm:p-5 backdrop-blur-xs print:static print:inset-auto print:z-auto print:bg-white print:p-0 print:block"
+      className="print-doc-portal-root print-doc-overlay fixed inset-0 z-[95] flex items-center justify-center bg-[#002B8F]/55 p-2 sm:p-5 backdrop-blur-xs print:static print:inset-auto print:z-auto print:bg-white print:p-0 print:block"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -301,16 +312,16 @@ export function FloatingPrintPreviewModal({
         {/* TOP FLOATING WINDOW HEADER */}
         <div className="hhr-no-print flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 sm:px-5 py-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[#0B1F3A] text-white shadow-xs">
+            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-[#002B8F] text-white shadow-xs">
               <Eye size={17} />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#EA580C]">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#E04E00]">
                   Print &amp; Export Preview
                 </span>
                 {badgeText && (
-                  <span className="rounded bg-[#EFF3F8] px-1.5 py-0.5 text-[10px] font-bold text-[#0B1F3A]">
+                  <span className="rounded bg-[#EFF3F8] px-1.5 py-0.5 text-[10px] font-bold text-[#002B8F]">
                     {badgeText}
                   </span>
                 )}
@@ -329,13 +340,13 @@ export function FloatingPrintPreviewModal({
                     ? "Landscape"
                     : "Portrait"}
                 </span>
-                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-[#0B1F3A]">
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-[#002B8F]">
                   {format === "xls"
                     ? "Excel (.xls)"
                     : `Scale: ${Math.round(effectivePrintScale * 100)}%`}
                 </span>
               </div>
-              <h3 className="truncate text-sm font-extrabold text-[#0B1F3A] leading-tight mt-0.5">
+              <h3 className="truncate text-sm font-extrabold text-[#002B8F] leading-tight mt-0.5">
                 {title}
                 {subtitle && (
                   <span className="ml-2 text-xs font-normal text-slate-500">
@@ -355,8 +366,8 @@ export function FloatingPrintPreviewModal({
                 onClick={() => setPreviewZoomMode("fit")}
                 className={`rounded px-2 sm:px-2.5 py-1 text-[10.5px] sm:text-[11px] font-bold transition ${
                   previewZoomMode === "fit"
-                    ? "bg-white text-[#0B1F3A] shadow-xs"
-                    : "text-slate-500 hover:text-[#0B1F3A]"
+                    ? "bg-white text-[#002B8F] shadow-xs"
+                    : "text-slate-500 hover:text-[#002B8F]"
                 }`}
               >
                 Fit View
@@ -366,8 +377,8 @@ export function FloatingPrintPreviewModal({
                 onClick={() => setPreviewZoomMode("actual")}
                 className={`rounded px-2 sm:px-2.5 py-1 text-[10.5px] sm:text-[11px] font-bold transition ${
                   previewZoomMode === "actual"
-                    ? "bg-white text-[#0B1F3A] shadow-xs"
-                    : "text-slate-500 hover:text-[#0B1F3A]"
+                    ? "bg-white text-[#002B8F] shadow-xs"
+                    : "text-slate-500 hover:text-[#002B8F]"
                 }`}
               >
                 100%
@@ -376,22 +387,32 @@ export function FloatingPrintPreviewModal({
 
             <button
               type="button"
+              onClick={() => setShowWaDraft(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 transition whitespace-nowrap"
+              title="Generate draft kalimat pengantar WhatsApp (siap copy paste)"
+            >
+              <MessageCircle size={14} className="text-emerald-700" />
+              <span className="hidden sm:inline">Draft WA</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowSettings((v) => !v)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
                 showSettings
-                  ? "border-[#FED7AA] bg-[#FFF7ED] text-[#0B1F3A]"
-                  : "border-slate-300 bg-white text-[#0B1F3A] hover:bg-slate-50"
+                  ? "border-[#FFB98A] bg-[#FFF2EA] text-[#002B8F]"
+                  : "border-slate-300 bg-white text-[#002B8F] hover:bg-slate-50"
               }`}
               title="Tampilkan atau sembunyikan panel pengaturan"
             >
-              <SlidersHorizontal size={14} className={showSettings ? "text-[#F97316]" : "text-slate-500"} />
+              <SlidersHorizontal size={14} className={showSettings ? "text-[#FF5A00]" : "text-slate-500"} />
               <span className="hidden md:inline">Settings</span>
             </button>
 
             <button
               type="button"
               onClick={() => setIsMaximized((v) => !v)}
-              className="grid h-8 w-8 place-items-center rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-100 hover:text-[#0B1F3A] transition"
+              className="grid h-8 w-8 place-items-center rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-100 hover:text-[#002B8F] transition"
               title={isMaximized ? "Restore floating window" : "Expand window"}
               aria-label={isMaximized ? "Restore floating window" : "Expand window"}
             >
@@ -474,7 +495,7 @@ export function FloatingPrintPreviewModal({
             <aside className="hhr-no-print w-full max-h-[45vh] md:max-h-none md:w-[320px] shrink-0 border-t md:border-t-0 md:border-l border-slate-200 bg-white flex flex-col overflow-hidden">
               <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-4 py-3">
                 <div>
-                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#0B1F3A]">
+                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#002B8F]">
                     Export &amp; Print Settings
                   </h4>
                   <p className="text-[11px] text-slate-500 mt-0.5">
@@ -484,7 +505,7 @@ export function FloatingPrintPreviewModal({
                 <button
                   type="button"
                   onClick={resetPrintSettings}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[10.5px] font-bold text-slate-600 hover:bg-slate-100 hover:text-[#0B1F3A]"
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[10.5px] font-bold text-slate-600 hover:bg-slate-100 hover:text-[#002B8F]"
                   title="Reset pengaturan ke default"
                 >
                   <RotateCcw size={11} /> Reset
@@ -503,11 +524,11 @@ export function FloatingPrintPreviewModal({
                       onClick={() => setFormat("pdf")}
                       className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition ${
                         format === "pdf"
-                          ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A]"
+                          ? "border-[#FF5A00] bg-[#FFF2EA] text-[#002B8F]"
                           : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                       }`}
                     >
-                      <FileText size={14} className={format === "pdf" ? "text-[#F97316]" : "text-slate-400"} />
+                      <FileText size={14} className={format === "pdf" ? "text-[#FF5A00]" : "text-slate-400"} />
                       <span>Export PDF</span>
                     </button>
                     <button
@@ -515,11 +536,11 @@ export function FloatingPrintPreviewModal({
                       onClick={() => setFormat("print")}
                       className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition ${
                         format === "print"
-                          ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A]"
+                          ? "border-[#FF5A00] bg-[#FFF2EA] text-[#002B8F]"
                           : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                       }`}
                     >
-                      <Printer size={14} className={format === "print" ? "text-[#F97316]" : "text-slate-400"} />
+                      <Printer size={14} className={format === "print" ? "text-[#FF5A00]" : "text-slate-400"} />
                       <span>Print</span>
                     </button>
                     {onExportXls && (
@@ -528,11 +549,11 @@ export function FloatingPrintPreviewModal({
                         onClick={() => setFormat("xls")}
                         className={`col-span-2 flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-bold transition ${
                           format === "xls"
-                            ? "border-[#0B1F3A] bg-[#EFF3F8] text-[#0B1F3A]"
+                            ? "border-[#002B8F] bg-[#EFF3F8] text-[#002B8F]"
                             : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                         }`}
                       >
-                        <FileSpreadsheet size={14} className={format === "xls" ? "text-[#0B1F3A]" : "text-slate-400"} />
+                        <FileSpreadsheet size={14} className={format === "xls" ? "text-[#002B8F]" : "text-slate-400"} />
                         <span>Export Excel (.xls)</span>
                       </button>
                     )}
@@ -553,7 +574,7 @@ export function FloatingPrintPreviewModal({
                     value={filename}
                     onChange={(e) => setFilename(e.target.value)}
                     placeholder={defaultFilename}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0B1F3A] outline-none focus:border-[#F97316]"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-[#002B8F] outline-none focus:border-[#FF5A00]"
                   />
                   <span className="mt-1 block text-[10px] text-slate-400 font-mono truncate">
                     {cleanBaseName}.{format === "xls" ? "xls" : "pdf"}
@@ -562,7 +583,7 @@ export function FloatingPrintPreviewModal({
 
                 {format === "xls" ? (
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 space-y-1">
-                    <strong className="block text-[#0B1F3A]">Excel Spreadsheet Export</strong>
+                    <strong className="block text-[#002B8F]">Excel Spreadsheet Export</strong>
                     <p className="text-[11px] leading-relaxed">
                       Data tabel aktif diekspor ke format spreadsheet `.xls` sesuai filter laporan yang sedang dipilih.
                     </p>
@@ -585,7 +606,7 @@ export function FloatingPrintPreviewModal({
                               }
                               className={`rounded-lg border py-1.5 text-xs font-bold transition ${
                                 settings.paperSize === sz
-                                  ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
+                                  ? "border-[#002B8F] bg-[#002B8F] text-white"
                                   : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                               }`}
                             >
@@ -609,7 +630,7 @@ export function FloatingPrintPreviewModal({
                               }
                               className={`rounded-lg border py-1.5 text-xs font-bold transition ${
                                 settings.orientationMode === mode
-                                  ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
+                                  ? "border-[#002B8F] bg-[#002B8F] text-white"
                                   : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                               }`}
                             >
@@ -644,7 +665,7 @@ export function FloatingPrintPreviewModal({
                               }
                               className={`rounded-lg border py-1.5 text-xs font-bold transition ${
                                 settings.marginPreset === m.id
-                                  ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
+                                  ? "border-[#002B8F] bg-[#002B8F] text-white"
                                   : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                               }`}
                             >
@@ -660,7 +681,7 @@ export function FloatingPrintPreviewModal({
                           <label className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500">
                             Page Scaling
                           </label>
-                          <span className="font-mono text-[11px] font-bold text-[#0B1F3A]">
+                          <span className="font-mono text-[11px] font-bold text-[#002B8F]">
                             {Math.round(effectivePrintScale * 100)}%
                           </span>
                         </div>
@@ -672,7 +693,7 @@ export function FloatingPrintPreviewModal({
                             }
                             className={`rounded-lg border py-1.5 text-xs font-bold transition ${
                               settings.scaleMode === "auto"
-                                ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A]"
+                                ? "border-[#FF5A00] bg-[#FFF2EA] text-[#002B8F]"
                                 : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                             }`}
                           >
@@ -685,7 +706,7 @@ export function FloatingPrintPreviewModal({
                             }
                             className={`rounded-lg border py-1.5 text-xs font-bold transition ${
                               settings.scaleMode === "manual"
-                                ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A]"
+                                ? "border-[#FF5A00] bg-[#FFF2EA] text-[#002B8F]"
                                 : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                             }`}
                           >
@@ -706,7 +727,7 @@ export function FloatingPrintPreviewModal({
                                 manualScalePct: Number(e.target.value),
                               }))
                             }
-                            className="w-full accent-[#F97316]"
+                            className="w-full accent-[#FF5A00]"
                           />
                         )}
                       </div>
@@ -730,10 +751,10 @@ export function FloatingPrintPreviewModal({
                             type="checkbox"
                             checked={t.checked}
                             onChange={(e) => t.onChange(e.target.checked)}
-                            className="mt-0.5 accent-[#F97316]"
+                            className="mt-0.5 accent-[#FF5A00]"
                           />
                           <span className="min-w-0">
-                            <strong className="block text-xs font-bold text-[#0B1F3A]">
+                            <strong className="block text-xs font-bold text-[#002B8F]">
                               {t.label}
                             </strong>
                             {t.description && (
@@ -747,6 +768,8 @@ export function FloatingPrintPreviewModal({
                     </div>
                   </div>
                 )}
+
+                {sidebarExtras}
               </div>
 
               {/* STICKY ACTION FOOTER */}
@@ -763,12 +786,21 @@ export function FloatingPrintPreviewModal({
                   </div>
                 )}
 
+                <button
+                  type="button"
+                  onClick={() => setShowWaDraft(true)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-600 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 transition"
+                >
+                  <MessageCircle size={14} className="text-emerald-700" />
+                  <span>Generate Draft Pengantar WhatsApp</span>
+                </button>
+
                 <div className="flex items-center gap-2">
                   {format === "xls" ? (
                     <button
                       type="button"
                       onClick={handlePrimaryExecute}
-                      className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#F97316] px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#EA580C] transition"
+                      className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF5A00] px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#E04E00] transition"
                     >
                       <FileSpreadsheet size={15} />
                       <span>Download Excel (.xls)</span>
@@ -779,7 +811,7 @@ export function FloatingPrintPreviewModal({
                         type="button"
                         onClick={triggerPrintOrPdf}
                         disabled={isExportingPdf}
-                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#F97316] px-3.5 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#EA580C] transition"
+                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF5A00] px-3.5 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#E04E00] transition"
                       >
                         <Printer size={15} />
                         <span>Print ({settings.paperSize})</span>
@@ -789,7 +821,7 @@ export function FloatingPrintPreviewModal({
                         onClick={() => void handlePdfAction()}
                         disabled={isExportingPdf}
                         title="Download dokumen sebagai file PDF"
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-[#0B1F3A] hover:bg-slate-100 transition"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-[#002B8F] hover:bg-slate-100 transition"
                       >
                         {isExportingPdf ? (
                           <Loader2 size={14} className="animate-spin" />
@@ -805,7 +837,7 @@ export function FloatingPrintPreviewModal({
                         type="button"
                         onClick={handlePrimaryExecute}
                         disabled={isExportingPdf}
-                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#F97316] px-3.5 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#EA580C] transition"
+                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF5A00] px-3.5 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#E04E00] transition"
                       >
                         {isExportingPdf ? (
                           <>
@@ -824,7 +856,7 @@ export function FloatingPrintPreviewModal({
                         onClick={triggerPrintOrPdf}
                         disabled={isExportingPdf}
                         title="Cetak langsung menggunakan dialog print browser"
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-[#0B1F3A] hover:bg-slate-100 transition"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-[#002B8F] hover:bg-slate-100 transition"
                       >
                         <Printer size={14} />
                         <span>Print</span>
@@ -853,5 +885,28 @@ export function FloatingPrintPreviewModal({
     return null;
   }
 
-  return createPortal(modalContent, document.body);
+  const resolvedWaContext: WhatsAppDraftContext = showWaDraft
+    ? typeof whatsappDraft === "function"
+      ? whatsappDraft()
+      : whatsappDraft ||
+        buildGenericPreviewWhatsAppContext({
+          title,
+          subtitle,
+          badgeText,
+          filename: cleanBaseName,
+        })
+    : buildGenericPreviewWhatsAppContext({ title, filename: cleanBaseName });
+
+  return createPortal(
+    <>
+      {modalContent}
+      {showWaDraft && (
+        <WhatsAppDraftPanel
+          context={resolvedWaContext}
+          onClose={() => setShowWaDraft(false)}
+        />
+      )}
+    </>,
+    document.body
+  );
 }

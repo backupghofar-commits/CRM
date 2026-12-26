@@ -3,11 +3,14 @@ import {
   buildActualPaymentTenorSnapshot,
   computeBookingSideProgress,
   computeDurationDays,
+  computePaymentAdminFeeBaseIdr,
+  computePaymentCashDeltaIdr,
   convertPaymentToOriginCurrency,
   describeServiceDetails,
   evaluateVendorPayoutGuard,
   getDefaultManualRate,
   hasEncodedSpecTokens,
+  isAgentAdminFeeChargePayment,
   isBookingCancelled,
   isPaymentVoidedOrReversal,
   isRemittanceAdminFeePayment,
@@ -79,6 +82,15 @@ export interface ExistingPaymentSnap extends PaymentConversionInput {
   originAmount?: string | null;
   method: string;
   accountId: number;
+  adminFee?: string | number | null;
+  adminFeeCurrency?: string | null;
+  adminFeeRate?: string | number | null;
+  adminFeeBaseAmount?: string | number | null;
+  adminFeeAllocationAccountId?: number | null;
+  sourceAccountId?: number | null;
+  sourceAccountName?: string | null;
+  destinationAccountId?: number | null;
+  destinationAccountName?: string | null;
   termin: number | null;
   approvalStatus: string;
   notes?: string | null;
@@ -391,7 +403,29 @@ function normalizeServiceName(raw: unknown): string {
   if (low.includes('tiket') || low.includes('ticket') || low.includes('flight') || low.includes('pesawat')) return 'Ticket';
   if (low.includes('vehicle') || low.includes('armada') || low.includes('bus') || low.includes('transport')) return 'Vehicle';
   if (low.includes('b2b')) return 'LA B2B';
-  if (low.includes('la') || low.includes('city tour') || low.includes('land')) return 'LA / City Tour';
+  if (
+    low === 'other' ||
+    low === 'lainnya' ||
+    low.includes('other') ||
+    low.includes('handling') ||
+    low.includes('catering') ||
+    low.includes('cathering') ||
+    low.includes('katering') ||
+    low.includes('al baik') ||
+    low.includes('albaik') ||
+    low.includes('lounge') ||
+    low.includes('mutawwif') ||
+    low.includes('muthawwif') ||
+    low.includes('ziarah') ||
+    low.includes('badal') ||
+    low.includes('zamzam') ||
+    low.includes('city tour') ||
+    low.includes('city-tour') ||
+    low.includes('land') ||
+    low.includes('la')
+  ) {
+    return 'LA / City Tour';
+  }
   return SERVICE_KEYS.includes(s as (typeof SERVICE_KEYS)[number]) ? s : 'Hotel';
 }
 
@@ -913,11 +947,13 @@ function computeSnapshotMetrics(
   const assetIds = new Set(assetAccounts.map((a) => a.id));
 
   for (const p of payments) {
-    const base = Number(p.baseAmount || 0);
-    if (p.direction === 'in') totalPayInIdr += base;
-    else totalPayOutIdr += base;
+    if (!isAgentAdminFeeChargePayment(p)) {
+      const base = Number(p.baseAmount || 0);
+      if (p.direction === 'in') totalPayInIdr += base;
+      else totalPayOutIdr += base;
+    }
     if (assetIds.has(p.accountId)) {
-      assetDelta += p.direction === 'in' ? base : -base;
+      assetDelta += computePaymentCashDeltaIdr(p);
     }
   }
 
@@ -1214,6 +1250,9 @@ export function planMasterBookingImport(params: {
       ...(row.packageName ? { packageName: row.packageName } : {}),
       ...(row.hotelName ? { hotelName: row.hotelName } : {}),
       ...(row.hotelCity ? { hotelCity: row.hotelCity } : {}),
+      ...(row.service === 'Hotel' && (roomTypesArr?.[0]?.toLowerCase() === 'unit' || /\bvilla\s*unit\b/i.test(row.serviceSpecDetail || ''))
+        ? { hotelPropertyType: 'Villa' as const }
+        : {}),
       ...(roomTypesArr && roomTypesArr.length > 0 ? { roomTypes: roomTypesArr, multiRoomType: row.roomTypes } : {}),
       ...(resolvedHotelRoomItems && resolvedHotelRoomItems.length > 0 ? { hotelRoomItems: resolvedHotelRoomItems } : {}),
       ...(row.airline ? { airline: row.airline } : {}),
@@ -1352,7 +1391,7 @@ export function planMasterBookingImport(params: {
   const existingFingerprints = new Set<string>();
   const bookingIdToRef = new Map(simBookings.map((b) => [b.id, b.reference]));
   for (const p of existingPayments) {
-    if (isPaymentVoidedOrReversal(p) || isRemittanceAdminFeePayment(p)) continue;
+    if (isPaymentVoidedOrReversal(p) || isRemittanceAdminFeePayment(p) || isAgentAdminFeeChargePayment(p)) continue;
     const ref = p.bookingId ? bookingIdToRef.get(p.bookingId) || '' : '';
     if (ref) {
       existingFingerprints.add(
@@ -2172,6 +2211,11 @@ export async function buildMasterBookingExportFile(params: {
     'Origin_Rate',
     'Origin_Amount',
     'Account_Name',
+    'Source_Account',
+    'Destination_Account',
+    'Admin_Fee',
+    'Admin_Fee_Currency',
+    'Admin_Fee_Base_IDR',
     'Method',
     'Termin',
     'Approval_Status',
@@ -2199,6 +2243,11 @@ export async function buildMasterBookingExportFile(params: {
       4500,
       12000,
       sampleAccount,
+      `Bank ${sampleClient}`,
+      sampleAccount,
+      25000,
+      'IDR',
+      25000,
       'Bank Transfer',
       2,
       'APPROVED',
@@ -2206,7 +2255,17 @@ export async function buildMasterBookingExportFile(params: {
       'Contoh history pembayaran baru lintas mata uang',
     ]);
   } else {
+    let totalPayOutAdminFeeIdr = 0;
     for (const p of payments) {
+      if (isPaymentVoidedOrReversal(p)) continue;
+      const isPayIn = String(p.direction || '').toLowerCase() === 'in';
+      const mainAccName = accountById.get(p.accountId) || '';
+      const srcName = p.sourceAccountName || (p.direction === 'out' ? mainAccName : partyById.get(p.partyId) || '');
+      const dstName = p.destinationAccountName || (p.direction === 'in' ? mainAccName : partyById.get(p.partyId) || '');
+      const rowAdminFee = isPayIn ? 0 : Number(p.adminFee || 0);
+      const rowAdminBaseIdr = isPayIn ? 0 : computePaymentAdminFeeBaseIdr(p);
+      const standaloneAdminBase = !isPayIn && isRemittanceAdminFeePayment(p) ? Number(p.baseAmount || 0) : 0;
+      totalPayOutAdminFeeIdr += rowAdminBaseIdr + standaloneAdminBase;
       wsPayments.addRow([
         safeSpreadsheetString(p.number),
         safeSpreadsheetString(p.bookingId ? bookingById.get(p.bookingId) || '' : ''),
@@ -2220,7 +2279,12 @@ export async function buildMasterBookingExportFile(params: {
         p.originCurrency || p.currency,
         Number(p.originRate || p.actualRate || 1),
         Number(p.originAmount || p.amount || 0),
-        safeSpreadsheetString(accountById.get(p.accountId) || ''),
+        safeSpreadsheetString(mainAccName),
+        safeSpreadsheetString(srcName),
+        safeSpreadsheetString(dstName),
+        rowAdminFee,
+        isPayIn ? 'IDR' : p.adminFeeCurrency || 'IDR',
+        rowAdminBaseIdr,
         safeSpreadsheetString(p.method),
         p.termin ?? '',
         p.approvalStatus,
@@ -2228,19 +2292,60 @@ export async function buildMasterBookingExportFile(params: {
         safeSpreadsheetString(p.notes || ''),
       ]);
     }
+    const adminTotalRow = wsPayments.addRow([
+      'TOTAL BIAYA ADMIN (IDR)',
+      '',
+      'out',
+      todayStr,
+      'Rekap Biaya Admin Pay Out',
+      'IDR',
+      totalPayOutAdminFeeIdr,
+      1,
+      totalPayOutAdminFeeIdr,
+      'IDR',
+      1,
+      totalPayOutAdminFeeIdr,
+      '',
+      '',
+      '',
+      totalPayOutAdminFeeIdr,
+      'IDR',
+      totalPayOutAdminFeeIdr,
+      '',
+      '',
+      'SUMMARY',
+      'Total seluruh Biaya Admin transaksi Pay Out (Pay In dihitung penuh tanpa potongan admin)',
+      '',
+    ]);
+    adminTotalRow.font = { bold: true, size: 10 };
   }
   wsPayments.columns.forEach((col, idx) => {
-    col.width = idx === 16 || idx === 17 ? 32 : 18;
+    col.width = idx === 21 || idx === 22 ? 32 : 18;
   });
 
   // Sheet 3: Referensi_Sistem
   const wsRef = wb.addWorksheet('Referensi_Sistem');
   const refHeader = wsRef.addRow(['Kategori', 'Kode', 'Nama_Lengkap', 'Mata_Uang / Info']);
   styleHeader(refHeader);
+  const totalWorkbookAdminFeeIdr =
+    mode === 'template'
+      ? 0
+      : payments.reduce((sum, p) => {
+          if (isPaymentVoidedOrReversal(p) || String(p.direction || '').toLowerCase() !== 'out') return sum;
+          return sum + computePaymentAdminFeeBaseIdr(p) + (isRemittanceAdminFeePayment(p) ? Number(p.baseAmount || 0) : 0);
+        }, 0);
   wsRef.addRow(['ATURAN IMPORT', 'APPEND-ONLY', 'Data booking & payment eksisting TIDAK diubah', 'Hanya baris booking baru & payment baru yang dimasukkan']);
   wsRef.addRow(['ATURAN SPESIFIKASI', 'RINCIAN ITEM', 'Spesifikasi layanan (hotel/kamar/qty/rute/maskapai) dicatat di Rincian_Item_Layanan & kolom spec -> serviceDetails', 'Kolom Description khusus untuk deskripsi order']);
   wsRef.addRow(['ATURAN TENOR', 'REALISASI AKTUAL', 'Skema Tenor & Realisasi Kas mengikuti pembayaran aktual & kurs berlaku', 'Tidak menggunakan persentase wajib bayar']);
   wsRef.addRow(['ATURAN REPORT', 'AUTO-REKONSILIASI', 'Kurs aktual, base IDR, termin, dan pembulatan disesuaikan otomatis', 'Dijamin 0 selisih kas & report akhir cocok']);
+  if (mode !== 'template') {
+    wsRef.addRow([
+      'REKAP BIAYA ADMIN',
+      'TOTAL_ADMIN_FEE_IDR',
+      'Total Biaya Admin Pay Out (IDR)',
+      `IDR ${Math.round(totalWorkbookAdminFeeIdr).toLocaleString('id-ID')}`,
+    ]);
+  }
   for (const p of parties) {
     wsRef.addRow([
       p.kind === 'client' ? 'CLIENT / AGEN' : 'VENDOR',

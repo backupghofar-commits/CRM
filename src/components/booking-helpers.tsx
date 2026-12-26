@@ -6,6 +6,7 @@ import {
   Eye,
   Hotel,
   Layers,
+  LayoutGrid,
   MapPinned,
   Plane,
   Stamp,
@@ -18,10 +19,13 @@ import {
   computeBookingSideProgress,
   extractPaymentTenorFromBooking,
   formatPaymentPct,
+  getServiceDisplayLabel,
+  isOtherService,
   isServiceKey,
   resolveBookingSpecProfile,
   type ServiceDetails,
 } from "@/lib/calc";
+import type { FeeLedgerSummaryLike, JournalEntrySummaryLike } from "@/lib/statement-calc";
 
 export type Booking = {
   id: number;
@@ -35,6 +39,9 @@ export type Booking = {
   vendorCurrency: string;
   sell: string;
   hpp: string;
+  clientContractRate?: string | null;
+  vendorContractRate?: string | null;
+  rateLockedAt?: string | null;
   serviceDetails: string | null;
   invoiceDate: string;
   status: string;
@@ -82,6 +89,23 @@ export type Payment = {
   originAmount?: string | null;
   method: string;
   accountId: number;
+  adminFee?: string | number | null;
+  adminFeeCurrency?: string | null;
+  adminFeeRate?: string | number | null;
+  adminFeeBaseAmount?: string | number | null;
+  adminFeeAllocationAccountId?: number | null;
+  grossAmount?: string | number | null;
+  feeAmount?: string | number | null;
+  netAmount?: string | number | null;
+  feeBearer?: string | null;
+  vendorSettlementModel?: string | null;
+  journalEntryId?: number | null;
+  bankOutflowAmount?: string | number | null;
+  bankOutflowBaseIdr?: string | number | null;
+  sourceAccountId?: number | null;
+  sourceAccountName?: string | null;
+  destinationAccountId?: number | null;
+  destinationAccountName?: string | null;
   termin: number | null;
   approvalStatus: string;
   notes: string | null;
@@ -105,6 +129,16 @@ export type BookingModuleData = {
   bookings: Booking[];
   payments: Payment[];
   accounts?: Account[];
+  remittances?: Array<{
+    id: number;
+    name: string;
+    code: string;
+    status: string;
+    minAdminFee?: string | number | null;
+    adminFeeCurrency?: string | null;
+  }>;
+  feeLedger?: FeeLedgerSummaryLike[];
+  journalEntries?: JournalEntrySummaryLike[];
   settings?: {
     companyProfile?: {
       companyName?: string;
@@ -230,7 +264,16 @@ export function getServiceIcon(service: string) {
     return TrainFront;
   if (s.includes("vehicle") || s.includes("armada") || s.includes("bus"))
     return BusFront;
-  if (s.includes("tour") || s.includes("city")) return MapPinned;
+  if (
+    s.includes("other") ||
+    s.includes("handling") ||
+    s.includes("catering") ||
+    s.includes("al baik") ||
+    s.includes("lounge") ||
+    s.includes("tour") ||
+    s.includes("city")
+  )
+    return LayoutGrid;
   return CalendarDays;
 }
 
@@ -260,11 +303,17 @@ export function getBookingBriefDetail(b: Booking): string {
       : "";
   if (b.service === "LA B2B" || details?.isLaB2B) {
     const pkgName = profile.packageName || "Paket LA B2B";
+    if (details?.laMode === "SUMMARY" || details?.hideComponentBreakdown === true) {
+      const itemCount = details?.laSummaryItems?.length || 0;
+      const itemLabel = itemCount > 0 ? `${itemCount} Item Produk` : profile.quantityPrimary;
+      return `${pkgName} · ${itemLabel}${etaEtdSuffix}`;
+    }
     const compCount = profile.laComponents?.length ? `${profile.laComponents.length} Komponen Terpadu` : "Komponen Terpadu";
     return `${pkgName} · ${compCount} · ${profile.quantityPrimary}${etaEtdSuffix}`;
   }
   if (b.service === "Hotel") {
-    const hotel = profile.hotelName || "Hotel";
+    const isVilla = profile.hotelPropertyType === "Villa";
+    const hotel = profile.hotelName || (isVilla ? "Villa" : "Hotel");
     const city = profile.hotelCity ? ` (${profile.hotelCity})` : "";
     const breakdown = profile.roomBreakdownText ? ` (${profile.roomBreakdownText})` : "";
     return `${hotel}${city} · ${profile.quantityPrimary}${breakdown}${etaEtdSuffix}`;
@@ -282,8 +331,14 @@ export function getBookingBriefDetail(b: Booking): string {
     const label = [profile.airline, profile.route].filter(Boolean).join(" · ") || "Rute Perjalanan";
     return `${label} · ${profile.quantityPrimary}${etaEtdSuffix}`;
   }
-  if (b.service === "LA / City Tour") {
-    return `${profile.packageName || profile.cleanOrderDescription || b.service} · ${profile.quantityPrimary}${etaEtdSuffix}`;
+  if (isOtherService(b.service)) {
+    if (profile.laComponents?.length) {
+      const names = profile.laComponents.map((c) => c.name).filter(Boolean).slice(0, 2).join(", ");
+      const more = profile.laComponents.length > 2 ? ` +${profile.laComponents.length - 2}` : "";
+      const head = profile.packageName || `${profile.laComponents.length} Komponen Other`;
+      return `${head}${names && head !== names ? ` · ${names}${more}` : ""}${etaEtdSuffix}`;
+    }
+    return `${profile.packageName || profile.cleanOrderDescription || "Other"} · ${profile.quantityPrimary}${etaEtdSuffix}`;
   }
   return `${profile.cleanOrderDescription || b.service}${etaEtdSuffix}`;
 }
@@ -392,7 +447,7 @@ export function BookingHoverSummaryTooltip({
                   {booking.reference}
                 </span>
                 <span className="rounded bg-slate-800 px-1.5 py-0.2 text-[9px] font-bold text-slate-300">
-                  {booking.service}
+                  {getServiceDisplayLabel(booking.service)}
                 </span>
               </div>
               <div

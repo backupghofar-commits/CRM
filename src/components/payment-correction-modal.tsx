@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import { apiFetch } from "@/lib/api-auth";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -102,6 +103,14 @@ export default function PaymentCorrectionModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose, submitting]);
+
   const currentBooking = useMemo(
     () => bookings.find((b) => b.id === payment.bookingId) || null,
     [bookings, payment.bookingId]
@@ -166,7 +175,7 @@ export default function PaymentCorrectionModal({
               correctionDate,
             };
 
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -201,20 +210,20 @@ export default function PaymentCorrectionModal({
       }}
     >
       <div
-        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+        className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
         role="dialog"
         aria-modal="true"
         aria-label="Koreksi Aman Payment"
       >
-        <div className="flex items-start justify-between gap-3 border-b border-slate-800 bg-[#0B1F3A] px-5 py-4 text-white">
-          <div>
-            <div className="text-[10px] font-bold uppercase tracking-widest text-amber-400">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#002B8F] bg-gradient-to-r from-[#002B8F] to-[#0D47C9] px-5 py-4 text-white">
+          <div className="min-w-0">
+            <div className="text-[10px] font-bold uppercase tracking-widest text-[#FFB98A]">
               APPEND-ONLY AUDIT CORRECTION
             </div>
             <h2 className="mt-0.5 text-base font-black">
               Koreksi Payment {payment.number}
             </h2>
-            <p className="mt-0.5 text-xs text-slate-300">
+            <p className="mt-0.5 text-xs text-white/80">
               Data historis tetap utuh sebagai audit trail; saldo kas &amp; booking terkoreksi tanpa selisih.
             </p>
           </div>
@@ -222,54 +231,57 @@ export default function PaymentCorrectionModal({
             type="button"
             onClick={onClose}
             disabled={submitting}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="shrink-0 rounded-lg p-1.5 text-white/80 hover:bg-white/15 hover:text-white"
             aria-label="Tutup"
           >
             <X size={18} />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 p-5">
-          {/* Summary of Original Payment */}
-          <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs sm:grid-cols-4">
-            <div>
-              <span className="block text-[10px] font-bold uppercase text-slate-500">
-                Arah &amp; Akun
-              </span>
-              <strong className="text-slate-900">
-                {dir === "in" ? "Pay In" : "Pay Out"} · {accountName(payment.accountId)}
-              </strong>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-5">
+            {/* Summary of Original Payment */}
+            <div className="grid grid-cols-1 gap-x-5 gap-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs sm:grid-cols-2 lg:grid-cols-4">
+              <div className="min-w-0">
+                <span className="block text-[10px] font-bold uppercase text-slate-500">
+                  Arah &amp; Akun
+                </span>
+                <strong className="text-slate-900">
+                  {dir === "in" ? "Pay In" : "Pay Out"} · {accountName(payment.accountId)}
+                </strong>
+              </div>
+              <div className="min-w-0">
+                <span className="block text-[10px] font-bold uppercase text-slate-500">
+                  Nominal &amp; Kurs Awal
+                </span>
+                <strong className="block font-mono tabular-nums whitespace-nowrap text-slate-900">
+                  {fmtMoney(payment.amount, payment.currency)}
+                </strong>
+                <span className="block font-mono tabular-nums text-[10px] text-slate-500">
+                  Kurs Rp {Number(payment.actualRate || 1).toLocaleString("id-ID")} ·{" "}
+                  {fmtMoney(payment.baseAmount, "IDR")}
+                </span>
+              </div>
+              <div className="min-w-0">
+                <span className="block text-[10px] font-bold uppercase text-slate-500">
+                  Booking Saat Ini
+                </span>
+                <strong className="font-mono text-slate-900 break-all">
+                  {currentBooking?.reference || "General"}
+                </strong>
+              </div>
+              <div className="min-w-0">
+                <span className="block text-[10px] font-bold uppercase text-slate-500">
+                  Pihak &amp; Tanggal
+                </span>
+                <strong className="block truncate text-slate-900">
+                  {partyName(payment.partyId)}
+                </strong>
+                <span className="block font-mono tabular-nums text-[10px] text-slate-500">
+                  {payment.transactionDate}
+                </span>
+              </div>
             </div>
-            <div>
-              <span className="block text-[10px] font-bold uppercase text-slate-500">
-                Nominal &amp; Kurs Awal
-              </span>
-              <strong className="font-mono text-slate-900">
-                {fmtMoney(payment.amount, payment.currency)}
-              </strong>
-              <span className="block text-[10px] text-slate-500">
-                Kurs Rp {Number(payment.actualRate || 1).toLocaleString("id-ID")} ·{" "}
-                {fmtMoney(payment.baseAmount, "IDR")}
-              </span>
-            </div>
-            <div>
-              <span className="block text-[10px] font-bold uppercase text-slate-500">
-                Booking Saat Ini
-              </span>
-              <strong className="font-mono text-slate-900">
-                {currentBooking?.reference || "General"}
-              </strong>
-            </div>
-            <div>
-              <span className="block text-[10px] font-bold uppercase text-slate-500">
-                Pihak &amp; Tanggal
-              </span>
-              <strong className="block truncate text-slate-900">
-                {partyName(payment.partyId)}
-              </strong>
-              <span className="text-[10px] text-slate-500">{payment.transactionDate}</span>
-            </div>
-          </div>
 
           {/* Mode Selector */}
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -369,7 +381,7 @@ export default function PaymentCorrectionModal({
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 border-t border-slate-100 pt-5 sm:grid-cols-3">
             <div>
               <label className="mb-1 block text-xs font-bold text-slate-700">
                 Tanggal Jurnal Koreksi
@@ -419,8 +431,9 @@ export default function PaymentCorrectionModal({
               <span>{error}</span>
             </div>
           )}
+          </div>
 
-          <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
             <button
               type="button"
               onClick={onClose}
@@ -431,6 +444,7 @@ export default function PaymentCorrectionModal({
             </button>
             <button
               type="submit"
+              data-enter-approve="true"
               disabled={submitting}
               className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold text-white shadow-xs transition ${
                 mode === "void"

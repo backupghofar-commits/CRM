@@ -1,9 +1,17 @@
 import { db } from "@/db";
 import {
+  accountingAuditLogs,
   accounts,
   appSettings,
+  bankStatementLines,
+  bankStatements,
   bookings,
+  businessLeads,
   documents,
+  feeLedger,
+  fiscalPeriods,
+  fxRates,
+  fxRevaluations,
   hhrAuditLog,
   hhrBookings,
   hhrOcrResults,
@@ -14,16 +22,81 @@ import {
   hhrScanLog,
   hhrSourceDocuments,
   hhrTickets,
+  journalEntries,
+  journalLines,
   parties,
   payments,
   remittances,
   remittanceTransfers,
+  users,
 } from "@/db/schema";
-import { asc, desc, eq, sql } from "drizzle-orm";
+import { asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { DEFAULT_CHARGE_SEAT, DEFAULT_FULL_GROUP, DEFAULT_HPP_VISA_ONLY, DEFAULT_VISA_PRODUCTS, SERVICE_FORMULAS, visaArmadaPerPax, type ServiceDetails, type ServiceKey } from "@/lib/calc";
 import { DEFAULT_DOCUMENT_DESIGN, normalizeDocumentDesign, type DocumentDesignSettings } from "@/lib/invoice";
 import { DEFAULT_HOTEL_MASTER, sanitizeHotelMasterList, type HotelMasterItem } from "@/lib/hotel-master";
+import { addDecimals, compareDecimals, subDecimals, toDbNumeric2, toDbNumeric4 } from "@/lib/decimal-money";
+
+type FinanceDbTx = Parameters<Parameters<typeof db.transaction>[0]>[0] | typeof db;
+
+export const OPENING_BALANCE_EQUITY_CODE = "3100";
+
+/**
+ * Keeps COA 3100 (Opening Balance Equity) equal to the net signed IDR opening
+ * balance of all other accounts so the Trial Balance opening position always
+ * balances (Total Opening Debit === Total Opening Credit).
+ */
+export async function syncOpeningBalanceEquityAccount(tx: FinanceDbTx): Promise<typeof accounts.$inferSelect> {
+  await tx
+    .insert(accounts)
+    .values({
+      code: OPENING_BALANCE_EQUITY_CODE,
+      name: "Saldo Awal Ekuitas / Opening Balance Equity",
+      type: "EQUITY",
+      currency: "IDR",
+      openingBalance: "0.00",
+      isBankAccount: false,
+      isSystemControl: true,
+      nativeOpeningBalance: "0.0000",
+      idrOpeningBalance: "0.00",
+      active: true,
+    })
+    .onConflictDoNothing({ target: accounts.code });
+
+  const allAccounts = await tx.select().from(accounts);
+  let netOpeningDebitIdr = "0.00";
+  for (const acc of allAccounts) {
+    if (acc.code === OPENING_BALANCE_EQUITY_CODE) continue;
+    const baseOpen =
+      Number(acc.idrOpeningBalance) !== 0
+        ? String(acc.idrOpeningBalance)
+        : acc.currency === "IDR"
+          ? String(acc.openingBalance || "0")
+          : "0";
+    if (compareDecimals(baseOpen, "0") === 0) continue;
+    const isDebitNormal = acc.type === "ASSET" || acc.type === "EXPENSE";
+    netOpeningDebitIdr = isDebitNormal
+      ? addDecimals(netOpeningDebitIdr, baseOpen)
+      : subDecimals(netOpeningDebitIdr, baseOpen);
+  }
+
+  const balanced2 = toDbNumeric2(netOpeningDebitIdr);
+  const balanced4 = toDbNumeric4(netOpeningDebitIdr);
+  const [updated] = await tx
+    .update(accounts)
+    .set({
+      type: "EQUITY",
+      currency: "IDR",
+      isSystemControl: true,
+      openingBalance: balanced2,
+      nativeOpeningBalance: balanced4,
+      idrOpeningBalance: balanced2,
+    })
+    .where(eq(accounts.code, OPENING_BALANCE_EQUITY_CODE))
+    .returning();
+
+  return updated;
+}
 
 export const ASIA_SPECIAL_RATE = 4650;
 
@@ -256,13 +329,38 @@ export async function ensureSeed() {
       await db.transaction(async (tx) => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(7301, 1)`);
 
+        const ensureControlAccountsInSeed = async () => {
+          const required = [
+            { code: "1120", name: "Uang Muka Vendor / Vendor Advance", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+            { code: "1130", name: "Remittance Clearing / Dana In-Transit", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+            { code: "3100", name: "Saldo Awal Ekuitas / Opening Balance Equity", type: "EQUITY", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+            { code: "5910", name: "Biaya Admin Bank & Transaksi", type: "EXPENSE", currency: "IDR", openingBalance: "0" },
+            { code: "5920", name: "Adm Remittance", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+          ];
+          const existingRows = await tx
+            .select({ code: accounts.code, openingBalance: accounts.openingBalance, idrOpeningBalance: accounts.idrOpeningBalance })
+            .from(accounts)
+            .where(inArray(accounts.code, required.map((r) => r.code)));
+          const existingCodes = new Set(existingRows.map((r) => r.code));
+          const missing = required.filter((r) => !existingCodes.has(r.code));
+          if (missing.length > 0) {
+            await tx.insert(accounts).values(missing).onConflictDoNothing({ target: accounts.code });
+          }
+          const eqAcc = existingRows.find((r) => r.code === "3100");
+          if (missing.some((r) => r.code === "3100") || (eqAcc && Number(eqAcc.idrOpeningBalance) === 0 && Number(eqAcc.openingBalance) === 0)) {
+            await syncOpeningBalanceEquityAccount(tx);
+          }
+        };
+
         const [initRow] = await tx.select().from(appSettings).where(eq(appSettings.key, "companyInitialized"));
         if (initRow?.value === "true") {
+          await ensureControlAccountsInSeed();
           isSeeded = true;
           return;
         }
         const existing = await tx.select({ count: sql<number>`count(*)` }).from(parties);
         if (Number(existing[0]?.count || 0) > 0) {
+          await ensureControlAccountsInSeed();
           isSeeded = true;
           return;
         }
@@ -341,20 +439,32 @@ export async function ensureSeed() {
           },
         ]).returning();
         const ac = await tx.insert(accounts).values([
-          { code: "1100", name: "Cash", type: "ASSET", currency: "IDR", openingBalance: "12500000" },
-          { code: "1200", name: "Bank IDR", type: "ASSET", currency: "IDR", openingBalance: "185000000" },
-          { code: "1210", name: "Bank SAR", type: "ASSET", currency: "SAR", openingBalance: "32000000" },
-          { code: "1220", name: "Bank USD", type: "ASSET", currency: "USD", openingBalance: "25000000" },
-          { code: "4100", name: "Customer Payment", type: "INCOME", currency: "IDR" },
+          { code: "1100", name: "Cash", type: "ASSET", currency: "IDR", openingBalance: "12500000", isBankAccount: true, isSystemControl: false, nativeOpeningBalance: "12500000", idrOpeningBalance: "12500000" },
+          { code: "1110", name: "Piutang Usaha / AR - Client", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+          { code: "1120", name: "Uang Muka Vendor / Vendor Advance", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+          { code: "1130", name: "Remittance Clearing / Dana In-Transit", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+          { code: "1200", name: "Bank IDR", type: "ASSET", currency: "IDR", openingBalance: "185000000", isBankAccount: true, isSystemControl: false, nativeOpeningBalance: "185000000", idrOpeningBalance: "185000000" },
+          { code: "1210", name: "Bank SAR", type: "ASSET", currency: "SAR", openingBalance: "32000000", isBankAccount: true, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "32000000" },
+          { code: "1220", name: "Bank USD", type: "ASSET", currency: "USD", openingBalance: "25000000", isBankAccount: true, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "25000000" },
+          { code: "4100", name: "Customer Payment", type: "INCOME", currency: "IDR", isSystemControl: true },
           { code: "4200", name: "Other Income", type: "INCOME", currency: "IDR" },
+          { code: "4310", name: "Admin Fee Recovery (Client Authorized)", type: "INCOME", currency: "IDR", isSystemControl: true },
           { code: "5100", name: "Hotel", type: "EXPENSE", currency: "IDR" },
           { code: "5200", name: "Visa", type: "EXPENSE", currency: "IDR" },
           { code: "5300", name: "Ticket", type: "EXPENSE", currency: "IDR" },
           { code: "5400", name: "Vehicle", type: "EXPENSE", currency: "IDR" },
           { code: "5500", name: "LA / City Tour", type: "EXPENSE", currency: "IDR" },
           { code: "5900", name: "Other Expense", type: "EXPENSE", currency: "IDR" },
-          { code: "2100", name: "Vendor Payable", type: "LIABILITY", currency: "IDR" },
-          { code: "2200", name: "Customer Advance", type: "LIABILITY", currency: "IDR" },
+          { code: "5910", name: "Biaya Admin Bank & Transaksi", type: "EXPENSE", currency: "IDR", isSystemControl: true },
+          { code: "5920", name: "Adm Remittance", type: "EXPENSE", currency: "IDR", isSystemControl: true },
+          { code: "2100", name: "Vendor Payable", type: "LIABILITY", currency: "IDR", isSystemControl: true },
+          { code: "2110", name: "Hutang Vendor / AP - Vendor", type: "LIABILITY", currency: "IDR", isSystemControl: true },
+          { code: "2200", name: "Customer Advance", type: "LIABILITY", currency: "IDR", isSystemControl: true },
+          { code: "3100", name: "Saldo Awal Ekuitas / Opening Balance Equity", type: "EQUITY", currency: "IDR", openingBalance: "254500000", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "254500000", idrOpeningBalance: "254500000" },
+          { code: "7110", name: "Realized FX Gain", type: "INCOME", currency: "IDR", isSystemControl: true },
+          { code: "7120", name: "Realized FX Loss", type: "EXPENSE", currency: "IDR", isSystemControl: true },
+          { code: "7210", name: "Unrealized FX Gain", type: "INCOME", currency: "IDR", isSystemControl: true },
+          { code: "7220", name: "Unrealized FX Loss", type: "EXPENSE", currency: "IDR", isSystemControl: true },
         ]).returning();
         const rm = await tx.insert(remittances).values([
           {
@@ -362,14 +472,16 @@ export async function ensureSeed() {
             address: "Jl. Pintu Besar Selatan No. 3", city: "Jakarta", country: "Indonesia",
             picName: "Hendra Wijaya", picRole: "Settlement Officer", picPhone: "+62 812 9900 1122", picEmail: "hendra@asiaremit.com",
             bankName: "Bank Central Asia", bankAccountName: "PT ASIA Remit Nusantara", bankAccountNumber: "8990 1122 334",
-            defaultRate: "4650", feeNote: "Jasa antar cash · kurs spesial",
+            defaultRate: "4650", minAdminFee: "100000", adminFeeCurrency: "IDR", minExchangeAmountSar: "500",
+            feeNote: "Jasa antar cash Riyal · min. SAR 500 · adm min. Rp 100.000",
           },
           {
             name: "Gulf Express Remit", code: "RM-002", status: "Active", email: "support@gulfexpress.sa", phone: "+966 12 555 2211",
             address: "Al Hamra District, Palestine Road", city: "Jeddah", country: "Saudi Arabia",
             picName: "Salem Al-Harbi", picRole: "Cash Delivery Lead", picPhone: "+966 55 123 7788", picEmail: "salem@gulfexpress.sa",
             bankName: "Saudi National Bank", bankAccountName: "Gulf Express Remit Co.", bankAccountNumber: "SA12 2000 0001 1111 2222 3333",
-            defaultRate: "4600", feeNote: "Same-day cash delivery · Makkah & Jeddah",
+            defaultRate: "4600", minAdminFee: "75000", adminFeeCurrency: "IDR", minExchangeAmountSar: "300",
+            feeNote: "Same-day cash delivery · Makkah & Jeddah · adm min. Rp 75.000",
           },
         ]).returning();
         const bs = await tx.insert(bookings).values([
@@ -400,10 +512,22 @@ export async function ensureSeed() {
         const seedUmrohPout = insertedPayments.find((p) => p.number === "POUT-26005");
         const transferRows = [];
         if (seedPout) {
-          transferRows.push({ paymentId: seedPout.id, remittanceId: rm[0].id, status: "SUCCESS", sentDate: daysAgo(4), confirmedDate: daysAgo(3), notes: "Diterima Vendor A · konfirmasi ASIA" });
+          transferRows.push({
+            paymentId: seedPout.id, remittanceId: rm[0].id, status: "SUCCESS", workflowStage: "DELIVERED_TO_VENDOR",
+            requestedSarAmount: "1000", exchangeRate: "4650", adminFeeBaseIdr: "0",
+            vendorId: ps[8].id, vendorName: ps[8].name, vendorBillingAddress: ps[8].billingAddress || ps[8].address,
+            invoiceReference: "INV-BKG-2026-001", deliveryNote: "Pembayaran cash Riyal SAR 1,000 untuk Invoice BKG-2026-001 (Umrah visa group)",
+            sentDate: daysAgo(4), confirmedDate: daysAgo(3), notes: "Diterima Vendor A · konfirmasi ASIA",
+          });
         }
         if (seedUmrohPout) {
-          transferRows.push({ paymentId: seedUmrohPout.id, remittanceId: rm[0].id, status: "SUCCESS", sentDate: daysAgo(5), confirmedDate: daysAgo(4), notes: "Diterima vendor · termin 1 bus & visa" });
+          transferRows.push({
+            paymentId: seedUmrohPout.id, remittanceId: rm[0].id, status: "SUCCESS", workflowStage: "DELIVERED_TO_VENDOR",
+            requestedSarAmount: "2500", exchangeRate: "4650", adminFeeBaseIdr: "0",
+            vendorId: ps[8].id, vendorName: ps[8].name, vendorBillingAddress: ps[8].billingAddress || ps[8].address,
+            invoiceReference: "INV-BKG-UMROH-02", deliveryNote: "Pembayaran cash Riyal SAR 2,500 untuk Invoice BKG-UMROH-02 (Termin 1 bus & visa)",
+            sentDate: daysAgo(5), confirmedDate: daysAgo(4), notes: "Diterima vendor · termin 1 bus & visa",
+          });
         }
         if (transferRows.length) {
           await tx.insert(remittanceTransfers).values(transferRows);
@@ -422,9 +546,10 @@ export async function ensureSeed() {
 
 export async function getWorkspaceData() {
   await ensureSeed();
-  const [settings, allParties, allAccounts, allBookings, allPayments, allRemittances, allTransfers, docSummaries] = await Promise.all([
+  const [settings, allParties, allLeads, allAccounts, allBookings, allPayments, allRemittances, allTransfers, docSummaries, allFeeLedger, allJournalEntries] = await Promise.all([
     getSettings({ assetMode: "url" }),
     db.select().from(parties).orderBy(asc(parties.name)),
+    db.select().from(businessLeads).orderBy(desc(businessLeads.id)),
     db.select().from(accounts).orderBy(asc(accounts.code)),
     db.select().from(bookings).orderBy(desc(bookings.invoiceDate)),
     db.select().from(payments).orderBy(desc(payments.transactionDate), desc(payments.id)),
@@ -436,9 +561,58 @@ export async function getWorkspaceData() {
       documentType: documents.documentType,
       title: documents.title,
       fileName: documents.fileName,
+      isFinalized: documents.isFinalized,
     }).from(documents),
+    db.select({
+      id: feeLedger.id,
+      feeNumber: feeLedger.feeNumber,
+      sourcePaymentId: feeLedger.sourcePaymentId,
+      remittanceId: feeLedger.remittanceId,
+      bookingId: feeLedger.bookingId,
+      feeCategory: feeLedger.feeCategory,
+      feeBearer: feeLedger.feeBearer,
+      currency: feeLedger.currency,
+      amount: feeLedger.amount,
+      fxRate: feeLedger.fxRate,
+      idrAmount: feeLedger.idrAmount,
+      allocationAccountId: feeLedger.allocationAccountId,
+      evidenceRef: feeLedger.evidenceRef,
+      evidenceFileName: feeLedger.evidenceFileName,
+      hasEvidenceFile: sql<boolean>`${feeLedger.evidenceFileData} IS NOT NULL`,
+      clientAuthRef: feeLedger.clientAuthRef,
+      clientAuthorizedByUid: feeLedger.clientAuthorizedByUid,
+      clientAuthorizedAt: feeLedger.clientAuthorizedAt,
+      clientInvoiceDocumentId: feeLedger.clientInvoiceDocumentId,
+      clientInvoiceLineId: feeLedger.clientInvoiceLineId,
+      journalEntryId: feeLedger.journalEntryId,
+      status: feeLedger.status,
+      idempotencyKey: feeLedger.idempotencyKey,
+      notes: feeLedger.notes,
+      createdAt: feeLedger.createdAt,
+    }).from(feeLedger).orderBy(desc(feeLedger.id)),
+    db.select({
+      id: journalEntries.id,
+      journalNumber: journalEntries.journalNumber,
+      entryDate: journalEntries.entryDate,
+      sourceType: journalEntries.sourceType,
+      sourceId: journalEntries.sourceId,
+      description: journalEntries.description,
+      status: journalEntries.status,
+    }).from(journalEntries).orderBy(desc(journalEntries.id)),
   ]);
-  return { parties: allParties, accounts: allAccounts, bookings: allBookings, remittances: allRemittances, transfers: allTransfers, settings, documentSummaries: docSummaries, payments: allPayments.map(({ attachmentData, ...p }) => p) };
+  return {
+    parties: allParties,
+    leads: allLeads,
+    accounts: allAccounts,
+    bookings: allBookings,
+    remittances: allRemittances,
+    transfers: allTransfers,
+    settings,
+    documentSummaries: docSummaries,
+    feeLedger: allFeeLedger,
+    journalEntries: allJournalEntries,
+    payments: allPayments.map(({ attachmentData, ...p }) => p),
+  };
 }
 
 export async function getAttachment(id: number) {
@@ -508,10 +682,16 @@ export async function setAsNewCompany(options: NewCompanyOptions) {
       .values({ key: "companyInitialized", value: "true" })
       .onConflictDoUpdate({ target: appSettings.key, set: { value: "true" } });
 
-    // 2. Clear transactional invoices & payments if selected (default true)
+    // 2. Clear transactional invoices, payments & Phase 2 accounting ledger if selected (default true)
     const shouldClearTransactions =
       options.clearTransactions !== false && options.clearBookingsAndInvoices !== false;
     if (shouldClearTransactions) {
+      await tx.delete(bankStatementLines);
+      await tx.delete(bankStatements);
+      await tx.delete(feeLedger);
+      await tx.delete(fxRevaluations);
+      await tx.delete(journalLines);
+      await tx.delete(journalEntries);
       await tx.delete(remittanceTransfers);
       await tx.delete(payments);
       await tx.delete(documents);
@@ -534,9 +714,10 @@ export async function setAsNewCompany(options: NewCompanyOptions) {
       await tx.delete(hhrBookings);
     }
 
-    // 4. Clear CRM Partners if selected
+    // 4. Clear CRM Partners & Leads if selected
     const shouldClearParties = Boolean(options.clearCrmPartners || options.clearParties);
     if (shouldClearParties) {
+      await tx.delete(businessLeads);
       await tx.delete(remittances);
       await tx.delete(parties);
     }
@@ -547,22 +728,34 @@ export async function setAsNewCompany(options: NewCompanyOptions) {
     if (shouldResetAccounts && shouldClearTransactions) {
       await tx.delete(accounts);
       const standardAccounts = [
-        { code: "1100", name: "Kas Utama", type: "ASSET", currency: "IDR", openingBalance: "0" },
-        { code: "1200", name: "Bank Operasional IDR", type: "ASSET", currency: "IDR", openingBalance: "0" },
-        { code: "1210", name: "Bank Operasional SAR", type: "ASSET", currency: "SAR", openingBalance: "0" },
-        { code: "1220", name: "Bank USD", type: "ASSET", currency: "USD", openingBalance: "0" },
-        { code: "1300", name: "Piutang Usaha (AR)", type: "ASSET", currency: "IDR", openingBalance: "0" },
-        { code: "2100", name: "Hutang Vendor / Supplier (AP)", type: "LIABILITY", currency: "SAR", openingBalance: "0" },
-        { code: "2200", name: "Uang Muka Pelanggan / Deposit", type: "LIABILITY", currency: "IDR", openingBalance: "0" },
-        { code: "4100", name: "Pendapatan Paket Umrah & Tour", type: "INCOME", currency: "IDR", openingBalance: "0" },
-        { code: "4200", name: "Pendapatan Tiket & Visa", type: "INCOME", currency: "SAR", openingBalance: "0" },
-        { code: "4300", name: "Pendapatan Operasional Lain", type: "INCOME", currency: "IDR", openingBalance: "0" },
-        { code: "5100", name: "Biaya Hotel", type: "EXPENSE", currency: "SAR", openingBalance: "0" },
-        { code: "5200", name: "Biaya Visa", type: "EXPENSE", currency: "SAR", openingBalance: "0" },
-        { code: "5300", name: "Biaya Tiket Kereta & Pesawat", type: "EXPENSE", currency: "SAR", openingBalance: "0" },
-        { code: "5400", name: "Biaya Transportasi & Bus", type: "EXPENSE", currency: "SAR", openingBalance: "0" },
-        { code: "5500", name: "Biaya Land Arrangement (LA) & City Tour", type: "EXPENSE", currency: "SAR", openingBalance: "0" },
-        { code: "5900", name: "Biaya Umum & Administrasi", type: "EXPENSE", currency: "IDR", openingBalance: "0" },
+        { code: "1100", name: "Kas Utama", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: true, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "1110", name: "Piutang Usaha / AR - Client", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "1120", name: "Uang Muka Vendor / Vendor Advance", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "1130", name: "Remittance Clearing / Dana In-Transit", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "1200", name: "Bank Operasional IDR", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: true, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "1210", name: "Bank Operasional SAR", type: "ASSET", currency: "SAR", openingBalance: "0", isBankAccount: true, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "1220", name: "Bank USD", type: "ASSET", currency: "USD", openingBalance: "0", isBankAccount: true, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "1300", name: "Piutang Usaha Lainnya", type: "ASSET", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "2100", name: "Hutang Vendor / Supplier (Legacy)", type: "LIABILITY", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "2110", name: "Hutang Vendor / AP - Vendor", type: "LIABILITY", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "2200", name: "Uang Muka Pelanggan / Deposit", type: "LIABILITY", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "3100", name: "Saldo Awal Ekuitas / Opening Balance Equity", type: "EQUITY", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "4100", name: "Pendapatan Paket Umrah & Tour", type: "INCOME", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "4200", name: "Pendapatan Tiket & Visa", type: "INCOME", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "4300", name: "Pendapatan Operasional Lain", type: "INCOME", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "4310", name: "Admin Fee Recovery (Client Authorized)", type: "INCOME", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "5100", name: "Biaya Hotel (COGS)", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "5200", name: "Biaya Visa (COGS)", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "5300", name: "Biaya Tiket Kereta & Pesawat (COGS)", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "5400", name: "Biaya Transportasi & Bus (COGS)", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "5500", name: "Biaya Land Arrangement (LA) & City Tour", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "5900", name: "Biaya Umum & Administrasi", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: false, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "5910", name: "Biaya Admin Bank & Transaksi", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "5920", name: "Adm Remittance", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "7110", name: "Realized FX Gain", type: "INCOME", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "7120", name: "Realized FX Loss", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "7210", name: "Unrealized FX Gain", type: "INCOME", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
+        { code: "7220", name: "Unrealized FX Loss", type: "EXPENSE", currency: "IDR", openingBalance: "0", isBankAccount: false, isSystemControl: true, nativeOpeningBalance: "0", idrOpeningBalance: "0" },
       ];
       await tx.insert(accounts).values(standardAccounts);
     }
@@ -581,12 +774,13 @@ export async function setAsNewCompany(options: NewCompanyOptions) {
       ]).onConflictDoUpdate({ target: appSettings.key, set: { value: sql`EXCLUDED.value` } });
     }
 
-    // 7. Record audit log inside the atomic transaction
-    await tx.insert(hhrAuditLog).values({
-      event: "NEW_COMPANY_INITIALIZED",
-      actor: options.actor || "Administrator",
-      result: "SUCCESS",
-      detail: `Setup Perusahaan Baru: "${companyName}". Sistem siap digunakan dari awal.`,
+    // 7. Record financial audit log (dedicated accounting_audit_logs table)
+    await tx.insert(accountingAuditLogs).values({
+      entityType: "COMPANY",
+      entityId: null,
+      action: "NEW_COMPANY_INITIALIZED",
+      actorEmail: options.actor || "Administrator",
+      reason: `Setup Perusahaan Baru: "${companyName}". Sistem siap digunakan dari awal.`,
     });
   });
 
@@ -606,7 +800,9 @@ export async function setAsNewCompany(options: NewCompanyOptions) {
  */
 export async function getCompanyFullBackup() {
   const [
+    usrs,
     pts,
+    leadsList,
     accs,
     bks,
     pyms,
@@ -614,6 +810,15 @@ export async function getCompanyFullBackup() {
     rmts,
     rmtTrans,
     stgs,
+    fxList,
+    periodsList,
+    jEntries,
+    jLines,
+    feesList,
+    revalsList,
+    bankStmts,
+    bankStmtLines,
+    accAudits,
     hhrBks,
     hhrPaxs,
     hhrTks,
@@ -625,7 +830,19 @@ export async function getCompanyFullBackup() {
     hhrScans,
     hhrAudits,
   ] = await Promise.all([
+    db
+      .select({
+        id: users.id,
+        uid: users.uid,
+        email: users.email,
+        displayName: users.displayName,
+        role: users.role,
+        active: users.active,
+        createdAt: users.createdAt,
+      })
+      .from(users),
     db.select().from(parties),
+    db.select().from(businessLeads),
     db.select().from(accounts),
     db.select().from(bookings),
     db.select().from(payments),
@@ -633,6 +850,15 @@ export async function getCompanyFullBackup() {
     db.select().from(remittances),
     db.select().from(remittanceTransfers),
     db.select().from(appSettings),
+    db.select().from(fxRates),
+    db.select().from(fiscalPeriods),
+    db.select().from(journalEntries),
+    db.select().from(journalLines),
+    db.select().from(feeLedger),
+    db.select().from(fxRevaluations),
+    db.select().from(bankStatements),
+    db.select().from(bankStatementLines),
+    db.select().from(accountingAuditLogs),
     db.select().from(hhrBookings),
     db.select().from(hhrPassengers),
     db.select().from(hhrTickets),
@@ -645,9 +871,11 @@ export async function getCompanyFullBackup() {
     db.select().from(hhrAuditLog),
   ]);
   return {
-    backupVersion: 2,
+    backupVersion: 4,
     timestamp: new Date().toISOString(),
+    users: usrs,
     parties: pts,
+    leads: leadsList,
     accounts: accs,
     bookings: bks,
     payments: pyms,
@@ -655,6 +883,15 @@ export async function getCompanyFullBackup() {
     remittances: rmts,
     remittanceTransfers: rmtTrans,
     settings: stgs,
+    fxRates: fxList,
+    fiscalPeriods: periodsList,
+    journalEntries: jEntries,
+    journalLines: jLines,
+    feeLedger: feesList,
+    fxRevaluations: revalsList,
+    bankStatements: bankStmts,
+    bankStatementLines: bankStmtLines,
+    accountingAuditLogs: accAudits,
     hhrBookings: hhrBks,
     hhrPassengers: hhrPaxs,
     hhrTickets: hhrTks,

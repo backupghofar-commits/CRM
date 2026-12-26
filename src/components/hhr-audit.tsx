@@ -1,5 +1,6 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertCircle, Filter, Loader2, RefreshCw, Search } from "lucide-react";
 import type { AuditEntry, AuditListResponse, HhrAuditEvent } from "@/lib/hhr-audit";
@@ -46,7 +47,7 @@ const EVENT_LABEL: Record<HhrAuditEvent, string> = {
   ARCHIVE: "Diarsipkan", UNARCHIVE: "Dipulihkan", DELETE: "Dihapus",
 };
 
-const inputClass = "w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] text-slate-700 outline-none focus:border-[#F97316]";
+const inputClass = "w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] text-slate-700 outline-none focus:border-[#FF5A00]";
 const labelClass = "mb-1 block text-[9px] font-bold uppercase tracking-wide text-slate-500";
 
 function Select({ label, value, options, onChange, allLabel }: { label: string; value: string; options: string[]; onChange: (v: string) => void; allLabel: string }) {
@@ -85,7 +86,7 @@ export function HhrAuditPage({ initialData }: { initialData?: AuditListResponse 
       if (filters.gate) params.set("gate", filters.gate);
       if (filters.operator) params.set("operator", filters.operator);
       if (filters.event) params.set("event", filters.event);
-      const response = await fetch(`/api/hhr/audit?${params.toString()}`, { cache: "no-store" });
+      const response = await apiFetch(`/api/hhr/audit?${params.toString()}`, { cache: "no-store" });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || !body.entries) throw new Error(body.error || "Gagal memuat riwayat audit.");
       setData(body as AuditListResponse);
@@ -111,10 +112,10 @@ export function HhrAuditPage({ initialData }: { initialData?: AuditListResponse 
     <div className="space-y-4">
       <section className="rounded-lg border border-slate-200 bg-white p-4">
         <div className="mb-3 flex items-center gap-2 border-b border-slate-100 pb-2">
-          <Filter size={13} className="text-[#F97316]" />
-          <div className="text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#0B1F3A]">Filter</div>
-          {activeFilters > 0 && <span className="rounded bg-[#FFF7ED] px-1.5 py-0.5 text-[9px] font-bold text-[#EA580C]">{activeFilters} aktif</span>}
-          <button type="button" onClick={() => { setFilters({ from: "", to: "", booking: "", passenger: "", ticket: "", result: "", gate: "", operator: "", event: "", q: "" }); setPage(1); }} className="ml-auto text-[10px] font-bold text-[#EA580C] hover:underline">Reset</button>
+          <Filter size={13} className="text-[#FF5A00]" />
+          <div className="text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#002B8F]">Filter</div>
+          {activeFilters > 0 && <span className="rounded bg-[#FFF2EA] px-1.5 py-0.5 text-[9px] font-bold text-[#E04E00]">{activeFilters} aktif</span>}
+          <button type="button" onClick={() => { setFilters({ from: "", to: "", booking: "", passenger: "", ticket: "", result: "", gate: "", operator: "", event: "", q: "" }); setPage(1); }} className="ml-auto text-[10px] font-bold text-[#E04E00] hover:underline">Reset</button>
         </div>
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           <label className="block"><span className={labelClass}>Date from</span><input type="date" className={inputClass} value={filters.from} onChange={(e) => set("from")(e.target.value)} /></label>
@@ -166,9 +167,9 @@ export function HhrAuditPage({ initialData }: { initialData?: AuditListResponse 
             <button type="button" disabled={page >= pageCount} onClick={() => setPage((p) => p + 1)} className="rounded border border-slate-300 px-2 py-1 font-bold text-slate-600 disabled:opacity-40">Next</button>
           </div>
         </div>
-        <div className="table-wrap overflow-x-visible">
-          <table className="w-full border-collapse">
-            <thead><tr>{["Time", "Event", "Result", "Booking", "Passenger", "Ticket", "Gate", "Operator", "Detail", "Source"].map((h) => <th key={h} className="px-2 py-2 text-left text-[9px] font-bold uppercase tracking-wide text-slate-400">{h}</th>)}</tr></thead>
+        <div className="table-wrap overflow-x-auto">
+          <table className="w-full min-w-[820px] border-collapse">
+            <thead><tr>{["Time", "Event", "Result", "Booking", "Passenger", "Ticket", "Gate", "Operator", "Detail", "Source"].map((h) => <th key={h} className="whitespace-nowrap px-2 py-2 text-left text-[9px] font-bold uppercase tracking-wide text-slate-400">{h}</th>)}</tr></thead>
             <tbody>
               {loading && !data ? <tr><td colSpan={10} className="px-2 py-10 text-center text-[11px] text-slate-400">Memuat riwayat…</td></tr>
                 : shown.length ? shown.map((e) => <Row key={e.id} entry={e} />)

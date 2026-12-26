@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { HhrReconcilePanel } from "@/components/hhr-reconcile-panel";
+import { HhrQrImage } from "@/components/hhr-qr-image";
+import { apiFetch, getApiBearerToken } from "@/lib/api-auth";
 import { AlertCircle, Calculator, Check, CheckCircle2, Edit3, FileSearch, FileText, Image as ImageIcon, Loader2, Plus, QrCode, RefreshCw, Save, ScanLine, ShieldCheck, Sparkles, Trash2, UploadCloud, X } from "lucide-react";
 
 type QrAssetView = {
@@ -77,7 +79,7 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_FILES = 10;
 
 const formatBytes = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
-const inputClass = "w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[12px] text-slate-800 outline-none transition focus:border-[#F97316] focus:ring-2 focus:ring-[#F97316]/15";
+const inputClass = "w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[12px] text-slate-800 outline-none transition focus:border-[#FF5A00] focus:ring-2 focus:ring-[#FF5A00]/15";
 
 /** Page count without extra dependencies: images are 1 page, PDFs are counted from page objects. */
 async function inspectFile(file: File): Promise<{ pages: number; previewUrl: string | null }> {
@@ -124,8 +126,16 @@ function QrResult({ qr, onRetry, disabled }: { qr: QrState; onRetry: () => void;
           {decoded.map((asset) => (
             <li key={asset.id} className="flex gap-3 rounded-md border border-slate-200 bg-white p-2">
               {asset.imageUrl ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={asset.imageUrl} alt={`QR asli halaman ${asset.page}`} className="h-20 w-20 shrink-0 rounded border border-slate-200 bg-white object-contain" style={{ imageRendering: "pixelated" }} />
+                <HhrQrImage
+                  src={asset.imageUrl}
+                  hd
+                  dataQrAsset={asset.id}
+                  alt={`QR asli halaman ${asset.page}`}
+                  width={80}
+                  height={80}
+                  className="h-20 w-20 shrink-0 rounded border border-slate-200 bg-white p-1"
+                  fallback={<div className="grid h-20 w-20 shrink-0 place-items-center rounded border border-slate-200 bg-slate-50 text-[9px] text-slate-400">gagal muat</div>}
+                />
               ) : null}
               <div className="min-w-0 flex-1 text-[10px]">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-500">
@@ -217,8 +227,8 @@ function OcrManualEditor({
   return (
     <form onSubmit={submit} className="mt-3 rounded-lg border border-slate-200 bg-white p-3 shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
-        <div className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#0B1F3A]">
-          <Edit3 size={13} className="text-[#F97316]" />
+        <div className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#002B8F]">
+          <Edit3 size={13} className="text-[#FF5A00]" />
           <span>Input Manual &amp; Koreksi Field OCR — Halaman {page.page}</span>
         </div>
         <button
@@ -256,7 +266,7 @@ function OcrManualEditor({
                     value={form[key] || ""}
                     onChange={(e) => updateField(key, e.target.value)}
                     placeholder={placeholder}
-                    className={`mt-0.5 w-full rounded border px-2 py-1 text-[11px] outline-none transition focus:border-[#F97316] ${
+                    className={`mt-0.5 w-full rounded border px-2 py-1 text-[11px] outline-none transition focus:border-[#FF5A00] ${
                       isEmpty ? "border-amber-300 bg-amber-50/30" : "border-slate-300 bg-white"
                     }`}
                   />
@@ -291,7 +301,7 @@ function OcrManualEditor({
                     value={form[key] || ""}
                     onChange={(e) => updateField(key, e.target.value)}
                     placeholder={placeholder}
-                    className={`mt-0.5 w-full rounded border px-2 py-1 text-[11px] outline-none transition focus:border-[#F97316] ${
+                    className={`mt-0.5 w-full rounded border px-2 py-1 text-[11px] outline-none transition focus:border-[#FF5A00] ${
                       isEmpty ? "border-amber-300 bg-amber-50/30" : "border-slate-300 bg-white"
                     }`}
                   />
@@ -326,7 +336,7 @@ function OcrManualEditor({
                     value={form[key] || ""}
                     onChange={(e) => updateField(key, e.target.value)}
                     placeholder={placeholder}
-                    className={`mt-0.5 w-full rounded border px-2 py-1 text-[11px] outline-none transition focus:border-[#F97316] ${
+                    className={`mt-0.5 w-full rounded border px-2 py-1 text-[11px] outline-none transition focus:border-[#FF5A00] ${
                       isEmpty ? "border-amber-300 bg-amber-50/30" : "border-slate-300 bg-white"
                     }`}
                   />
@@ -337,15 +347,15 @@ function OcrManualEditor({
         </div>
 
         {/* Kolom 4: Tarif & Harga Voucher (Editable) */}
-        <div className="rounded-md border border-[#FED7AA] bg-[#FFF7ED]/70 p-2.5">
-          <div className="flex items-center justify-between border-b border-[#FED7AA] pb-1 mb-2">
-            <span className="text-[10px] font-black uppercase tracking-wider text-[#0B1F3A]">
+        <div className="rounded-md border border-[#FFB98A] bg-[#FFF2EA]/70 p-2.5">
+          <div className="flex items-center justify-between border-b border-[#FFB98A] pb-1 mb-2">
+            <span className="text-[10px] font-black uppercase tracking-wider text-[#002B8F]">
               4. Harga Voucher
             </span>
             <button
               type="button"
               onClick={applyVat15}
-              className="inline-flex items-center gap-1 rounded bg-[#0B1F3A] px-1.5 py-0.5 text-[8.5px] font-bold text-white hover:bg-[#142D4C]"
+              className="inline-flex items-center gap-1 rounded bg-[#002B8F] px-1.5 py-0.5 text-[8.5px] font-bold text-white hover:bg-[#0D47C9]"
               title="Hitung otomatis 15% VAT dari harga"
             >
               <Calculator size={10} /> Auto 15% VAT
@@ -357,7 +367,7 @@ function OcrManualEditor({
               <select
                 value={form.currency || "SAR"}
                 onChange={(e) => updateField("currency", e.target.value)}
-                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] outline-none focus:border-[#F97316]"
+                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] outline-none focus:border-[#FF5A00]"
               >
                 <option value="SAR">SAR (Saudi Riyal)</option>
                 <option value="IDR">IDR (Rupiah)</option>
@@ -374,7 +384,7 @@ function OcrManualEditor({
                 value={form.price || ""}
                 onChange={(e) => handlePriceChange(e.target.value)}
                 placeholder="162.00"
-                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-[#F97316]"
+                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-[#FF5A00]"
               />
             </div>
             <div>
@@ -387,11 +397,11 @@ function OcrManualEditor({
                 value={form.vat || ""}
                 onChange={(e) => updateField("vat", e.target.value)}
                 placeholder="24.30"
-                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-[#F97316]"
+                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-[#FF5A00]"
               />
             </div>
             <div>
-              <label className="flex items-center justify-between text-[9px] font-bold uppercase text-[#0B1F3A]">
+              <label className="flex items-center justify-between text-[9px] font-bold uppercase text-[#002B8F]">
                 <span>Total Fare (Total)</span>
                 {!form.total && <span className="text-[8px] font-extrabold text-amber-600 bg-amber-50 px-1 rounded">Kosong</span>}
               </label>
@@ -400,7 +410,7 @@ function OcrManualEditor({
                 value={form.total || ""}
                 onChange={(e) => updateField("total", e.target.value)}
                 placeholder="186.30"
-                className="mt-0.5 w-full rounded border-2 border-[#0B1F3A] bg-white px-2 py-1 font-mono text-[12px] font-black text-[#0B1F3A] outline-none focus:border-[#F97316]"
+                className="mt-0.5 w-full rounded border-2 border-[#002B8F] bg-white px-2 py-1 font-mono text-[12px] font-black text-[#002B8F] outline-none focus:border-[#FF5A00]"
               />
             </div>
           </div>
@@ -425,7 +435,7 @@ function OcrManualEditor({
         <button
           type="submit"
           disabled={saving}
-          className="inline-flex items-center gap-1.5 rounded-md bg-[#F97316] px-3.5 py-1.5 text-[11px] font-extrabold text-white transition hover:bg-[#EA580C] disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5A00] px-3.5 py-1.5 text-[11px] font-extrabold text-white transition hover:bg-[#E04E00] disabled:opacity-50"
         >
           {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
           Simpan Input Manual
@@ -495,7 +505,7 @@ function OcrResult({
                   <button
                     type="button"
                     onClick={() => setEditingPageId(isEditing ? null : page.id)}
-                    className="ml-auto inline-flex items-center gap-1 rounded border border-[#FED7AA] bg-[#FFF7ED] px-2 py-0.5 text-[9.5px] font-extrabold text-[#EA580C] transition hover:bg-[#F97316] hover:text-white"
+                    className="ml-auto inline-flex items-center gap-1 rounded border border-[#FFB98A] bg-[#FFF2EA] px-2 py-0.5 text-[9.5px] font-extrabold text-[#E04E00] transition hover:bg-[#FF5A00] hover:text-white"
                   >
                     <Edit3 size={10} />
                     {isEditing ? "Tutup Editor" : missingCount > 0 ? `Input Manual (${missingCount} field kosong)` : "Edit / Input Manual"}
@@ -632,7 +642,7 @@ export function HhrImportPage({ onToast }: { onToast: (message: string) => void 
   const extractQr = useCallback(async (itemId: string, documentId: number): Promise<Extraction | null> => {
     patch(itemId, { qr: { state: "running" } });
     try {
-      const response = await fetch("/api/hhr/qr/extract", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceDocumentId: documentId }) });
+      const response = await apiFetch("/api/hhr/qr/extract", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceDocumentId: documentId }) });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || !body.extraction) throw new Error(body.error || "Ekstraksi QR gagal.");
       patch(itemId, { qr: { state: "done", extraction: body.extraction as Extraction } });
@@ -649,7 +659,7 @@ export function HhrImportPage({ onToast }: { onToast: (message: string) => void 
     try {
       let latest: OcrExtraction | null = null;
       for (let round = 0; round < 12; round += 1) {
-        const response = await fetch("/api/hhr/ocr/extract", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceDocumentId: documentId }) });
+        const response = await apiFetch("/api/hhr/ocr/extract", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceDocumentId: documentId }) });
         const body = await response.json().catch(() => ({}));
         if (!response.ok || !body.extraction) throw new Error(body.error || "Ekstraksi OCR gagal.");
         latest = body.extraction as OcrExtraction;
@@ -666,7 +676,7 @@ export function HhrImportPage({ onToast }: { onToast: (message: string) => void 
 
   const handleSaveOcrManualFields = useCallback(
     async (fileItemId: string, pageId: number, fields: Record<string, string | number>) => {
-      const response = await fetch(`/api/hhr/ocr/page/${pageId}/manual`, {
+      const response = await apiFetch(`/api/hhr/ocr/page/${pageId}/manual`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ fields, actor: "Operator" }),
@@ -709,10 +719,14 @@ export function HhrImportPage({ onToast }: { onToast: (message: string) => void 
       files: await Promise.all(jobsSource.map(async (item) => ({ fileName: item.file.name, fileData: await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(new Error(`Gagal membaca ${item.file.name}`)); reader.readAsDataURL(item.file); }) }))),
     };
     try {
+      const bearerToken = await getApiBearerToken();
       const outcome = await new Promise<ImportResult>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open("POST", "/api/hhr/import");
         xhr.setRequestHeader("Content-Type", "application/json");
+        if (bearerToken) {
+          xhr.setRequestHeader("Authorization", `Bearer ${bearerToken}`);
+        }
         xhr.upload.onprogress = (event) => { if (!event.lengthComputable) return; const percent = Math.round((event.loaded / event.total) * 100); setQueue((current) => current.map((item) => ({ ...item, progress: percent, status: item.status === "error" ? "error" : "uploading" }))); };
         xhr.onload = () => {
           let parsed: { error?: string } & Partial<ImportResult> = {};
@@ -767,7 +781,7 @@ export function HhrImportPage({ onToast }: { onToast: (message: string) => void 
   return (
     <div className="space-y-4">
       <div className="rounded-lg border border-slate-200 bg-white p-4">
-        <div className="mb-3 border-b border-slate-100 pb-2 text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#0B1F3A]">Grup Booking</div>
+        <div className="mb-3 border-b border-slate-100 pb-2 text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#002B8F]">Grup Booking</div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-slate-500">Booking code (opsional)</span>
@@ -790,10 +804,10 @@ export function HhrImportPage({ onToast }: { onToast: (message: string) => void 
         role="button"
         tabIndex={0}
         onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); inputRef.current?.click(); } }}
-        className={`cursor-pointer rounded-lg border-2 border-dashed p-8 text-center transition ${dragging ? "border-[#F97316] bg-[#FFF7ED]" : "border-slate-300 bg-white hover:border-[#F97316]/60"} ${busy ? "pointer-events-none opacity-70" : ""}`}
+        className={`cursor-pointer rounded-lg border-2 border-dashed p-8 text-center transition ${dragging ? "border-[#FF5A00] bg-[#FFF2EA]" : "border-slate-300 bg-white hover:border-[#FF5A00]/60"} ${busy ? "pointer-events-none opacity-70" : ""}`}
       >
         <input ref={inputRef} type="file" multiple accept={ACCEPT} className="hidden" onChange={onPick} />
-        <div className="mx-auto mb-3 grid h-11 w-11 place-items-center rounded-full bg-[#FFF7ED] text-[#F97316]"><UploadCloud size={20} /></div>
+        <div className="mx-auto mb-3 grid h-11 w-11 place-items-center rounded-full bg-[#FFF2EA] text-[#FF5A00]"><UploadCloud size={20} /></div>
         <p className="text-[13px] font-bold text-slate-700">Tarik & lepas file tiket di sini</p>
         <p className="mt-1 text-[11px] text-slate-500">atau klik untuk memilih file dari perangkat · PDF / JPG / JPEG / PNG</p>
       </div>
@@ -810,7 +824,7 @@ export function HhrImportPage({ onToast }: { onToast: (message: string) => void 
             <div className="text-[12px] font-bold text-slate-700">Antrian import <span className="ml-1 font-normal text-slate-400">{queue.length} file · {totalPages} halaman</span></div>
             <div className="flex gap-2">
               <button type="button" onClick={reset} disabled={busy} className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"><RefreshCw size={13} /> Reset</button>
-              <button type="button" onClick={() => void startImport()} disabled={busy || phase === "done"} className="inline-flex items-center gap-1.5 rounded-md bg-[#F97316] px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-[#EA580C] disabled:opacity-60">
+              <button type="button" onClick={() => void startImport()} disabled={busy || phase === "done"} className="inline-flex items-center gap-1.5 rounded-md bg-[#FF5A00] px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-[#E04E00] disabled:opacity-60">
                 {busy ? <Loader2 size={13} className="animate-spin" /> : <UploadCloud size={13} />}
                 {phase === "uploading" ? "Mengunggah…" : phase === "processing" ? "Memproses…" : phase === "extracting" ? "Membaca QR…" : phase === "ocr" ? "Membaca teks (OCR)…" : "Import Ticket"}
               </button>
@@ -833,7 +847,7 @@ export function HhrImportPage({ onToast }: { onToast: (message: string) => void 
                     </div>
                     {item.status === "uploading" && (
                       <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-                        <div className="h-full rounded-full bg-[#F97316] transition-all" style={{ width: `${item.progress}%` }} />
+                        <div className="h-full rounded-full bg-[#FF5A00] transition-all" style={{ width: `${item.progress}%` }} />
                       </div>
                     )}
                     {item.status === "done" && <div className="mt-1 flex items-center gap-1 text-[10px] font-bold text-emerald-600"><CheckCircle2 size={12} /> Tersimpan</div>}

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import { apiFetch } from "@/lib/api-auth";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Ban,
@@ -77,6 +78,14 @@ export default function BookingCorrectionModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose, submitting]);
+
   const clients = useMemo(() => parties.filter((p) => p.kind === "client"), [parties]);
   const vendors = useMemo(() => parties.filter((p) => p.kind === "vendor"), [parties]);
 
@@ -116,7 +125,7 @@ export default function BookingCorrectionModal({
               },
             };
 
-      const res = await fetch(`/api/bookings/${booking.id}/correction`, {
+      const res = await apiFetch(`/api/bookings/${booking.id}/correction`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -151,20 +160,20 @@ export default function BookingCorrectionModal({
       }}
     >
       <div
-        className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl"
+        className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
         role="dialog"
         aria-modal="true"
         aria-label="Koreksi atau Pembatalan Aman Booking"
       >
-        <div className="flex items-start justify-between gap-3 border-b border-slate-800 bg-[#0B1F3A] px-5 py-4 text-white">
-          <div>
-            <div className="text-[10px] font-bold uppercase tracking-widest text-amber-400">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#002B8F] bg-gradient-to-r from-[#002B8F] to-[#0D47C9] px-5 py-4 text-white">
+          <div className="min-w-0">
+            <div className="text-[10px] font-bold uppercase tracking-widest text-[#FFB98A]">
               SAFE BOOKING CORRECTION
             </div>
             <h2 className="mt-0.5 text-base font-black">
               Koreksi / Batalkan Booking {booking.reference}
             </h2>
-            <p className="mt-0.5 text-xs text-slate-300">
+            <p className="mt-0.5 text-xs text-white/80">
               Pertahankan data booking lama sebagai arsip audit tanpa merusak mutasi kas yang sudah berjalan.
             </p>
           </div>
@@ -172,15 +181,16 @@ export default function BookingCorrectionModal({
             type="button"
             onClick={onClose}
             disabled={submitting}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="shrink-0 rounded-lg p-1.5 text-white/80 hover:bg-white/15 hover:text-white"
             aria-label="Tutup"
           >
             <X size={18} />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 p-5">
-          {/* Active payment status banner */}
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-5">
+            {/* Active payment status banner */}
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -266,11 +276,12 @@ export default function BookingCorrectionModal({
           </div>
 
           {mode === "replace" ? (
-            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+            <div className="space-y-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4">
               <div className="text-xs font-extrabold text-slate-800">
                 Data Booking Pengganti (Nilai Benar)
               </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-bold text-slate-700">
                     Reference Baru
@@ -295,6 +306,21 @@ export default function BookingCorrectionModal({
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
                   />
                 </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                    Deskripsi Layanan
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 border-t border-slate-200/80 pt-4 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-bold text-slate-700">
                     Client / Agent
@@ -381,22 +407,10 @@ export default function BookingCorrectionModal({
                     />
                   </div>
                 </div>
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                    Deskripsi Layanan
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={description}
-                    onChange={(e) => setDescription(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
-                  />
-                </div>
               </div>
 
               {activePayments.length > 0 && (
-                <label className="flex items-center gap-2 pt-1 text-xs font-semibold text-slate-700">
+                <label className="flex items-center gap-2 border-t border-slate-200/80 pt-3.5 text-xs font-semibold text-slate-700">
                   <input
                     type="checkbox"
                     checked={reallocatePayments}
@@ -425,7 +439,7 @@ export default function BookingCorrectionModal({
             )
           )}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 border-t border-slate-100 pt-5 sm:grid-cols-3">
             <div>
               <label className="mb-1 block text-xs font-bold text-slate-700">
                 Tanggal Koreksi
@@ -466,8 +480,9 @@ export default function BookingCorrectionModal({
               <span>{error}</span>
             </div>
           )}
+          </div>
 
-          <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
             <button
               type="button"
               onClick={onClose}
@@ -478,6 +493,7 @@ export default function BookingCorrectionModal({
             </button>
             <button
               type="submit"
+              data-enter-approve="true"
               disabled={submitting}
               className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold text-white shadow-xs transition ${
                 mode === "cancel"

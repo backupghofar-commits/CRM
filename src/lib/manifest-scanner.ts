@@ -1,4 +1,5 @@
 import type { BookingDocCategory } from './firebase';
+import { apiFetch } from './api-fetch.ts';
 
 export interface ScannedJamaahCandidate {
   fullName: string;
@@ -731,7 +732,7 @@ export async function scanMasterFileForManifest(
   docCategory: BookingDocCategory
 ): Promise<ManifestScanResult> {
   const dataBase64 = await fileToBase64Client(file);
-  const res = await fetch('/api/storage/scan', {
+  const res = await apiFetch('/api/storage/scan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

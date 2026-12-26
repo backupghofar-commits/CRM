@@ -1,10 +1,12 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, BadgeCheck, CopyCheck, Eye, FileText, GitMerge, Loader2, QrCode, RefreshCw, Users } from "lucide-react";
 import type { ReconBookingTree, ReconPassengerView, ReconRowView, ReconTicketView, ReconcileResult } from "@/lib/hhr-reconcile";
 import type { Issue } from "@/lib/hhr-reconcile-core";
+import { HhrQrImage } from "@/components/hhr-qr-image";
 
 const SEVERITY_TONE: Record<Issue["severity"], string> = {
   CONFLICT: "bg-red-100 text-red-700 border-red-200",
@@ -49,8 +51,16 @@ function EvidenceRow({ row }: { row: ReconRowView }) {
       <span className="inline-flex items-center gap-1"><QrCode size={11} /> QR: {row.qrState === "FOUND" ? `${row.qrLinks.length} terbaca` : row.qrState === "NOT_FOUND" ? "tidak ada" : "belum diekstrak"}</span>
       {row.qrLinks.filter((link) => Boolean(link.imageUrl)).map((link) => (
         <span key={link.assetId} className="inline-flex items-center gap-1.5" title={`Gambar QR asli (tidak diubah) · kecocokan: ${link.match}`}>
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={link.imageUrl} alt={`QR asli #${link.assetId}`} className="h-9 w-9 rounded border border-slate-200 bg-white object-contain" style={{ imageRendering: "pixelated" }} />
+          <HhrQrImage
+            src={link.imageUrl}
+            hd
+            dataQrAsset={link.assetId}
+            alt={`QR asli #${link.assetId}`}
+            width={36}
+            height={36}
+            className="h-9 w-9 rounded border border-slate-200 bg-white p-0.5"
+            fallback={<span className="grid h-9 w-9 place-items-center rounded border border-slate-200 bg-slate-50 text-[8px] text-slate-400">QR</span>}
+          />
           <span className={`rounded px-1 py-px text-[9px] font-bold ${link.match === "PAGE" ? "bg-slate-100 text-slate-500" : "bg-emerald-100 text-emerald-700"}`}>{link.match === "PAGE" ? "hanya halaman" : link.match === "BOTH" ? "no. tiket + kode" : link.match === "TICKET_NUMBER" ? "no. tiket" : "booking code"}</span>
         </span>
       ))}
@@ -62,9 +72,9 @@ function ChecksTable({ row }: { row: ReconRowView }) {
   return (
     <details className="mt-2">
       <summary className="cursor-pointer text-[10px] font-bold text-slate-500">Rincian pencocokan (QR · OCR · data yang ada)</summary>
-      <div className="mt-1 overflow-x-visible">
-        <table className="w-full text-left text-[10px] break-words">
-          <thead><tr className="text-[9px] uppercase tracking-wide text-slate-400"><th className="py-1 pr-2">Field</th><th className="pr-2">OCR</th><th className="pr-2">QR</th><th className="pr-2">Data yang ada</th><th>Hasil</th></tr></thead>
+      <div className="mt-1 min-w-0 max-w-full overflow-x-auto">
+        <table className="w-full min-w-[600px] text-left text-[10px]">
+          <thead><tr className="text-[9px] uppercase tracking-wide text-slate-400"><th className="whitespace-nowrap py-1 pr-2">Field</th><th className="whitespace-nowrap pr-2">OCR</th><th className="whitespace-nowrap pr-2">QR</th><th className="whitespace-nowrap pr-2">Data yang ada</th><th className="whitespace-nowrap">Hasil</th></tr></thead>
           <tbody>
             {row.checks.map((check) => (
               <tr key={check.field} className="border-t border-slate-100">
@@ -98,7 +108,7 @@ function TicketCard({ ticket }: { ticket: ReconTicketView }) {
         <span className="font-mono text-[11px] font-bold text-slate-800">{ticket.ticketNumber}</span>
         <StatusBadge status={ticket.status} />
         {row?.created.ticket && <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[9px] font-bold text-sky-700">dibuat dari OCR</span>}
-        {row && <Link href={`/ticket/hhr-tickets?ticket=${row.id}`} className="ml-auto inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-bold text-[#0B1F3A] transition hover:border-[#F97316] hover:text-[#EA580C]"><Eye size={11} /> Tamima Ticket View</Link>}
+        {row && <Link href={`/ticket/hhr-tickets?ticket=${row.id}`} className="ml-auto inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-bold text-[#002B8F] transition hover:border-[#FF5A00] hover:text-[#E04E00]"><Eye size={11} /> Tamima Ticket View</Link>}
       </div>
       <p className="mt-1 text-[10px] text-slate-500">{facts.length ? facts.join(" · ") : "Detail perjalanan belum terbaca."}</p>
       {row && (
@@ -132,7 +142,7 @@ function PassengerBlock({ passenger, index }: { passenger: ReconPassengerView; i
   return (
     <div className="rounded-md border border-slate-200 bg-slate-50/60 p-2.5">
       <div className="flex flex-wrap items-center gap-2 text-[11px]">
-        <span className="inline-flex h-5 min-w-5 items-center justify-center rounded bg-[#0B1F3A] px-1 text-[10px] font-bold text-white">{passenger.id === null ? "—" : String(index + 1).padStart(2, "0")}</span>
+        <span className="inline-flex h-5 min-w-5 items-center justify-center rounded bg-[#002B8F] px-1 text-[10px] font-bold text-white">{passenger.id === null ? "—" : String(index + 1).padStart(2, "0")}</span>
         <strong className="text-slate-800">{passenger.fullName ?? "Tiket tanpa data penumpang"}</strong>
         {passenger.passportNumber && <span className="font-mono text-[10px] text-slate-500">Paspor {passenger.passportNumber}</span>}
         <span className="text-[10px] text-slate-400">{passenger.tickets.length} tiket</span>
@@ -150,7 +160,7 @@ function BookingBlock({ tree }: { tree: ReconBookingTree }) {
   return (
     <div className="rounded-lg border border-slate-200 bg-white p-3">
       <div className="flex flex-wrap items-center gap-2">
-        <GitMerge size={14} className="text-[#F97316]" />
+        <GitMerge size={14} className="text-[#FF5A00]" />
         <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Booking Code</span>
         <strong className="font-mono text-[13px] text-slate-900">{tree.bookingCode}</strong>
         <StatusBadge status={tree.status} />
@@ -186,7 +196,7 @@ export function HhrReconcilePanel({ groupCode, onToast }: { groupCode: string; o
   const run = useCallback(async () => {
     setState("running"); setError("");
     try {
-      const response = await fetch("/api/hhr/reconcile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ groupCode }) });
+      const response = await apiFetch("/api/hhr/reconcile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ groupCode }) });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || !body.result) throw new Error(body.error || "Rekonsiliasi gagal.");
       const next = body.result as ReconcileResult;

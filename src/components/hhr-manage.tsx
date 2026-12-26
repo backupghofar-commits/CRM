@@ -1,11 +1,13 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertCircle, CalendarDays, ChevronDown, ChevronRight, Eye, FileText, Loader2, QrCode, RefreshCw, Search, Users } from "lucide-react";
 import type { HhrManageData, ManageBooking, ManagePassenger, ManageTicket } from "@/lib/hhr-manage";
 import type { QrMatchKind } from "@/lib/hhr-ticket-model";
 import { TableExportButton } from "@/components/table-export-button";
+import { HhrQrImage } from "@/components/hhr-qr-image";
 
 /* ==========================================================================
    HHR MANAGEMENT SCREENS  (Booking · Passenger · Ticket List)
@@ -49,7 +51,7 @@ export function TicketDetail({ ticket }: { ticket: ManageTicket }) {
     if (!reviewActor.trim()) { setReviewState("error"); setReviewMessage("Isi nama operator sebelum mencatat tinjauan."); return; }
     setReviewState("saving");
     try {
-      const response = await fetch("/api/hhr/audit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+      const response = await apiFetch("/api/hhr/audit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
         event: "MANUAL_REVIEW", actor: reviewActor.trim(), result: reviewOutcome,
         detail: reviewNote.trim() ? `${reviewOutcome === "REVIEWED" ? "Tinjauan manual selesai" : "Perlu tindak lanjut"} — ${reviewNote.trim()}` : (reviewOutcome === "REVIEWED" ? "Tinjauan manual selesai." : "Perlu tindak lanjut."),
         entityType: "ticket", entityId: ticket.ticketId, bookingId: ticket.bookingId, passengerId: ticket.passengerId,
@@ -62,14 +64,14 @@ export function TicketDetail({ ticket }: { ticket: ManageTicket }) {
   };
   return (
     <div className="border-t border-slate-100 bg-slate-50/60 px-4 py-3">
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div>
           <div className="text-[9px] font-bold uppercase tracking-wide text-slate-400">Original source</div>
           <p className="mt-1 text-[11px] text-slate-700">{ticket.source.fileName ?? "—"} · hal. {ticket.source.page ?? "—"}{ticket.source.pagesTotal ? `/${ticket.source.pagesTotal}` : ""}</p>
           <p className="text-[10px] text-slate-500">Dokumen #{ticket.source.documentId ?? "—"} · {ticket.source.engine === "TEXT_LAYER" ? "teks PDF" : ticket.source.engine === "TESSERACT" ? "OCR Tesseract" : "belum dibaca"}{ticket.source.meanConfidence !== null ? ` ${ticket.source.meanConfidence}%` : ""}</p>
-          <div className="mt-2 text-[9px] font-bold uppercase tracking-wide text-slate-400">OCR result</div>
+          <div className="mt-3.5 border-t border-slate-200/70 pt-2.5 text-[9px] font-bold uppercase tracking-wide text-slate-400">OCR result</div>
           <p className="mt-1 text-[11px] text-slate-700">{ticket.ocr.fieldsFound ?? 0} field terbaca{ticket.ocr.rawTextLength ? ` · ${ticket.ocr.rawTextLength} karakter teks mentah` : ""}</p>
-          <div className="mt-2 text-[9px] font-bold uppercase tracking-wide text-slate-400">Reconciliation status</div>
+          <div className="mt-3.5 border-t border-slate-200/70 pt-2.5 text-[9px] font-bold uppercase tracking-wide text-slate-400">Reconciliation status</div>
           <div className="mt-1 flex flex-wrap items-center gap-1.5"><ReconBadge status={ticket.reconciliationStatus} />{ticket.isDuplicate && <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">duplikat</span>}{ticket.blocking > 0 && <span className="rounded bg-red-100 px-1.5 py-0.5 text-[9px] font-bold text-red-700">{ticket.blocking} isu blokir</span>}</div>
         </div>
         <div>
@@ -87,8 +89,16 @@ export function TicketDetail({ ticket }: { ticket: ManageTicket }) {
                 {uniqueQr.map((a) => (
                   <div key={a.id} className="text-center">
                     {a.imageUrl ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img src={a.imageUrl} alt={`QR asli #${a.id}`} width={84} className="h-[84px] w-[84px] rounded border border-slate-200 bg-white object-contain" style={{ imageRendering: "pixelated" }} />
+                      <HhrQrImage
+                        src={a.imageUrl}
+                        hd
+                        dataQrAsset={a.id}
+                        alt={`QR asli #${a.id}`}
+                        width={84}
+                        height={84}
+                        className="h-[84px] w-[84px] rounded border border-slate-200 bg-white p-1"
+                        fallback={<div className="grid h-[84px] w-[84px] place-items-center rounded border border-slate-200 text-[9px] text-slate-400">gagal muat</div>}
+                      />
                     ) : <div className="grid h-[84px] w-[84px] place-items-center rounded border border-slate-200 text-[9px] text-slate-400">tanpa gambar</div>}
                     <div className={`mt-0.5 rounded px-1 text-[8px] font-bold ${MATCH_TONE[a.match]}`}>{a.match === "PAGE" ? "halaman saja" : a.match === "BOTH" ? "kode + no." : a.match === "TICKET_NUMBER" ? "no. tiket" : "booking"}</div>
                   </div>
@@ -120,7 +130,7 @@ export function TicketDetail({ ticket }: { ticket: ManageTicket }) {
           })()}
         </div>
       </div>
-      <div className="mt-3 flex flex-wrap items-end gap-2 rounded-md border border-slate-200 bg-white p-2.5">
+      <div className="mt-5 flex flex-wrap items-end gap-2.5 rounded-md border border-slate-200 bg-white p-3">
         <div><div className="text-[9px] font-bold uppercase tracking-wide text-slate-400">Manual review</div><div className="text-[10px] text-slate-500">Catat hasil peninjauan operator. Status rekonsiliasi tidak diubah.</div></div>
         <label className="block"><span className="text-[9px] font-bold uppercase tracking-wide text-slate-500">Operator</span><input value={reviewActor} onChange={(e) => setReviewActor(e.target.value)} placeholder="Nama petugas" className="mt-0.5 block w-[150px] rounded-md border border-slate-300 px-2 py-1 text-[10px] outline-none focus:border-[#6380a8]" /></label>
         <label className="block"><span className="text-[9px] font-bold uppercase tracking-wide text-slate-500">Hasil</span><select value={reviewOutcome} onChange={(e) => setReviewOutcome(e.target.value)} className="mt-0.5 block rounded-md border border-slate-300 px-2 py-1 text-[10px] outline-none focus:border-[#6380a8]"><option value="REVIEWED">Selesai ditinjau</option><option value="FOLLOW_UP">Perlu tindak lanjut</option></select></label>
@@ -179,9 +189,9 @@ function BookingsScreen({ data }: { data: HhrManageData }) {
           })}
         />
       </div>
-      <div className="table-wrap overflow-x-visible">
-        <table className="w-full border-collapse">
-        <thead><tr>{["Booking Code", "Passengers", "Tickets", "Route", "Date", "Train", "Status", ""].map((h) => <th key={h} className={`${cell} ${head}`}>{h}</th>)}</tr></thead>
+      <div className="table-wrap overflow-x-auto">
+        <table className="w-full min-w-[780px] border-collapse">
+        <thead><tr>{["Booking Code", "Passengers", "Tickets", "Route", "Date", "Train", "Status", ""].map((h) => <th key={h} className={`${cell} ${head} whitespace-nowrap`}>{h}</th>)}</tr></thead>
         <tbody>
           {filtered.length ? filtered.map((b) => (
             <BookingRow key={b.id} booking={b} open={open === b.id} onToggle={() => setOpen(open === b.id ? null : b.id)} data={data} />
@@ -302,9 +312,9 @@ function PassengersScreen({ data }: { data: HhrManageData }) {
           })}
         />
       </div>
-      <div className="table-wrap overflow-x-visible">
-        <table className="w-full border-collapse">
-          <thead><tr>{["Passenger", "Passport", "Booking Code", "Tickets", "Status", ""].map((h) => <th key={h} className={`${cell} ${head}`}>{h}</th>)}</tr></thead>
+      <div className="table-wrap overflow-x-auto">
+        <table className="w-full min-w-[680px] border-collapse">
+          <thead><tr>{["Passenger", "Passport", "Booking Code", "Tickets", "Status", ""].map((h) => <th key={h} className={`${cell} ${head} whitespace-nowrap`}>{h}</th>)}</tr></thead>
           <tbody>
             {filtered.length ? filtered.map((p, i) => (
               <PassengerRow key={p.id ?? `loose-${i}`} passenger={p} open={open === (p.id ?? -1)} onToggle={() => setOpen(open === (p.id ?? -1) ? null : p.id ?? -1)} />
@@ -349,21 +359,23 @@ function PassengerRow({ passenger, open, onToggle }: { passenger: ManagePassenge
                   <div key={label}><div className="text-[9px] font-bold uppercase tracking-wide text-slate-400">{label}</div><div className="mt-0.5 text-[11px] text-slate-700">{value}</div></div>
                 ))}
               </div>
-              <table className="mt-3 w-full border-collapse">
-                <thead><tr>{["Ticket", "Coach", "Seat", "Date", "Status", ""].map((h) => <th key={h} className={`${cell} ${head}`}>{h}</th>)}</tr></thead>
-                <tbody>
-                  {passenger.tickets.map((t) => (
-                    <tr key={t.ticketId} className="border-t border-slate-100">
-                      <td className={`${cell} font-mono text-[10px] font-bold text-slate-700`}>{t.ticketNumber}</td>
-                      <td className={`${cell} text-[10px] text-slate-600`}>{t.coach ?? "—"}</td>
-                      <td className={`${cell} text-[10px] text-slate-600`}>{t.seat ?? "—"}</td>
-                      <td className={`${cell} text-[10px] text-slate-600`}>{t.travelDate ?? "—"}</td>
-                      <td className={cell}><ReconBadge status={t.reconciliationStatus} /></td>
-                      <td className={cell}>{t.reconId ? <a href={`/ticket/hhr-tickets?ticket=${t.reconId}`} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[9px] font-bold text-[#1d4f9c] hover:bg-slate-50"><Eye size={10} /> Detail</a> : <span className="text-[9px] text-slate-400">—</span>}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <div className="mt-3 overflow-x-auto">
+                <table className="w-full min-w-[560px] border-collapse">
+                  <thead><tr>{["Ticket", "Coach", "Seat", "Date", "Status", ""].map((h) => <th key={h} className={`${cell} ${head} whitespace-nowrap`}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {passenger.tickets.map((t) => (
+                      <tr key={t.ticketId} className="border-t border-slate-100">
+                        <td className={`${cell} font-mono text-[10px] font-bold text-slate-700 whitespace-nowrap`}>{t.ticketNumber}</td>
+                        <td className={`${cell} text-[10px] text-slate-600 whitespace-nowrap`}>{t.coach ?? "—"}</td>
+                        <td className={`${cell} text-[10px] text-slate-600 whitespace-nowrap`}>{t.seat ?? "—"}</td>
+                        <td className={`${cell} text-[10px] text-slate-600 whitespace-nowrap`}>{t.travelDate ?? "—"}</td>
+                        <td className={cell}><ReconBadge status={t.reconciliationStatus} /></td>
+                        <td className={cell}>{t.reconId ? <a href={`/ticket/hhr-tickets?ticket=${t.reconId}`} className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[9px] font-bold text-[#1d4f9c] hover:bg-slate-50 whitespace-nowrap"><Eye size={10} /> Detail</a> : <span className="text-[9px] text-slate-400">—</span>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </td>
         </tr>
@@ -414,9 +426,9 @@ function TicketsScreen({ data }: { data: HhrManageData }) {
           })}
         />
       </div>
-      <div className="table-wrap overflow-x-visible">
-        <table className="w-full border-collapse">
-          <thead><tr>{["Ticket Number", "Booking Code", "Passenger", "Passport", "Train", "Date", "Coach / Seat", "QR", "Status", ""].map((h) => <th key={h} className={`${cell} ${head}`}>{h}</th>)}</tr></thead>
+      <div className="table-wrap overflow-x-auto">
+        <table className="w-full min-w-[860px] border-collapse">
+          <thead><tr>{["Ticket Number", "Booking Code", "Passenger", "Passport", "Train", "Date", "Coach / Seat", "QR", "Status", ""].map((h) => <th key={h} className={`${cell} ${head} whitespace-nowrap`}>{h}</th>)}</tr></thead>
           <tbody>
             {filtered.length ? filtered.map((t) => (
               <TicketRow key={t.ticketId} ticket={t} open={open === t.ticketId} onToggle={() => setOpen(open === t.ticketId ? null : t.ticketId)} />
@@ -478,7 +490,7 @@ export function HhrManagePage({ tab, initialData }: { tab: ManageTab; initialDat
   const load = useCallback(async () => {
     setLoading(true); setError("");
     try {
-      const response = await fetch("/api/hhr/manage", { cache: "no-store" });
+      const response = await apiFetch("/api/hhr/manage", { cache: "no-store" });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || !body.bookings) throw new Error(body.error || "Gagal memuat data HHR.");
       setData(body as HhrManageData);

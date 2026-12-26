@@ -1,6 +1,6 @@
 # EXISTING_FEATURE_INVENTORY.md
 
-**Application:** TAMIMA - Business Operations  
+**Application:** TAMIMA - Busine ss Operations  
 **Architecture:** React 19 SPA (`src/components/workspace.tsx`) + Express 4 API (`src/server/api.ts`) + PostgreSQL (`src/db/schema.ts`)
 
 ---

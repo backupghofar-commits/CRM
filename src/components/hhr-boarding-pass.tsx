@@ -2,24 +2,33 @@
 
 import React, { useState } from "react";
 import {
-  BadgeCheck,
+  ArrowRight,
   Calculator,
-  Calendar,
-  CheckCircle2,
-  Clock,
   Download,
   Edit3,
-  Info,
   Loader2,
-  MapPin,
+  Maximize2,
   Printer,
   QrCode,
   Save,
   TrainFront,
-  User,
-  Users,
 } from "lucide-react";
-import type { HhrTicketView, QrAssetView } from "@/lib/hhr-ticket-model";
+import { HhrQrImage } from "@/components/hhr-qr-image";
+import {
+  FullScreenQrModal,
+  SplitFlapText,
+  usePrefersReducedMotion,
+  type RoutePassMetaCell,
+} from "@/components/mobile-boarding-pass";
+import {
+  QR_MATCH_LABEL,
+  computeJourneyDuration,
+  deduplicateQrAssets,
+  formatTimeDisplay,
+  resolveStationEndpoint,
+  type HhrTicketView,
+  type QrAssetView,
+} from "@/lib/hhr-ticket-model";
 
 interface HhrBoardingPassProps {
   view?: HhrTicketView | null;
@@ -29,6 +38,7 @@ interface HhrBoardingPassProps {
   hideActions?: boolean;
   showFare?: boolean;
   showQrMeta?: boolean;
+  customTitle?: string;
   className?: string;
 }
 
@@ -40,9 +50,12 @@ export function HhrBoardingPass({
   hideActions = false,
   showFare = true,
   showQrMeta = true,
+  customTitle = "",
   className = "",
 }: HhrBoardingPassProps) {
-  const [imageError, setImageError] = useState(false);
+  const agentTitle = customTitle.trim();
+  const reducedMotion = usePrefersReducedMotion();
+  const [qrModalOpen, setQrModalOpen] = useState(false);
   const [isEditingPrice, setIsEditingPrice] = useState(false);
   const [priceInput, setPriceInput] = useState("");
   const [vatInput, setVatInput] = useState("");
@@ -68,38 +81,54 @@ export function HhrBoardingPass({
     (view?.fields?.serviceClass?.value as string) ||
     view?.rows?.find((r) => r.key === "class")?.display ||
     "Economy";
-  const departureTime =
+  const departureTime = formatTimeDisplay(
     (view?.fields?.departure?.value as string) ||
-    view?.rows?.find((r) => r.key === "departure")?.display ||
-    "15:30";
-  const arrivalTime =
+      view?.rows?.find((r) => r.key === "departure")?.display ||
+      "15:30"
+  );
+  const arrivalTime = formatTimeDisplay(
     (view?.fields?.arrival?.value as string) ||
-    view?.rows?.find((r) => r.key === "arrival")?.display ||
-    "17:50";
+      view?.rows?.find((r) => r.key === "arrival")?.display ||
+      "17:50"
+  );
+  const travelDate =
+    view?.rows?.find((r) => r.key === "date")?.display &&
+    !view?.rows?.find((r) => r.key === "date")?.missing
+      ? view.rows.find((r) => r.key === "date")!.display
+      : (view?.fields?.travelDate?.value as string) || "";
 
-  const originStation =
-    (view?.fields?.origin?.value as string) || "MAKKAH";
-  const destStation =
-    (view?.fields?.destination?.value as string) || "MADINAH";
+  const originEndpoint = resolveStationEndpoint(
+    (view?.fields?.origin?.value as string) || "MAKKAH"
+  );
+  const destEndpoint = resolveStationEndpoint(
+    (view?.fields?.destination?.value as string) || "MADINAH"
+  );
+  const journeyDuration = computeJourneyDuration(departureTime, arrivalTime);
 
-  const trainVal =
+  const rawTrain =
     (view?.fields?.train?.value as string) ||
     view?.rows?.find((r) => r.key === "train")?.display ||
     "-";
-  const coachVal =
+  const rawCoach =
     (view?.fields?.coach?.value as string) ||
     view?.rows?.find((r) => r.key === "coach")?.display ||
     "-";
-  const seatVal =
+  const rawSeat =
     (view?.fields?.seat?.value as string) ||
     view?.rows?.find((r) => r.key === "seat")?.display ||
     "-";
-  const trainCoachSeat =
-    (trainVal === "-" || trainVal === "—") &&
-    (coachVal === "-" || coachVal === "—") &&
-    (seatVal === "-" || seatVal === "—")
-      ? "-"
-      : `${trainVal !== "—" ? trainVal : "-"} / ${coachVal !== "—" ? coachVal : "-"} / ${seatVal !== "—" ? seatVal : "-"}`;
+
+  const cleanVal = (v: string) => (!v || v === "—" ? "-" : v);
+  const trainVal = cleanVal(rawTrain);
+  const coachVal = cleanVal(rawCoach);
+  const seatVal = cleanVal(rawSeat);
+
+  const metaCells: [RoutePassMetaCell, RoutePassMetaCell, RoutePassMetaCell, RoutePassMetaCell] = [
+    { label: "Train", value: trainVal, flap: trainVal !== "-" },
+    { label: "Depart", value: departureTime },
+    { label: "Coach", value: coachVal },
+    { label: "Seat", value: seatVal },
+  ];
 
   const priceVal = view?.fields?.price?.value
     ? Number(view.fields.price.value).toFixed(2)
@@ -110,12 +139,24 @@ export function HhrBoardingPass({
   const totalVal = view?.fields?.total?.value
     ? Number(view.fields.total.value).toFixed(2)
     : "186.30";
+  const currencyCode = (view?.fields?.currency?.value as string) || "SAR";
 
-  // Original QR asset URL
-  const primaryQr: QrAssetView | undefined = view?.qr?.assets?.[0];
-  const qrImageUrl =
-    primaryQr?.imageUrl ||
-    (view?.id === 9 || view?.id === 2 ? "/api/hhr/qr/asset/33/image" : "");
+  // Original QR asset (deduplicated; NEVER fabricated or regenerated)
+  const primaryQr: QrAssetView | undefined = deduplicateQrAssets(view?.qr?.assets ?? [])[0];
+  const qrImageUrl = primaryQr?.imageUrl || "";
+
+  const statusText =
+    view?.status === "REVIEW_REQUIRED"
+      ? "Review Required"
+      : view?.status === "ARCHIVED"
+      ? "Archived"
+      : "Verified";
+
+  const statusNote = primaryQr
+    ? `${QR_MATCH_LABEL[primaryQr.match]} · Original HHR QR`
+    : view?.qr?.state === "NOT_EXTRACTED"
+    ? "QR not yet extracted from source document"
+    : "No QR found in source document";
 
   const handlePrint = () => {
     if (onPrint) {
@@ -131,26 +172,32 @@ export function HhrBoardingPass({
   };
 
   return (
-    <div className={`mx-auto w-full max-w-[430px] my-4 ${className}`}>
-      {/* ACTION BAR (SCREEN ONLY - HIDDEN IF HIDEACTIONS IS TRUE) */}
+    <div className={`mx-auto w-full max-w-[408px] my-4 ${className}`}>
+      {/* ACTION BAR (SCREEN ONLY) */}
       {!hideActions && (
         <div className="hhr-no-print mb-3 flex items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-600">
-            <TrainFront size={16} className="text-[#16325c]" />
-            <span>Digital Boarding Pass</span>
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-600">
+            <TrainFront size={15} className="text-neutral-900" />
+            <span>Haramain Boarding Pass</span>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={handlePrint}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 shadow-sm transition hover:bg-slate-50 active:scale-95"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-xs font-bold text-neutral-800 shadow-2xs transition hover:bg-neutral-50 active:scale-95"
             >
               <Printer size={13} /> Cetak
             </button>
             {view?.id && (
               <a
-                href={`/api/hhr/tickets/${view.id}/pdf`}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#16325c] px-3 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-[#20447a] active:scale-95"
+                href={`/api/hhr/tickets/${view.id}/pdf${(() => {
+                  const params = new URLSearchParams();
+                  if (!showFare) params.set("hideFare", "1");
+                  if (agentTitle) params.set("title", agentTitle);
+                  const qs = params.toString();
+                  return qs ? `?${qs}` : "";
+                })()}`}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-950 px-3 py-1.5 text-xs font-bold text-white shadow-2xs transition hover:bg-neutral-800 active:scale-95"
               >
                 <Download size={13} /> PDF
               </a>
@@ -159,212 +206,207 @@ export function HhrBoardingPass({
         </div>
       )}
 
-      {/* BOARDING PASS CARD */}
+      {/* UNIFIED HIGH-CONTRAST ROUTE PASS CARD */}
       <article
         data-ticket-boarding-pass
-        className="hhr-ticket-doc relative overflow-hidden rounded-3xl border border-slate-200/90 bg-white text-slate-900 shadow-xl print:shadow-none print:border-none print:rounded-none"
+        className="hhr-ticket-doc relative overflow-hidden rounded-3xl border border-neutral-200 bg-white text-neutral-950 shadow-[0_20px_50px_-24px_rgba(15,23,42,0.22)] print:shadow-none print:border-neutral-300 print:rounded-none"
       >
-        {/* 1. HEADER (BAGIAN ATAS): Kuning cerah dengan teks judul tebal warna biru gelap/hitam: "Boarding Pass" */}
-        <header className="bg-[#FFE01B] px-6 pt-6 pb-5 text-[#0F172A] border-b border-amber-300/60">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <span className="text-[10px] font-extrabold uppercase tracking-widest text-[#0F172A]/70">
-                HARAMAIN HIGH SPEED RAILWAY
-              </span>
-              <h1 className="text-2xl font-black uppercase tracking-tight text-[#0F172A] sm:text-3xl">
-                Boarding Pass
-              </h1>
+        {/* 1. ROUTE-FIRST HEADER — oversized codes readable at arm's length */}
+        <header className="px-6 pt-6 pb-5">
+          {agentTitle && (
+            <div className="mb-3 border-b border-neutral-200 pb-2.5 text-center">
+              <div className="text-[13px] font-black uppercase tracking-[0.06em] text-neutral-950 leading-snug break-words">
+                {agentTitle}
+              </div>
+              <div className="mt-0.5 text-[9px] font-bold uppercase tracking-[0.14em] text-neutral-400">
+                Haramain High Speed Rail · Boarding Pass
+              </div>
             </div>
-            <div className="rounded-xl bg-[#0F172A] p-2 text-white shadow-sm">
-              <TrainFront size={22} className="text-[#FFE01B]" />
+          )}
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wide text-neutral-500">
+            <span className="inline-flex min-w-0 items-center gap-1.5 uppercase tabular-nums">
+              <TrainFront size={13} className="shrink-0 text-neutral-500" />
+              <strong className="font-bold text-neutral-900">HHR</strong>
+              <span>·</span>
+              <span className="truncate font-mono">{bookingCode}</span>
+            </span>
+            <span className="shrink-0 text-[10px] font-bold uppercase tracking-[0.08em] text-neutral-500">
+              {travelDate || "Haramain Rail"}
+            </span>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-2">
+            <div className="min-w-0 text-left">
+              <div className="text-[44px] font-black leading-[0.95] tracking-[-0.04em] text-neutral-950 tabular-nums sm:text-[50px]">
+                {originEndpoint.code}
+              </div>
+              <div className="mt-2 truncate text-[12px] font-semibold text-neutral-600">
+                {originEndpoint.name}
+              </div>
+              <div className="mt-0.5 text-[14px] font-bold text-neutral-900 tabular-nums">
+                {departureTime}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-col items-center px-1 text-center">
+              <ArrowRight size={25} strokeWidth={2.4} className="text-neutral-400" aria-hidden="true" />
+              <span className="mt-1.5 text-[10px] font-bold uppercase tracking-[0.08em] text-neutral-400 tabular-nums whitespace-nowrap">
+                {journeyDuration ?? "Express"}
+              </span>
+            </div>
+
+            <div className="min-w-0 text-right">
+              <div className="text-[44px] font-black leading-[0.95] tracking-[-0.04em] text-neutral-950 tabular-nums sm:text-[50px]">
+                {destEndpoint.code}
+              </div>
+              <div className="mt-2 truncate text-[12px] font-semibold text-neutral-600">
+                {destEndpoint.name}
+              </div>
+              <div className="mt-0.5 text-[14px] font-bold text-neutral-900 tabular-nums">
+                {arrivalTime}
+              </div>
             </div>
           </div>
 
-          {/* Sub-header / Logo Area:
-              Sisi kiri: "TAMIMA HAJJ & UMRAH HANDLING SERVICE"
-              Sisi kanan: "Booking Reference" dengan kode: 3052733E8 */}
-          <div className="mt-4 flex items-end justify-between border-t border-[#0F172A]/15 pt-3">
-            <div className="min-w-0 pr-2">
-              <span className="block text-[8.5px] font-extrabold tracking-wider text-[#0F172A]/60 uppercase">
-                Handling Agent
+          {/* LIVE STATUS BAR — single brand accent reserved strictly for active status dot & primary CTA */}
+          {showQrMeta && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mt-5 flex items-center justify-between gap-2 rounded-xl border border-neutral-200 bg-neutral-50 px-3.5 py-2.5"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="mbp-status-dot h-2.5 w-2.5 shrink-0 rounded-full bg-[#1d4ed8]" aria-hidden="true" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-extrabold uppercase tracking-[0.1em] text-neutral-950">
+                    {statusText}
+                  </div>
+                  <div className="truncate text-[11px] text-neutral-600">{statusNote}</div>
+                </div>
+              </div>
+              <span className="shrink-0 rounded-md border border-neutral-200 bg-white px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-neutral-700">
+                {serviceClass}
               </span>
-              <strong className="block text-[11px] font-black uppercase tracking-wide text-[#0F172A] leading-tight">
-                TAMIMA HAJJ &amp; UMRAH HANDLING SERVICE
+            </div>
+          )}
+        </header>
+
+        {/* 2. SINGLE-ROW RAIL METADATA — Train · Depart · Coach · Seat */}
+        <section
+          aria-label="Train, departure time, coach, and seat"
+          className="border-y border-neutral-200 bg-white px-3 py-4"
+        >
+          <div className="grid grid-cols-4 divide-x divide-neutral-200">
+            {metaCells.map((cell) => (
+              <div key={cell.label} className="flex min-w-0 flex-col items-center px-1 text-center">
+                <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-neutral-500 whitespace-nowrap">
+                  {cell.label}
+                </span>
+                {cell.flap ? (
+                  <div className="mt-1.5 flex min-h-[34px] items-center justify-center sm:min-h-[36px]">
+                    <SplitFlapText value={cell.value} size="md" reducedMotion={reducedMotion} />
+                  </div>
+                ) : (
+                  <div className="mt-1.5 flex min-h-[34px] max-w-full items-center justify-center truncate text-[18px] font-black leading-none text-neutral-950 tabular-nums sm:min-h-[36px] sm:text-[20px]">
+                    {cell.value}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Perforated ticket divider */}
+        <div className="relative flex items-center justify-between bg-neutral-50/60" aria-hidden="true">
+          <span className="-ml-2.5 h-5 w-5 rounded-full border border-neutral-200 bg-neutral-100 print:bg-white" />
+          <span className="mx-2 flex-1 border-b border-dashed border-neutral-300" />
+          <span className="-mr-2.5 h-5 w-5 rounded-full border border-neutral-200 bg-neutral-100 print:bg-white" />
+        </div>
+
+        {/* 3. ORIGINAL HHR QR PASS CARD (never regenerated!) */}
+        <section className="bg-neutral-50/60 px-6 pt-3 pb-5">
+          <div className="mb-4 flex items-end justify-between gap-3">
+            <div className="min-w-0">
+              <span className="block text-[10px] font-bold uppercase tracking-[0.12em] text-neutral-500">
+                Passenger
+              </span>
+              <strong className="mt-0.5 block truncate text-[15px] font-black tracking-tight text-neutral-950 uppercase">
+                {passengerName}
               </strong>
             </div>
             <div className="shrink-0 text-right">
-              <span className="block text-[8.5px] font-extrabold uppercase tracking-wider text-[#0F172A]/60">
-                Booking Reference
+              <span className="block text-[10px] font-bold uppercase tracking-[0.12em] text-neutral-500">
+                Ticket No.
               </span>
-              <strong className="font-mono text-base font-black tracking-wider text-[#0F172A]">
-                {bookingCode}
-              </strong>
+              <span className="mt-0.5 block font-mono text-[12px] font-bold text-neutral-900 tabular-nums">
+                {ticketNumber}
+              </span>
             </div>
           </div>
-        </header>
 
-        {/* 2. INFORMASI RUTE / STASIUN (Bagian Atas Tengah):
-            Keberangkatan (Departure): 15:30.
-            Kedatangan (Arrival): 17:50.
-            Di tengah-tengah: ikon kereta berukuran sedang */}
-        <section className="bg-slate-50/70 px-6 py-5 border-b border-slate-100">
-          <div className="flex items-center justify-between">
-            {/* Keberangkatan (Departure) */}
-            <div className="flex-1 text-left">
-              <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400">
-                Departure
-              </span>
-              <div className="mt-0.5 text-2xl font-black tracking-tight text-slate-900 sm:text-3xl">
-                {departureTime}
-              </div>
-              <div className="mt-1 flex items-center gap-1 text-[11px] font-bold text-[#16325c]">
-                <MapPin size={11} className="text-amber-500 shrink-0" />
-                <span className="uppercase tracking-wide font-extrabold">MAKKAH</span>
-              </div>
-              <span className="block text-[9px] text-slate-400">Makkah Station</span>
-            </div>
-
-            {/* Tengah: Ikon Kereta berukuran sedang & jalur rute */}
-            <div className="flex flex-col items-center justify-center px-4">
-              <div className="relative flex items-center justify-center">
-                <div className="h-[2px] w-16 bg-slate-200"></div>
-                <div className="absolute grid h-9 w-9 place-items-center rounded-full bg-[#16325c] text-white shadow-md">
-                  <TrainFront size={18} />
-                </div>
-              </div>
-              <span className="mt-2 text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                HHR High Speed
-              </span>
-            </div>
-
-            {/* Kedatangan (Arrival) */}
-            <div className="flex-1 text-right">
-              <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400">
-                Arrival
-              </span>
-              <div className="mt-0.5 text-2xl font-black tracking-tight text-slate-900 sm:text-3xl">
-                {arrivalTime}
-              </div>
-              <div className="mt-1 flex items-center justify-end gap-1 text-[11px] font-bold text-[#16325c]">
-                <span className="uppercase tracking-wide font-extrabold">MADINAH</span>
-                <MapPin size={11} className="text-emerald-500 shrink-0" />
-              </div>
-              <span className="block text-[9px] text-slate-400">Madinah Station</span>
-            </div>
-          </div>
-        </section>
-
-        {/* 3. KODE QR (Bagian Tengah):
-            Kotak QR Code besar di tengah (menggunakan data QR asli HHR untuk Booking Code: 3052733E8 dan Ticket Number: 0031349CE4586703).
-            Di bawah QR code, tambahkan keterangan status: "VERIFIED" atau catatan bahwa payload memuat Booking Code dan Nomor Tiket. */}
-        <section className="px-6 py-6 text-center">
-          <div className="mx-auto flex flex-col items-center justify-center">
-            {/* Kotak QR Code Besar */}
-            <div className="relative rounded-2xl border-2 border-slate-200 bg-white p-3 shadow-inner">
-              {!imageError && Boolean(qrImageUrl) ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={qrImageUrl}
-                  alt={`QR Asli HHR ${bookingCode}`}
-                  className="mx-auto block h-48 w-48 object-contain sm:h-52 sm:w-52"
-                  style={{ imageRendering: "auto" }}
-                  onLoad={() => primaryQr && onQrStatus?.(primaryQr.id, true)}
-                  onError={() => {
-                    setImageError(true);
-                    if (primaryQr) onQrStatus?.(primaryQr.id, false);
-                  }}
-                />
-              ) : (
-                <div className="grid h-48 w-48 place-items-center rounded-xl bg-slate-50 text-xs font-semibold text-slate-400">
-                  <div className="text-center p-3">
-                    <QrCode size={48} className="mx-auto mb-2 text-slate-300" />
-                    <span className="text-[11px] font-bold text-slate-600 block">QR CODE HHR</span>
-                    <span className="block font-mono text-[9px] text-slate-400 mt-0.5">{bookingCode}</span>
-                    <span className="block font-mono text-[8px] text-slate-400">{ticketNumber}</span>
+          <button
+            type="button"
+            onClick={() => primaryQr && qrImageUrl && setQrModalOpen(true)}
+            disabled={!primaryQr || !qrImageUrl}
+            aria-label="Tap to expand original HHR QR code for full-screen scanning"
+            className="hhr-qr-frame group flex w-full flex-col items-center rounded-2xl border border-neutral-200 bg-white p-4 text-center transition hover:border-neutral-400 disabled:cursor-default disabled:hover:border-neutral-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1d4ed8]"
+          >
+            <HhrQrImage
+              src={qrImageUrl}
+              hd
+              dataQrAsset={primaryQr?.id}
+              alt={`QR Asli HHR ${bookingCode}`}
+              width={216}
+              height={216}
+              className="mx-auto h-52 w-52 sm:h-[216px] sm:w-[216px]"
+              onLoad={() => primaryQr && onQrStatus?.(primaryQr.id, true)}
+              onError={() => primaryQr && onQrStatus?.(primaryQr.id, false)}
+              fallback={
+                <div className="grid h-52 w-52 place-items-center rounded-xl bg-neutral-50 text-xs font-semibold text-neutral-500">
+                  <div className="p-3 text-center">
+                    <QrCode size={44} className="mx-auto mb-2 text-neutral-300" />
+                    <span className="block text-[11px] font-bold text-neutral-700">
+                      {qrImageUrl ? "QR ASLI GAGAL DIMUAT" : "QR ASLI BELUM TERSEDIA"}
+                    </span>
+                    <span className="mt-1 block text-[9px] text-neutral-500">
+                      Tamima tidak membuat QR pengganti.
+                    </span>
                   </div>
                 </div>
-              )}
-            </div>
-
-            {/* Status VERIFIED Badge & Keterangan Payload */}
-            {showQrMeta && (
-              <>
-                <div className="mt-3.5 inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3.5 py-1 text-xs font-extrabold text-emerald-700 border border-emerald-200/80 shadow-xs">
-                  <BadgeCheck size={15} className="text-emerald-600" />
-                  <span>{view?.status === "REVIEW_REQUIRED" ? "REVIEW REQUIRED" : view?.status === "ARCHIVED" ? "ARCHIVED" : "VERIFIED"}</span>
-                </div>
-
-                <p className="mt-2 max-w-[320px] text-[10px] leading-relaxed text-slate-500">
-                  Payload memuat Booking Code <span className="font-mono font-bold text-slate-700">{bookingCode}</span> dan Nomor Tiket <span className="font-mono font-bold text-slate-700">{ticketNumber}</span>
-                </p>
-              </>
+              }
+            />
+            {primaryQr && qrImageUrl && (
+              <span className="hhr-no-print mt-2.5 inline-flex items-center gap-1.5 text-[11px] font-semibold text-neutral-600 transition group-hover:text-neutral-950">
+                <Maximize2 size={12} />
+                <span>Tap QR for full-screen bright scan</span>
+              </span>
             )}
-          </div>
-        </section>
+          </button>
 
-        {/* PERFORATED NOTCHES & DASHED TICKET DIVIDER */}
-        <div className="relative my-1 flex items-center justify-between">
-          {/* Left Notch */}
-          <div className="h-6 w-3 rounded-r-full bg-slate-100 border-r border-t border-b border-slate-200/80 -ml-[1px]"></div>
-          {/* Perforated Dashed Line */}
-          <div className="flex-1 border-b-2 border-dashed border-slate-200 mx-1"></div>
-          {/* Right Notch */}
-          <div className="h-6 w-3 rounded-l-full bg-slate-100 border-l border-t border-b border-slate-200/80 -mr-[1px]"></div>
-        </div>
+          {primaryQr && qrImageUrl && (
+            <button
+              type="button"
+              onClick={() => setQrModalOpen(true)}
+              className="hhr-no-print mt-3.5 inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#1d4ed8] px-4 py-2.5 text-[13px] font-bold tracking-wide text-white transition hover:bg-[#1e40af] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1d4ed8]"
+            >
+              <Maximize2 size={15} />
+              <span>Expand Pass for Scan</span>
+            </button>
+          )}
 
-        {/* 4. DETAIL PENUMPANG & PERJALANAN (Bagian Bawah dengan garis putus-putus pemisah):
-            Passenger Name: SALMAN ALFARISI
-            Ticket Number: 0031349CE4586703
-            Class: Economy
-            Train / Coach / Seat: - (kosong sesuai data asli)
-            Price: 162.00 | VAT: 24.30 | Total: 186.30 */}
-        <section className="px-6 py-5 bg-white">
-          <div className="space-y-4">
-            {/* Passenger Name & Class */}
-            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
-              <div>
-                <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400">
-                  Passenger Name
-                </span>
-                <strong className="mt-0.5 block text-base font-black tracking-tight text-slate-900 uppercase">
-                  {passengerName}
-                </strong>
-              </div>
-              <div className="text-right">
-                <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400">
-                  Class
-                </span>
-                <span className="mt-0.5 inline-block rounded-md bg-sky-50 px-2 py-0.5 text-xs font-black uppercase tracking-wide text-sky-800 border border-sky-100">
-                  {serviceClass}
-                </span>
-              </div>
-            </div>
+          {showQrMeta && (
+            <p className="mt-2.5 text-center text-[9.5px] text-neutral-500">
+              {primaryQr
+                ? "QR asli HHR ditampilkan HD dari dokumen sumber — tidak dibuat ulang."
+                : "Tidak ada QR pada dokumen sumber. Tamima tidak membuat QR pengganti."}
+            </p>
+          )}
 
-            {/* Ticket Number & Train / Coach / Seat */}
-            <div className="grid grid-cols-2 gap-4 border-b border-slate-100 pb-3">
-              <div>
-                <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400">
-                  Ticket Number
-                </span>
-                <strong className="mt-0.5 block font-mono text-[13px] font-extrabold text-slate-800">
-                  {ticketNumber}
-                </strong>
-              </div>
-              <div>
-                <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400">
-                  Train / Coach / Seat
-                </span>
-                <strong className="mt-0.5 block font-mono text-[13px] font-extrabold text-slate-700">
-                  {trainCoachSeat}
-                </strong>
-              </div>
-            </div>
-
-            {/* Price Breakdown: Price: 162.00 | VAT: 24.30 | Total: 186.30 */}
-            {showFare && (
-            <div className="rounded-xl bg-slate-50 p-3.5 border border-slate-200">
-              <div className="mb-2 flex items-center justify-between border-b border-slate-200/80 pb-1.5">
-                <span className="text-[9.5px] font-black uppercase tracking-wider text-slate-500">
+          {/* FARE BREAKDOWN (EDITABLE — PRESERVED) */}
+          {showFare && (
+            <div className="mt-4 rounded-xl border border-neutral-200 bg-white p-3.5">
+              <div className="mb-2 flex items-center justify-between border-b border-neutral-100 pb-1.5">
+                <span className="text-[9.5px] font-extrabold uppercase tracking-[0.1em] text-neutral-500">
                   Fare Breakdown (Tarif)
                 </span>
                 {onUpdatePrice && (
@@ -376,10 +418,10 @@ export function HhrBoardingPass({
                         setPriceInput(priceVal);
                         setVatInput(vatVal);
                         setTotalInput(totalVal);
-                        setCurrencyInput((view?.fields?.currency?.value as string) || "SAR");
+                        setCurrencyInput(currencyCode);
                       }
                     }}
-                    className="hhr-no-print inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[9px] font-extrabold text-[#16325c] border border-slate-300 hover:bg-slate-100 transition shadow-2xs"
+                    className="hhr-no-print inline-flex items-center gap-1 rounded border border-neutral-300 bg-white px-2 py-0.5 text-[9px] font-bold text-neutral-800 hover:bg-neutral-50 transition"
                   >
                     <Edit3 size={10} />
                     {isEditingPrice ? "Batal" : "Edit Harga"}
@@ -411,7 +453,7 @@ export function HhrBoardingPass({
                   className="hhr-no-print space-y-2 pt-1"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-[9.5px] font-bold text-[#16325c]">Ubah Nilai Tarif Tiket</span>
+                    <span className="text-[9.5px] font-bold text-neutral-800">Ubah Nilai Tarif Tiket</span>
                     <button
                       type="button"
                       onClick={() => {
@@ -423,14 +465,14 @@ export function HhrBoardingPass({
                           setTotalInput(total);
                         }
                       }}
-                      className="inline-flex items-center gap-1 rounded bg-[#16325c] px-2 py-0.5 text-[8.5px] font-bold text-white hover:bg-slate-800"
+                      className="inline-flex items-center gap-1 rounded bg-neutral-900 px-2 py-0.5 text-[8.5px] font-bold text-white hover:bg-neutral-800"
                     >
                       <Calculator size={10} /> Auto 15% VAT
                     </button>
                   </div>
                   <div className="grid grid-cols-3 gap-2">
                     <div>
-                      <label className="block text-[8.5px] font-bold uppercase text-slate-500">Price (Pokok)</label>
+                      <label className="block text-[8.5px] font-bold uppercase text-neutral-500">Price</label>
                       <input
                         type="text"
                         value={priceInput}
@@ -446,27 +488,27 @@ export function HhrBoardingPass({
                           }
                         }}
                         placeholder="162.00"
-                        className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-[#16325c]"
+                        className="mt-0.5 w-full rounded border border-neutral-300 bg-white px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-neutral-900"
                       />
                     </div>
                     <div>
-                      <label className="block text-[8.5px] font-bold uppercase text-slate-500">VAT (PPN)</label>
+                      <label className="block text-[8.5px] font-bold uppercase text-neutral-500">VAT</label>
                       <input
                         type="text"
                         value={vatInput}
                         onChange={(e) => setVatInput(e.target.value)}
                         placeholder="24.30"
-                        className="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-[#16325c]"
+                        className="mt-0.5 w-full rounded border border-neutral-300 bg-white px-2 py-1 font-mono text-[11px] font-bold outline-none focus:border-neutral-900"
                       />
                     </div>
                     <div>
-                      <label className="block text-[8.5px] font-bold uppercase text-[#16325c]">Total</label>
+                      <label className="block text-[8.5px] font-bold uppercase text-neutral-900">Total</label>
                       <input
                         type="text"
                         value={totalInput}
                         onChange={(e) => setTotalInput(e.target.value)}
                         placeholder="186.30"
-                        className="mt-0.5 w-full rounded border-2 border-[#16325c] bg-white px-2 py-1 font-mono text-[11px] font-black text-[#16325c] outline-none"
+                        className="mt-0.5 w-full rounded border-2 border-neutral-900 bg-white px-2 py-1 font-mono text-[11px] font-black text-neutral-950 outline-none"
                       />
                     </div>
                   </div>
@@ -475,14 +517,14 @@ export function HhrBoardingPass({
                     <button
                       type="button"
                       onClick={() => setIsEditingPrice(false)}
-                      className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[9.5px] font-bold text-slate-600 hover:bg-slate-50"
+                      className="rounded border border-neutral-300 bg-white px-2.5 py-1 text-[9.5px] font-bold text-neutral-600 hover:bg-neutral-50"
                     >
                       Batal
                     </button>
                     <button
                       type="submit"
                       disabled={savingPrice}
-                      className="inline-flex items-center gap-1 rounded bg-[#16325c] px-3 py-1 text-[9.5px] font-extrabold text-white hover:bg-slate-800 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded bg-neutral-950 px-3 py-1 text-[9.5px] font-extrabold text-white hover:bg-neutral-800 disabled:opacity-50"
                     >
                       {savingPrice ? <Loader2 size={10} className="animate-spin" /> : <Save size={10} />}
                       Simpan Harga
@@ -490,47 +532,56 @@ export function HhrBoardingPass({
                   </div>
                 </form>
               ) : (
-                <div className="flex items-center justify-between text-xs">
-                  <div className="text-center">
-                    <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                      Fare Price
+                <div className="grid grid-cols-3 divide-x divide-neutral-200 text-center">
+                  <div className="px-1">
+                    <span className="block text-[9px] font-bold uppercase tracking-wider text-neutral-500">
+                      Fare
                     </span>
-                    <span className="font-mono text-xs font-extrabold text-slate-700">
-                      SAR {priceVal}
-                    </span>
-                  </div>
-                  <div className="h-6 w-[1px] bg-slate-200"></div>
-                  <div className="text-center">
-                    <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                      VAT (15%)
-                    </span>
-                    <span className="font-mono text-xs font-extrabold text-slate-700">
-                      SAR {vatVal}
+                    <span className="font-mono text-xs font-extrabold text-neutral-800 tabular-nums">
+                      {currencyCode} {priceVal}
                     </span>
                   </div>
-                  <div className="h-6 w-[1px] bg-slate-200"></div>
-                  <div className="text-center">
-                    <span className="block text-[9px] font-bold uppercase tracking-wider text-[#16325c]">
-                      Total Fare
+                  <div className="px-1">
+                    <span className="block text-[9px] font-bold uppercase tracking-wider text-neutral-500">
+                      VAT
                     </span>
-                    <strong className="font-mono text-sm font-black text-[#16325c]">
-                      SAR {totalVal}
+                    <span className="font-mono text-xs font-extrabold text-neutral-800 tabular-nums">
+                      {currencyCode} {vatVal}
+                    </span>
+                  </div>
+                  <div className="px-1">
+                    <span className="block text-[9px] font-bold uppercase tracking-wider text-neutral-900">
+                      Total
+                    </span>
+                    <strong className="font-mono text-xs font-black text-neutral-950 tabular-nums">
+                      {currencyCode} {totalVal}
                     </strong>
                   </div>
                 </div>
               )}
             </div>
-            )}
-          </div>
+          )}
         </section>
 
-        {/* FOOTER STRIP */}
-        <footer className="bg-slate-900 px-6 py-3 text-center text-white">
-          <p className="text-[9px] font-semibold tracking-wide text-slate-300">
-            ELECTRONIC BOARDING PASS · OFFICIAL TAMIMA HANDLING
+        {/* Minimal neutral footer */}
+        <footer className="border-t border-neutral-200 bg-white px-6 py-3 text-center">
+          <p className="text-[9px] font-bold uppercase tracking-[0.1em] text-neutral-500">
+            {agentTitle ? `${agentTitle.toUpperCase()} · OFFICIAL HHR COPY` : "TAMIMA HAJJ & UMRAH HANDLING · OFFICIAL HHR COPY"}
           </p>
         </footer>
       </article>
+
+      {/* Full-screen brightness-boosted modal displaying the EXACT original HHR QR */}
+      {qrModalOpen && primaryQr && qrImageUrl && (
+        <FullScreenQrModal
+          title={`${originEndpoint.code} → ${destEndpoint.code}`}
+          subtitle={`HHR · ${passengerName} · ${bookingCode}`}
+          qrUrl={qrImageUrl}
+          qrAlt={`Full-screen original HHR QR ${bookingCode}`}
+          metaCells={metaCells}
+          onClose={() => setQrModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

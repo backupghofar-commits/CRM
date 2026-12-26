@@ -30,6 +30,7 @@ import {
 import { TableExportButton } from "@/components/table-export-button";
 import { HotelAutocomplete } from "@/components/hotel-autocomplete";
 import type { HotelMasterItem } from "@/lib/hotel-master";
+import { openExternalUrlAndroidSafe } from "@/lib/android-app";
 
 export type FlightLeg = {
   id: string;
@@ -723,7 +724,7 @@ export function VisaPackageInfoModule({
 
   const openWhatsApp = () => {
     const enc = encodeURIComponent(whatsappText);
-    window.open(`https://api.whatsapp.com/send?text=${enc}`, "_blank", "noopener,noreferrer");
+    openExternalUrlAndroidSafe(`https://api.whatsapp.com/send?text=${enc}`);
   };
 
   const handlePrint = () => {

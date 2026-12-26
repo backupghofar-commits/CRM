@@ -1,5 +1,6 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -13,6 +14,7 @@ import {
   FileText,
   Layers,
   Maximize2,
+  MessageCircle,
   Minimize2,
   Palette,
   Printer,
@@ -25,6 +27,7 @@ import {
   Sliders,
   SlidersHorizontal,
   Sparkles,
+  Ticket,
   TrainFront,
   Type,
   Users,
@@ -40,26 +43,54 @@ import {
   type PaperSize,
   type PrintOrientationMode,
 } from "@/lib/print-layout";
-import { type PaymentTenor } from "@/lib/calc";
+import {
+  formatTimeDisplay,
+  parseRouteSegments,
+} from "@/lib/hhr-ticket-model";
+import { exportElementToPdf } from "@/lib/report-pdf";
+import {
+  normalizeContactPersonName,
+  normalizeContactPersonPhone,
+  normalizeHcnResvNumber,
+  sanitizeExternalPaymentMethod,
+  sanitizeExternalText,
+  stripServiceCompositionAndPrice,
+  type PaymentTenor,
+} from "@/lib/calc";
 import {
   allocateTenorMilestones,
+  applyVoucherAudienceIsolation,
   normalizeInvoice,
   normalizeConfirmationLetter,
   normalizeCashReceipt,
+  normalizeReservationVoucher,
   normalizeDocumentDesign,
   DEFAULT_DOCUMENT_DESIGN,
   THEME_COLOR_PRESETS,
   type CashReceiptSnapshot,
   type ConfirmationLetterSnapshot,
   type InvoiceSnapshot,
+  type ReservationVoucherSnapshot,
   type DocumentDesignSettings,
   type DocumentThemeColor,
+  terbilangId,
   type DocumentHeaderStyle,
   type DocumentFontFamily,
   type DocumentDensity,
   type DocumentWatermark,
   type DocumentReceiptBorder,
 } from "@/lib/invoice";
+import { WhatsAppDraftPanel } from "@/components/whatsapp-draft-panel";
+import {
+  buildClWhatsAppContext,
+  buildInvoiceWhatsAppContext,
+  buildReceiptWhatsAppContext,
+  buildVoucherWhatsAppContext,
+} from "@/lib/whatsapp-draft";
+import {
+  getProductCapabilities,
+  hasRealRouteSegments,
+} from "@/lib/product-components";
 
 /* ==========================================================================
    DESIGN STYLING HELPERS & WATERMARK
@@ -183,6 +214,7 @@ export function InvoicePaper({
   const density = getDensityStyle(d.density);
   const fontFam = getFontFamilyStyle(d.fontFamily);
   const paddingMm = d.paperPaddingMm || 12;
+  const invCaps = getProductCapabilities(invoice.service);
 
   const lines = invoice.lineItems?.length ? invoice.lineItems : [];
   const padded = [...lines, ...Array.from({ length: Math.max(0, 4 - lines.length) }, () => null)];
@@ -438,6 +470,12 @@ export function InvoicePaper({
                 {invoice.bookingReference || invoice.poNumber || "-"}
               </span>
             </div>
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "3px" }}>
+              <span style={{ color: "#64748b" }}>HCN / RESV No.:</span>
+              <span style={{ fontFamily: "monospace", fontWeight: 700, color: invoice.hcnResvNumber ? primary : "#94a3b8" }}>
+                {invoice.hcnResvNumber || "—"}
+              </span>
+            </div>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
               <span style={{ color: "#64748b" }}>Mata Uang Acuan:</span>
               <strong style={{ color: "#0f172a" }}>{invoice.fxPair || invoice.currency || "IDR"}</strong>
@@ -465,9 +503,9 @@ export function InvoicePaper({
             </th>
             <th style={{ padding: density.cellPadding, width: "36px", border: `1px solid ${primary}` }}>QTY</th>
             <th style={{ padding: density.cellPadding, width: "42px", border: `1px solid ${primary}` }}>SAT</th>
-            <th style={{ padding: density.cellPadding, width: "70px", border: `1px solid ${primary}` }}>CHECK IN</th>
-            <th style={{ padding: density.cellPadding, width: "70px", border: `1px solid ${primary}` }}>CHECK OUT</th>
-            <th style={{ padding: density.cellPadding, width: "38px", border: `1px solid ${primary}` }}>DUR</th>
+            <th style={{ padding: density.cellPadding, width: "70px", border: `1px solid ${primary}` }}>{invCaps.dateStartLabel}</th>
+            <th style={{ padding: density.cellPadding, width: "70px", border: `1px solid ${primary}` }}>{invCaps.dateEndLabel}</th>
+            <th style={{ padding: density.cellPadding, width: "38px", border: `1px solid ${primary}` }}>{invCaps.durLabel}</th>
             <th style={{ padding: density.cellPadding, width: "85px", textAlign: "right", border: `1px solid ${primary}` }}>
               HARGA
             </th>
@@ -545,26 +583,132 @@ export function InvoicePaper({
           ))}
         </tbody>
       </table>
+      {invoice.lineItems.some((l) => l.ignoreDayMultiplier) && (
+        <div
+          style={{
+            marginTop: "4px",
+            fontSize: "8.5px",
+            color: "#64748b",
+            fontStyle: "italic",
+          }}
+        >
+          * Perhitungan item LA B2B menggunakan rumus <strong>Qty × Harga Satuan</strong> (dikurangi diskon bila ada). Kolom DUR merupakan informasi jadwal dan tidak dikalikan ke total harga.
+        </div>
+      )}
 
-      {/* TOTAL BAR */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          background: primary,
-          color: "#ffffff",
-          padding: "7px 12px",
-          marginTop: "-1px",
-          fontWeight: 800,
-          fontSize: "11px",
-        }}
-      >
-        <span style={{ letterSpacing: "0.5px" }}>SUBTOTAL TAGIHAN</span>
-        <strong style={{ fontSize: "13px", fontFamily: "monospace" }}>
-          {money(invoice.amountForeign || invoice.subtotal || invoice.total, invoice.fxPair || invoice.currency)}
-        </strong>
-      </div>
+      {/* AUTHORIZED CLIENT ADMIN FEES (ONLY WHEN EXPLICITLY AUTHORIZED) */}
+      {Array.isArray(invoice.authorizedClientFees) && invoice.authorizedClientFees.length > 0 && (
+        <section
+          style={{
+            marginTop: "8px",
+            border: "1px solid #cbd5e1",
+            borderRadius: "4px",
+            overflow: "hidden",
+          }}
+        >
+          <div
+            style={{
+              background: "#f8fafc",
+              borderBottom: "1px solid #cbd5e1",
+              padding: "4px 8px",
+              fontSize: "9px",
+              fontWeight: 800,
+              color: primary,
+              textTransform: "uppercase",
+              letterSpacing: "0.4px",
+            }}
+          >
+            RINCIAN BIAYA ADMINISTRASI TEROTORISASI (CLIENT-AUTHORIZED FEE)
+          </div>
+          <table
+            style={{
+              width: "100%",
+              borderCollapse: "collapse",
+              fontSize: "9px",
+            }}
+          >
+            <thead>
+              <tr style={{ background: "#f8fafc", color: "#475569", borderBottom: "1px solid #e2e8f0" }}>
+                <th style={{ padding: "3px 6px", textAlign: "left" }}>REF / OTORISASI</th>
+                <th style={{ padding: "3px 6px", textAlign: "left" }}>KETERANGAN</th>
+                <th style={{ padding: "3px 6px", textAlign: "left" }}>BUKTI</th>
+                <th style={{ padding: "3px 6px", textAlign: "right" }}>NOMINAL</th>
+                <th style={{ padding: "3px 6px", textAlign: "right" }}>SETARA IDR</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invoice.authorizedClientFees.map((fee, idx) => (
+                <tr key={fee.id || idx} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                  <td style={{ padding: "3px 6px", fontFamily: "monospace", fontWeight: 700, color: primary }}>
+                    <div>{fee.authorizationRef}</div>
+                    {fee.feeNumber && <div style={{ fontSize: "7.5px", color: "#64748b", fontWeight: 600 }}>{fee.feeNumber}</div>}
+                  </td>
+                  <td style={{ padding: "3px 6px", color: "#1e293b" }}>{fee.description}</td>
+                  <td style={{ padding: "3px 6px", fontFamily: "monospace", color: "#475569" }}>{fee.evidenceRef}</td>
+                  <td style={{ padding: "3px 6px", textAlign: "right", fontFamily: "monospace", fontWeight: 600 }}>
+                    {money(fee.amount, fee.currency)}
+                  </td>
+                  <td style={{ padding: "3px 6px", textAlign: "right", fontFamily: "monospace", fontWeight: 700 }}>
+                    {money(fee.idrAmount, "IDR")}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* GROSS / ADMIN FEE / NET TOTAL BAR */}
+      {(() => {
+        const invCcy = invoice.fxPair || invoice.currency || "IDR";
+        const grossForeign = invoice.grossAmount ?? invoice.subtotal ?? 0;
+        const adminFeeForeign = invoice.adminFeeAmount ?? 0;
+        const netForeign = invoice.netAmount ?? invoice.amountForeign ?? (grossForeign + adminFeeForeign);
+        return (
+          <div style={{ marginTop: "-1px", border: `1px solid ${primary}` }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr 1fr",
+                background: "#f8fafc",
+                color: "#0f172a",
+                borderBottom: `1px solid ${primary}40`,
+                fontSize: "9.5px",
+              }}
+            >
+              <div style={{ padding: "5px 10px", borderRight: "1px solid #e2e8f0", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontWeight: 700, color: "#475569" }}>GROSS AMOUNT</span>
+                <strong style={{ fontFamily: "monospace" }}>{money(grossForeign, invCcy)}</strong>
+              </div>
+              <div style={{ padding: "5px 10px", borderRight: "1px solid #e2e8f0", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontWeight: 700, color: "#475569" }}>ADMINISTRATIVE FEE</span>
+                <strong style={{ fontFamily: "monospace" }}>{money(adminFeeForeign, invCcy)}</strong>
+              </div>
+              <div style={{ padding: "5px 10px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontWeight: 800, color: primary }}>NET AMOUNT</span>
+                <strong style={{ fontFamily: "monospace", color: primary }}>{money(netForeign, invCcy)}</strong>
+              </div>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                background: primary,
+                color: "#ffffff",
+                padding: "7px 12px",
+                fontWeight: 800,
+                fontSize: "11px",
+              }}
+            >
+              <span style={{ letterSpacing: "0.5px" }}>NET AMOUNT TAGIHAN ({invCcy})</span>
+              <strong style={{ fontSize: "13px", fontFamily: "monospace" }}>
+                {money(netForeign || invoice.total, invCcy)}
+              </strong>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* JADWAL TERMIN PEMBAYARAN (PAYMENT TENOR) */}
       {Boolean(invoice.paymentTenor?.milestones?.length) && (() => {
@@ -620,16 +764,9 @@ export function InvoicePaper({
                 </span>
               </div>
               <div style={{ fontSize: "9px", color: "#475569" }}>
-                {invCur === "IDR" ? (
-                  <strong style={{ fontFamily: "monospace", color: primary }}>Mata Uang Lokal (IDR)</strong>
-                ) : (
-                  <>
-                    {isActualTenor ? "Kurs Efektif / Acuan:" : "Kurs Acuan Manual:"}{" "}
-                    <strong style={{ fontFamily: "monospace", color: primary }}>
-                      Rp {curRate.toLocaleString("id-ID")} / {invCur}
-                    </strong>
-                  </>
-                )}
+                <strong style={{ fontFamily: "monospace", color: primary }}>
+                  {invCur === "IDR" ? "Mata Uang Lokal (IDR)" : `Mata Uang Tagihan: ${invCur}`}
+                </strong>
               </div>
             </div>
 
@@ -663,11 +800,6 @@ export function InvoicePaper({
                       </td>
                       <td style={{ padding: "4px 8px", fontWeight: 600, color: "#1e293b" }}>
                         <div>{m.name}</div>
-                        {isActualTenor && m.prevailingRate && m.prevailingRate !== 1 && (
-                          <div style={{ fontSize: "8px", color: "#64748b", fontWeight: 500 }}>
-                            Kurs Berlaku: Rp {Number(m.prevailingRate).toLocaleString("id-ID")} {m.paymentCurrency ? `(${m.paymentCurrency})` : ""}
-                          </div>
-                        )}
                       </td>
                       <td style={{ padding: "4px 8px", textAlign: "center", fontFamily: "monospace" }}>
                         {dmy(m.dueDate)}
@@ -707,6 +839,24 @@ export function InvoicePaper({
       })()}
 
       {/* LOWER SECTION: PRODUCT DETAIL, TERMS, & SETTLEMENT BOX */}
+      {(() => {
+        const invCcy = (invoice.fxPair || invoice.currency || "IDR").toUpperCase();
+        const effRate = invCcy === "IDR" ? 1 : (Number(invoice.fxRate || invoice.manualExchangeRate || 0) || 1);
+        const grossOrig = invoice.grossAmount ?? invoice.subtotal ?? 0;
+        const adminFeeOrig = invoice.adminFeeAmount ?? 0;
+        const netOrig = invoice.netAmount ?? invoice.amountForeign ?? invoice.subtotal ?? 0;
+        const depositOrig = invCcy === "IDR"
+          ? (invoice.deposit || 0)
+          : (effRate > 0 ? Math.round(((invoice.deposit || 0) / effRate) * 100) / 100 : 0);
+        const remainingOrig = invCcy === "IDR"
+          ? (invoice.remaining || 0)
+          : Math.max(0, Math.round((netOrig - depositOrig) * 100) / 100);
+        const isPaidOff = remainingOrig <= 0.009;
+        const remainingTerbilang = isPaidOff
+          ? `LUNAS (${terbilangId(0, invCcy)})`
+          : terbilangId(remainingOrig, invCcy);
+        return (
+          <>
       <div
         style={{
           display: "grid",
@@ -814,13 +964,48 @@ export function InvoicePaper({
                 borderBottom: "1px solid #f1f5f9",
               }}
             >
-              <span style={{ color: "#64748b" }}>
-                {(invoice.fxPair || invoice.currency) === "IDR" ? "Mata Uang Tagihan:" : `Kurs ${invoice.fxPair || "SAR"} → IDR:`}
-              </span>
+              <span style={{ color: "#64748b" }}>GROSS AMOUNT ({invCcy}):</span>
+              <strong style={{ fontFamily: "monospace", color: "#0f172a" }}>
+                {money(grossOrig, invCcy)}
+              </strong>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                padding: "3px 0",
+                borderBottom: "1px solid #f1f5f9",
+              }}
+            >
+              <span style={{ color: "#64748b" }}>ADMINISTRATIVE FEE:</span>
+              <strong style={{ fontFamily: "monospace", color: adminFeeOrig > 0 ? "#b45309" : "#64748b" }}>
+                {money(adminFeeOrig, invCcy)}
+              </strong>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                padding: "3px 0",
+                borderBottom: "1px solid #f1f5f9",
+              }}
+            >
+              <span style={{ color: "#64748b" }}>NET AMOUNT ({invCcy}):</span>
+              <strong style={{ fontFamily: "monospace", color: primary }}>
+                {money(netOrig, invCcy)}
+              </strong>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                padding: "3px 0",
+                borderBottom: "1px solid #f1f5f9",
+              }}
+            >
+              <span style={{ color: "#64748b" }}>Mata Uang Tagihan:</span>
               <strong style={{ fontFamily: "monospace", color: "#334155" }}>
-                {(invoice.fxPair || invoice.currency) === "IDR"
-                  ? "IDR (Lokal)"
-                  : `IDR ${Number(invoice.fxRate || 0).toLocaleString("id-ID")}`}
+                {invCcy === "IDR" ? "IDR (Lokal)" : invCcy}
               </strong>
             </div>
             <div
@@ -831,33 +1016,15 @@ export function InvoicePaper({
                 borderBottom: "1px solid #f1f5f9",
               }}
             >
-              <span style={{ color: "#64748b" }}>Uang Muka / DP:</span>
+              <span style={{ color: "#64748b" }}>Uang Muka / DP ({invCcy}):</span>
               <strong style={{ fontFamily: "monospace", color: "#059669" }}>
-                {money(invoice.deposit || 0, "IDR")}
-              </strong>
-            </div>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                padding: "3px 0",
-                borderBottom: "1px solid #f1f5f9",
-              }}
-            >
-              <span style={{ color: "#64748b" }}>Sisa Pembayaran:</span>
-              <strong
-                style={{
-                  fontFamily: "monospace",
-                  color: invoice.remaining > 0 ? "#b91c1c" : "#059669",
-                }}
-              >
-                {money(invoice.remaining || 0, "IDR")}
+                {money(depositOrig, invCcy)}
               </strong>
             </div>
 
             <div
               style={{
-                background: primary,
+                background: isPaidOff ? "#059669" : primary,
                 color: "#ffffff",
                 padding: "6px 8px",
                 borderRadius: "4px",
@@ -867,10 +1034,25 @@ export function InvoicePaper({
                 alignItems: "center",
               }}
             >
-              <span style={{ fontSize: "9px", fontWeight: 700 }}>JUMLAH IDR:</span>
-              <strong style={{ fontSize: "12px", fontFamily: "monospace" }}>
-                {money(invoice.amountIdr || invoice.total || 0, "IDR")}
-              </strong>
+              {isPaidOff ? (
+                <>
+                  <span style={{ fontSize: "9px", fontWeight: 700, textTransform: "uppercase" }}>
+                    STATUS AKHIR PEMBAYARAN:
+                  </span>
+                  <strong style={{ fontSize: "12px", letterSpacing: "0.8px" }}>
+                    LUNAS
+                  </strong>
+                </>
+              ) : (
+                <>
+                  <span style={{ fontSize: "9px", fontWeight: 700, textTransform: "uppercase" }}>
+                    KEKURANGAN PEMBAYARAN ({invCcy}):
+                  </span>
+                  <strong style={{ fontSize: "12px", fontFamily: "monospace" }}>
+                    {money(remainingOrig, invCcy)}
+                  </strong>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -891,12 +1073,15 @@ export function InvoicePaper({
         }}
       >
         <span style={{ fontWeight: 800, color: primary, textTransform: "uppercase" }}>
-          TERBILANG:
+          TERBILANG (SISA TAGIHAN):
         </span>
         <span style={{ fontStyle: "italic", color: "#334155", fontWeight: 600 }}>
-          {invoice.terbilang || "-"}
+          {remainingTerbilang}
         </span>
       </div>
+          </>
+        );
+      })()}
 
       {/* BANK REMITTANCE INSTRUCTIONS */}
       {d.showBankDetails && (
@@ -1158,6 +1343,7 @@ export function ConfirmationLetterPaper({
   const density = getDensityStyle(d.density);
   const fontFam = getFontFamilyStyle(d.fontFamily);
   const paddingMm = d.paperPaddingMm || 12;
+  const clCaps = getProductCapabilities(letter.serviceType);
 
   const sellerAddress = [letter.sellerAddress, letter.sellerPhone, letter.sellerEmail]
     .filter(Boolean)
@@ -1334,6 +1520,11 @@ export function ConfirmationLetterPaper({
             <div style={{ fontSize: "9.5px", color: "#64748b", marginTop: "3px" }}>
               Ref Booking: <strong style={{ color: primary, fontFamily: "monospace" }}>{letter.bookingReference}</strong>
             </div>
+            {Boolean(letter.hcnResvNumber) && (
+              <div style={{ fontSize: "9.5px", color: "#64748b", marginTop: "2px" }}>
+                HCN / RESV No.: <strong style={{ color: primary, fontFamily: "monospace" }}>{letter.hcnResvNumber}</strong>
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -1350,22 +1541,168 @@ export function ConfirmationLetterPaper({
             textTransform: "uppercase",
           }}
         >
-          {letter.serviceType === "Hotel"
-            ? "SURAT KONFIRMASI RESERVASI AKOMODASI & HOTEL"
-            : letter.serviceType === "Ticket"
-            ? "SURAT KONFIRMASI PEMESANAN TIKET PENERBANGAN"
-            : letter.serviceType === "Vehicle"
-            ? "SURAT KONFIRMASI ARMADA & TRANSPORTASI"
-            : letter.serviceType === "Haramain"
-            ? "SURAT KONFIRMASI TIKET KERETA CEPAT HARAMAIN (HHR)"
-            : letter.serviceType === "Visa"
-            ? "SURAT KONFIRMASI PENGURUSAN VISA & DOKUMEN"
-            : "SURAT KONFIRMASI LAYANAN & FASILITAS"}
+          {clCaps.clHeading}
         </h2>
         <div style={{ fontSize: "10px", color: "#64748b", fontStyle: "italic", marginTop: "2px" }}>
           Official Booking Confirmation · Service Allocation &amp; Financial Terms ({letter.serviceType || "Travel Service"})
         </div>
       </div>
+
+      {/* ROUTE PASS BANNER (ONLY for route-based products with real route stops — never Hotel or Visa) */}
+      {(() => {
+        if (!clCaps.hasRoute) return null;
+        const routeCandidate =
+          (clCaps.category === "ticket" && letter.flightDeparture) ||
+          (clCaps.category === "haramain" && (letter.transportRoute || letter.trainHhr)) ||
+          (clCaps.category === "vehicle" && letter.transportRoute) ||
+          (clCaps.category === "la" || clCaps.category === "other"
+            ? letter.transportRoute || letter.flightDeparture || letter.trainHhr
+            : "") ||
+          "";
+        if (!hasRealRouteSegments(routeCandidate)) return null;
+        const segments = parseRouteSegments(routeCandidate);
+        if (segments.length < 2) return null;
+        const isMulti = segments.length > 2;
+        const origin = segments[0];
+        const dest = segments[segments.length - 1];
+        const rawTimeHint = formatTimeDisplay(
+          clCaps.hasFlight ? letter.flightDeparture : clCaps.hasTrain ? letter.trainHhr : ""
+        );
+        const timeStart = /\d{2}:\d{2}/.test(rawTimeHint) ? rawTimeHint : "—";
+        const timeEnd = "—";
+        const modeLabel = clCaps.routeBannerLabel || "SERVICE ROUTE PASS";
+        const carrierText =
+          (clCaps.hasFlight && letter.airlineCarrier) ||
+          (clCaps.hasTransport && letter.transportType) ||
+          (clCaps.hasTrain && letter.trainHhr) ||
+          letter.serviceType ||
+          "Route Service";
+        return (
+          <section
+            style={{
+              border: "1.5px solid #0f172a",
+              borderRadius: "8px",
+              overflow: "hidden",
+              marginBottom: "12px",
+              background: "#ffffff",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+                padding: "6px 12px",
+                background: "#f8fafc",
+                borderBottom: "1px solid #e2e8f0",
+                fontSize: "8.5px",
+                fontWeight: 800,
+                letterSpacing: "0.08em",
+                color: "#475569",
+                textTransform: "uppercase",
+              }}
+            >
+              <span>{modeLabel} · {carrierText}</span>
+              <span style={{ fontVariantNumeric: "tabular-nums", color: "#0f172a" }}>
+                {dmy(letter.departureDate)}{letter.returnDate ? ` – ${dmy(letter.returnDate)}` : ""}
+              </span>
+            </div>
+            <div style={{ padding: "12px 14px" }}>
+              {isMulti ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: "8px",
+                    fontSize: "22px",
+                    fontWeight: 900,
+                    letterSpacing: "-0.02em",
+                    color: "#0f172a",
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  {segments.map((seg, i) => (
+                    <React.Fragment key={`${seg.code}-${i}`}>
+                      <span>{seg.code}</span>
+                      {i < segments.length - 1 && (
+                        <span style={{ color: "#94a3b8", fontSize: "16px", fontWeight: 700 }}>→</span>
+                      )}
+                    </React.Fragment>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "minmax(0,1fr) auto minmax(0,1fr)",
+                    alignItems: "center",
+                    gap: "12px",
+                  }}
+                >
+                  <div style={{ textAlign: "left" }}>
+                    <div style={{ fontSize: "30px", fontWeight: 900, lineHeight: 1, letterSpacing: "-0.03em", color: "#0f172a", fontVariantNumeric: "tabular-nums" }}>
+                      {origin.code}
+                    </div>
+                    <div style={{ fontSize: "9.5px", fontWeight: 600, color: "#475569", marginTop: "3px" }}>
+                      {origin.name}
+                    </div>
+                  </div>
+                  <div style={{ textAlign: "center", padding: "0 6px" }}>
+                    <div style={{ fontSize: "20px", fontWeight: 700, color: "#64748b", lineHeight: 1 }}>→</div>
+                    {(timeStart !== "—" || timeEnd !== "—") && (
+                      <div style={{ fontSize: "9px", fontWeight: 800, color: "#0f172a", marginTop: "3px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
+                        {timeStart !== "—" ? timeStart : ""}{timeEnd !== "—" ? ` – ${timeEnd}` : ""}
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <div style={{ fontSize: "30px", fontWeight: 900, lineHeight: 1, letterSpacing: "-0.03em", color: "#0f172a", fontVariantNumeric: "tabular-nums" }}>
+                      {dest.code}
+                    </div>
+                    <div style={{ fontSize: "9.5px", fontWeight: 600, color: "#475569", marginTop: "3px" }}>
+                      {dest.name}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(4, minmax(0,1fr))",
+                borderTop: "1px solid #e2e8f0",
+                background: "#f8fafc",
+                textAlign: "center",
+              }}
+            >
+              {[
+                { k: "Ref / HCN", v: letter.hcnResvNumber || letter.bookingReference || "—" },
+                { k: "Schedule", v: timeStart !== "—" ? timeStart : dmy(letter.departureDate) },
+                { k: "Pax / Qty", v: letter.paxCount > 0 ? `${letter.paxCount} Pax` : "—" },
+                { k: "Service", v: letter.serviceType || "Route" },
+              ].map((cell, ci) => (
+                <div
+                  key={cell.k}
+                  style={{
+                    padding: "6px 8px",
+                    borderRight: ci < 3 ? "1px solid #e2e8f0" : "none",
+                  }}
+                >
+                  <div style={{ fontSize: "7.5px", fontWeight: 800, letterSpacing: "0.08em", color: "#64748b", textTransform: "uppercase" }}>
+                    {cell.k}
+                  </div>
+                  <div style={{ fontSize: "11px", fontWeight: 900, color: "#0f172a", marginTop: "1px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {cell.v}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* GROUP / BOOKING OVERVIEW CARD */}
       <section
@@ -1401,7 +1738,13 @@ export function ConfirmationLetterPaper({
         >
           <div>
             <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>Nama Layanan / Grup:</span>
-            <strong style={{ color: "#0f172a" }}>{letter.groupName}</strong>
+            <strong style={{ color: "#0f172a" }}>{stripServiceCompositionAndPrice(letter.groupName) || letter.groupName}</strong>
+          </div>
+          <div>
+            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>Nomor HCN / RESV:</span>
+            <strong style={{ color: letter.hcnResvNumber ? primary : "#94a3b8", fontFamily: "monospace" }}>
+              {letter.hcnResvNumber || "—"}
+            </strong>
           </div>
           {Boolean(letter.programDuration) && (
             <div>
@@ -1419,18 +1762,18 @@ export function ConfirmationLetterPaper({
             </strong>
           </div>
           <div>
-            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>Tanggal / Periode Layanan:</span>
+            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>{clCaps.periodLabel}</span>
             <strong style={{ color: "#0f172a" }}>
               {dmy(letter.departureDate)}{letter.returnDate ? ` – ${dmy(letter.returnDate)}` : ""}
             </strong>
           </div>
-          {Boolean(letter.airlineCarrier) && (
+          {clCaps.hasFlight && Boolean(letter.airlineCarrier) && (
             <div>
               <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>Maskapai / Penerbangan:</span>
               <strong style={{ color: "#0f172a" }}>{letter.airlineCarrier}</strong>
             </div>
           )}
-          {Boolean(letter.flightDeparture) && (
+          {clCaps.hasFlight && Boolean(letter.flightDeparture) && (
             <div>
               <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>Rute Penerbangan:</span>
               <span style={{ color: "#334155", fontSize: "9.5px", fontWeight: 600 }}>
@@ -1438,11 +1781,19 @@ export function ConfirmationLetterPaper({
               </span>
             </div>
           )}
+          {(clCaps.hasFlight || clCaps.hasTrain || clCaps.hasTransport) && Boolean(letter.tripType || letter.seatClass) && (
+            <div>
+              <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>Tipe Trip &amp; Kelas Kursi:</span>
+              <strong style={{ color: primary, fontSize: "9.5px" }}>
+                {[letter.tripType, letter.seatClass].filter(Boolean).join(" · ")}
+              </strong>
+            </div>
+          )}
         </div>
       </section>
 
       {/* CONFIRMED HOTELS TABLE */}
-      {d.clShowHotelsTable && letter.hotels.length > 0 && (
+      {clCaps.hasHotels && d.clShowHotelsTable && letter.hotels.length > 0 && (
         <section
           style={{
             border: "1px solid #cbd5e1",
@@ -1563,12 +1914,14 @@ export function ConfirmationLetterPaper({
         </section>
       )}
 
-      {/* TRANSPORT, TRAIN, & VISA (ONLY WHEN APPLICABLE TO THIS BOOKING) */}
+      {/* TRANSPORT, TRAIN, & VISA (ONLY WHEN APPLICABLE TO THIS PRODUCT) */}
       {(() => {
-        const showTransportCard =
-          d.clShowTransport &&
-          (Boolean(letter.transportType) || Boolean(letter.transportRoute) || (d.clShowHhr && Boolean(letter.trainHhr)));
-        const showVisaCard = d.clShowVisaHandling && Boolean(letter.visaInfo);
+        const showTransportDetails =
+          clCaps.hasTransport &&
+          (Boolean(letter.transportType) || (Boolean(letter.transportRoute) && hasRealRouteSegments(letter.transportRoute)));
+        const showHhrDetails = clCaps.hasTrain && d.clShowHhr && Boolean(letter.trainHhr);
+        const showTransportCard = d.clShowTransport && (showTransportDetails || showHhrDetails);
+        const showVisaCard = clCaps.hasVisa && d.clShowVisaHandling && Boolean(letter.visaInfo);
         if (!showTransportCard && !showVisaCard) return null;
         return (
           <section
@@ -1592,25 +1945,35 @@ export function ConfirmationLetterPaper({
                     textTransform: "uppercase",
                   }}
                 >
-                  TRANSPORTASI &amp; PERJALANAN DARAT
+                  {showHhrDetails && !showTransportDetails
+                    ? "KERETA CEPAT HARAMAIN (HHR)"
+                    : "TRANSPORTASI & PERJALANAN DARAT"}
                 </div>
                 <div style={{ padding: "8px", fontSize: "9.5px", lineHeight: 1.45 }}>
-                  {Boolean(letter.transportType) && (
+                  {clCaps.hasTransport && Boolean(letter.transportType) && (
                     <div>
                       <span style={{ color: "#64748b" }}>Armada / Kendaraan:</span>{" "}
                       <strong>{letter.transportType}</strong>
                     </div>
                   )}
-                  {Boolean(letter.transportRoute) && (
+                  {clCaps.hasTransport && Boolean(letter.transportRoute) && hasRealRouteSegments(letter.transportRoute) && (
                     <div style={{ marginTop: "2px" }}>
                       <span style={{ color: "#64748b" }}>Rute Layanan:</span>{" "}
                       <span style={{ color: "#334155" }}>{letter.transportRoute}</span>
                     </div>
                   )}
-                  {d.clShowHhr && Boolean(letter.trainHhr) && (
+                  {showHhrDetails && (
                     <div style={{ marginTop: "2px" }}>
                       <span style={{ color: "#64748b" }}>Kereta Cepat HHR:</span>{" "}
                       <span style={{ color: primary, fontWeight: 600 }}>{letter.trainHhr}</span>
+                    </div>
+                  )}
+                  {Boolean(letter.tripType || letter.seatClass) && (
+                    <div style={{ marginTop: "2px" }}>
+                      <span style={{ color: "#64748b" }}>Tipe Trip / Kelas Kursi:</span>{" "}
+                      <strong style={{ color: primary }}>
+                        {[letter.tripType, letter.seatClass].filter(Boolean).join(" · ")}
+                      </strong>
                     </div>
                   )}
                 </div>
@@ -1683,23 +2046,18 @@ export function ConfirmationLetterPaper({
 
           <div>
             <div style={{ fontSize: "9px", fontWeight: 800, color: "#64748b", textTransform: "uppercase" }}>
-              SISA PELUNASAN:
+              {letter.balanceDue <= 0.009 ? "STATUS AKHIR PEMBAYARAN:" : "SISA PELUNASAN:"}
             </div>
-            <strong style={{ fontSize: "13px", color: "#b91c1c", fontFamily: "monospace" }}>
-              {money(letter.balanceDue, letter.currency)}
+            <strong
+              style={{
+                fontSize: "13px",
+                color: letter.balanceDue <= 0.009 ? "#059669" : "#b91c1c",
+                fontFamily: "monospace",
+              }}
+            >
+              {letter.balanceDue <= 0.009 ? "LUNAS" : money(letter.balanceDue, letter.currency)}
             </strong>
           </div>
-
-          {Boolean(letter.paymentTenor?.manualExchangeRate || letter.manualExchangeRate) && (
-            <div>
-              <div style={{ fontSize: "9px", fontWeight: 800, color: "#64748b", textTransform: "uppercase" }}>
-                KURS ACUAN MANUAL:
-              </div>
-              <strong style={{ fontSize: "12px", color: primary, fontFamily: "monospace" }}>
-                Rp {(letter.paymentTenor?.manualExchangeRate || letter.manualExchangeRate || 1).toLocaleString("id-ID")} / {letter.currency}
-              </strong>
-            </div>
-          )}
 
           <div style={{ textAlign: "right" }}>
             <div style={{ fontSize: "9px", fontWeight: 800, color: "#64748b", textTransform: "uppercase" }}>
@@ -1770,16 +2128,9 @@ export function ConfirmationLetterPaper({
                 </span>
               </div>
               <div style={{ fontSize: "9px", color: "#475569" }}>
-                {letter.currency === "IDR" ? (
-                  <strong style={{ fontFamily: "monospace", color: primary }}>Mata Uang Lokal (IDR)</strong>
-                ) : (
-                  <>
-                    {isActualTenor ? "Kurs Efektif / Acuan:" : "Kurs Acuan Manual:"}{" "}
-                    <strong style={{ fontFamily: "monospace", color: primary }}>
-                      Rp {curRate.toLocaleString("id-ID")} / {letter.currency}
-                    </strong>
-                  </>
-                )}
+                <strong style={{ fontFamily: "monospace", color: primary }}>
+                  {letter.currency === "IDR" ? "Mata Uang Lokal (IDR)" : `Mata Uang Tagihan: ${letter.currency}`}
+                </strong>
               </div>
             </div>
 
@@ -1813,11 +2164,6 @@ export function ConfirmationLetterPaper({
                       </td>
                       <td style={{ padding: "4px 8px", fontWeight: 600, color: "#1e293b" }}>
                         <div>{m.name}</div>
-                        {isActualTenor && m.prevailingRate && m.prevailingRate !== 1 && (
-                          <div style={{ fontSize: "8px", color: "#64748b", fontWeight: 500 }}>
-                            Kurs Berlaku: Rp {Number(m.prevailingRate).toLocaleString("id-ID")} {m.paymentCurrency ? `(${m.paymentCurrency})` : ""}
-                          </div>
-                        )}
                       </td>
                       <td style={{ padding: "4px 8px", textAlign: "center", fontFamily: "monospace" }}>
                         {dmy(m.dueDate)}
@@ -2055,6 +2401,10 @@ export function CashReceiptPaper({
   const density = getDensityStyle(d.density);
   const fontFam = getFontFamilyStyle(d.fontFamily);
   const paddingMm = d.paperPaddingMm || 12;
+  const isVendorDisbursement = receipt.receiptDirection === "out";
+  const receiptAudience = isVendorDisbursement ? "VENDOR" : "AGENT";
+  const safeForPayment = sanitizeExternalText(receipt.forPayment, receiptAudience) || receipt.forPayment;
+  const safeMethodLabel = sanitizeExternalPaymentMethod(receipt.paymentMethod, receiptAudience);
 
   const borderStyles: React.CSSProperties =
     d.receiptBorderStyle === "double"
@@ -2228,7 +2578,7 @@ export function CashReceiptPaper({
             }}
           >
             <span style={{ fontSize: "10.5px", fontWeight: 700, color: "#475569" }}>
-              Telah Diterima Dari :
+              {isVendorDisbursement ? "Dibayarkan Kepada :" : "Telah Diterima Dari :"}
             </span>
             <div style={{ fontSize: "12px", fontWeight: 800, color: "#0f172a" }}>
               {receipt.receivedFromCompany && receipt.receivedFromCompany !== receipt.receivedFrom
@@ -2283,7 +2633,7 @@ export function CashReceiptPaper({
               Untuk Pembayaran :
             </span>
             <div style={{ fontSize: "11px", color: "#1e293b", lineHeight: 1.4 }}>
-              <strong>{receipt.forPayment}</strong>
+              <strong>{safeForPayment}</strong>
               {(receipt.bookingReference || receipt.paymentTermin || receipt.paymentTenorMilestone) && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", fontSize: "10px", color: "#64748b", marginTop: "3px" }}>
                   {receipt.bookingReference && (
@@ -2291,14 +2641,14 @@ export function CashReceiptPaper({
                       Ref Booking: <span style={{ fontFamily: "monospace", color: primary, fontWeight: 700 }}>{receipt.bookingReference}</span>
                     </span>
                   )}
+                  {Boolean(receipt.hcnResvNumber) && (
+                    <span style={{ background: "#f8fafc", border: "1px solid #cbd5e1", padding: "1px 6px", borderRadius: "4px", fontFamily: "monospace", color: primary, fontWeight: 700 }}>
+                      HCN / RESV: {receipt.hcnResvNumber}
+                    </span>
+                  )}
                   {(receipt.paymentTenorMilestone || receipt.paymentTermin) && (
                     <span style={{ background: `${primary}18`, color: primary, padding: "1px 6px", borderRadius: "4px", fontWeight: 700 }}>
                       📌 {receipt.paymentTenorMilestone || receipt.paymentTermin}
-                    </span>
-                  )}
-                  {Boolean(receipt.manualRate || receipt.bookingManualRate) && (
-                    <span style={{ background: "#f1f5f9", padding: "1px 6px", borderRadius: "4px", fontFamily: "monospace", color: "#334155" }}>
-                      Kurs: Rp {(receipt.manualRate || receipt.bookingManualRate || 1).toLocaleString("id-ID")}
                     </span>
                   )}
                 </div>
@@ -2307,123 +2657,147 @@ export function CashReceiptPaper({
           </div>
         </section>
 
-        {/* NOMINAL BOX & AUDIT RECAP */}
-        <section
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1.1fr 0.9fr",
-            gap: "14px",
-            alignItems: "center",
-            margin: "18px 0 14px",
-          }}
-        >
-          {/* BIG NOMINAL AMOUNT BOX */}
-          <div
-            style={{
-              border: `2px solid ${primary}`,
-              borderRadius: "8px",
-              background: `linear-gradient(135deg, ${primary} 0%, ${primary}dd 100%)`,
-              color: "#ffffff",
-              padding: "14px 18px",
-              display: "flex",
-              flexDirection: "column",
-              justifyContent: "center",
-              boxShadow: "0 4px 12px rgba(0, 0, 0, 0.12)",
-            }}
-          >
-            <span
+        {/* NOMINAL BOX & AUDIT RECAP (GROSS / ADMIN FEE / NET) */}
+        {(() => {
+          const rCcy = (receipt.currency || "IDR").toUpperCase();
+          const effRate = rCcy === "IDR" ? 1 : (receipt.manualRate || receipt.bookingManualRate || 1);
+          const grossAmt = receipt.grossAmount ?? receipt.amount;
+          const adminFeeAmt = receipt.adminFeeAmount ?? 0;
+          const netAmt = receipt.netAmount ?? receipt.amount;
+          const grossIdr = receipt.grossIdrAmount ?? Math.round(grossAmt * effRate);
+          const adminFeeIdr = receipt.adminFeeIdrAmount ?? Math.round(adminFeeAmt * effRate);
+          const netIdr = receipt.netIdrAmount ?? Math.round(netAmt * effRate);
+          return (
+            <section
               style={{
-                fontSize: "9px",
-                fontWeight: 800,
-                color: "#93c5fd",
-                letterSpacing: "1px",
-                textTransform: "uppercase",
+                display: "grid",
+                gridTemplateColumns: "1.05fr 0.95fr",
+                gap: "14px",
+                alignItems: "stretch",
+                margin: "18px 0 14px",
               }}
             >
-              JUMLAH PEMBAYARAN DITERIMA:
-            </span>
-            <strong
-              style={{
-                fontSize: "22px",
-                fontFamily: "monospace",
-                fontWeight: 900,
-                letterSpacing: "0.5px",
-                marginTop: "4px",
-              }}
-            >
-              {money(receipt.amount, receipt.currency)}
-            </strong>
-            <span style={{ fontSize: "9px", color: "#e2e8f0", marginTop: "4px" }}>
-              Metode: <strong>{receipt.paymentMethod || "Bank Transfer"}</strong>
-              {receipt.bankName ? ` via ${receipt.bankName}` : ""}
-            </span>
-          </div>
-
-          {/* AUDIT SUMMARY BOX */}
-          <div
-            style={{
-              border: "1px solid #cbd5e1",
-              borderRadius: "8px",
-              background: "#f8fafc",
-              padding: "10px 12px",
-              fontSize: "10px",
-            }}
-          >
-            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
-              <span style={{ color: "#64748b" }}>Tanggal Transaksi:</span>
-              <strong style={{ color: "#0f172a" }}>{dmy(receipt.receiptDate)}</strong>
-            </div>
-            {Boolean(receipt.totalBill) && (
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
-                <span style={{ color: "#64748b" }}>Total Nilai Tagihan:</span>
-                <span style={{ fontFamily: "monospace", color: "#334155" }}>
-                  {money(receipt.totalBill, receipt.currency)}
-                </span>
-              </div>
-            )}
-            {Boolean(receipt.paymentTenorMilestone || receipt.paymentTermin) && (
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
-                <span style={{ color: "#64748b" }}>Alokasi Termin:</span>
-                <span style={{ fontWeight: 700, color: primary }}>
-                  {receipt.paymentTenorMilestone || receipt.paymentTermin}
-                </span>
-              </div>
-            )}
-            {Boolean(receipt.manualRate || receipt.bookingManualRate) && (
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
-                <span style={{ color: "#64748b" }}>Kurs Acuan / Transaksi:</span>
-                <span style={{ fontFamily: "monospace", color: primary, fontWeight: 700 }}>
-                  Rp {(receipt.manualRate || receipt.bookingManualRate || 1).toLocaleString("id-ID")}
-                </span>
-              </div>
-            )}
-            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
-              <span style={{ color: "#64748b" }}>Pembayaran Ini:</span>
-              <span style={{ fontFamily: "monospace", fontWeight: 700, color: "#059669" }}>
-                {money(receipt.amount, receipt.currency)}
-              </span>
-            </div>
-            {receipt.paidAmount > 0 && Math.abs(receipt.paidAmount - receipt.amount) > 0.01 && (
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
-                <span style={{ color: "#64748b" }}>Total Sudah Dibayar:</span>
-                <span style={{ fontFamily: "monospace", fontWeight: 700, color: primary }}>
-                  {money(receipt.paidAmount, receipt.currency)}
-                </span>
-              </div>
-            )}
-            <div style={{ display: "flex", justifyContent: "space-between", paddingTop: "4px", borderTop: "1px solid #e2e8f0" }}>
-              <span style={{ color: "#64748b" }}>Sisa Kewajiban:</span>
-              <strong
+              {/* BIG NOMINAL AMOUNT BOX */}
+              <div
                 style={{
-                  fontFamily: "monospace",
-                  color: receipt.balanceDue > 0 ? "#b91c1c" : "#059669",
+                  border: `2px solid ${primary}`,
+                  borderRadius: "8px",
+                  background: `linear-gradient(135deg, ${primary} 0%, ${primary}dd 100%)`,
+                  color: "#ffffff",
+                  padding: "14px 18px",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "center",
+                  boxShadow: "0 4px 12px rgba(0, 0, 0, 0.12)",
                 }}
               >
-                {receipt.balanceDue > 0 ? money(receipt.balanceDue, receipt.currency) : "LUNAS ✓"}
-              </strong>
-            </div>
-          </div>
-        </section>
+                <span
+                  style={{
+                    fontSize: "9px",
+                    fontWeight: 800,
+                    color: "#93c5fd",
+                    letterSpacing: "1px",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  {isVendorDisbursement ? "NET AMOUNT DITERIMA VENDOR:" : "NET AMOUNT DITERIMA:"}
+                </span>
+                <strong
+                  style={{
+                    fontSize: "22px",
+                    fontFamily: "monospace",
+                    fontWeight: 900,
+                    letterSpacing: "0.5px",
+                    marginTop: "4px",
+                  }}
+                >
+                  {money(netAmt, rCcy)}
+                </strong>
+                {rCcy !== "IDR" && (
+                  <span style={{ fontSize: "10px", fontFamily: "monospace", color: "#cbd5e1", marginTop: "2px" }}>
+                    Mata Uang Asal: {rCcy}
+                  </span>
+                )}
+                <span style={{ fontSize: "9px", color: "#e2e8f0", marginTop: "6px" }}>
+                  Metode: <strong>{safeMethodLabel}</strong>
+                  {!isVendorDisbursement && receipt.bankName ? ` via ${receipt.bankName}` : ""}
+                </span>
+              </div>
+
+              {/* AUDIT SUMMARY BOX */}
+              <div
+                style={{
+                  border: "1px solid #cbd5e1",
+                  borderRadius: "8px",
+                  background: "#f8fafc",
+                  padding: "10px 12px",
+                  fontSize: "10px",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
+                  <span style={{ color: "#64748b" }}>Tanggal Transaksi:</span>
+                  <strong style={{ color: "#0f172a" }}>{dmy(receipt.receiptDate)}</strong>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
+                  <span style={{ color: "#64748b" }}>GROSS AMOUNT:</span>
+                  <strong style={{ fontFamily: "monospace", color: "#0f172a" }}>
+                    {money(grossAmt, rCcy)}
+                    {rCcy !== "IDR" ? ` (${money(grossIdr, "IDR")})` : ""}
+                  </strong>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
+                  <span style={{ color: "#64748b" }}>ADMINISTRATIVE FEE:</span>
+                  <strong style={{ fontFamily: "monospace", color: adminFeeAmt > 0 ? "#b45309" : "#64748b" }}>
+                    {money(adminFeeAmt, rCcy)}
+                    {adminFeeAmt > 0 && rCcy !== "IDR" ? ` (${money(adminFeeIdr, "IDR")})` : ""}
+                  </strong>
+                </div>
+                {!isVendorDisbursement && Array.isArray(receipt.authorizedClientFees) && receipt.authorizedClientFees.length > 0 && (
+                  <div style={{ marginBottom: "4px", padding: "3px 6px", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: "4px", fontSize: "9px", color: "#92400e" }}>
+                    {receipt.authorizedClientFees.map((af, idx) => (
+                      <div key={af.id || af.feeNumber || idx} style={{ display: "flex", justifyContent: "space-between", gap: "6px" }}>
+                        <span>{af.description} · Auth: <strong>{af.authorizationRef}</strong></span>
+                        <span style={{ fontFamily: "monospace" }}>{money(af.amountInInvoiceCurrency ?? af.amount, rCcy)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
+                  <span style={{ color: "#64748b" }}>NET AMOUNT:</span>
+                  <strong style={{ fontFamily: "monospace", color: primary }}>
+                    {money(netAmt, rCcy)}
+                    {rCcy !== "IDR" ? ` (${money(netIdr, "IDR")})` : ""}
+                  </strong>
+                </div>
+                {Boolean(receipt.hcnResvNumber) && (
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
+                    <span style={{ color: "#64748b" }}>HCN / RESV No.:</span>
+                    <strong style={{ fontFamily: "monospace", color: primary }}>{receipt.hcnResvNumber}</strong>
+                  </div>
+                )}
+                {Boolean(receipt.totalBill) && (
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
+                    <span style={{ color: "#64748b" }}>Total Nilai Tagihan:</span>
+                    <span style={{ fontFamily: "monospace", color: "#334155" }}>
+                      {money(receipt.totalBill, rCcy)}
+                    </span>
+                  </div>
+                )}
+                <div style={{ display: "flex", justifyContent: "space-between", paddingTop: "4px", borderTop: "1px solid #e2e8f0" }}>
+                  <span style={{ color: "#64748b" }}>Sisa Kewajiban:</span>
+                  <strong
+                    style={{
+                      fontFamily: "monospace",
+                      color: receipt.balanceDue > 0 ? "#b91c1c" : "#059669",
+                    }}
+                  >
+                    {receipt.balanceDue > 0 ? money(receipt.balanceDue, rCcy) : "LUNAS ✓"}
+                  </strong>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* SIGNATURE & LEGAL VALIDATION */}
         <section
@@ -2444,11 +2818,11 @@ export function CashReceiptPaper({
               </strong>
             </div>
             <p style={{ margin: 0 }}>
-              Kwitansi ini adalah bukti pembayaran yang sah dari {receipt.sellerLegalName || receipt.sellerName || "PT Tamima Tour & Travel"}.
-              Pembayaran transfer bank dinyatakan sah setelah dana efektif masuk ke rekening
-              perusahaan.
+              {isVendorDisbursement
+                ? `Bukti pembayaran ini diterbitkan secara sah oleh ${receipt.sellerLegalName || receipt.sellerName || "PT Tamima Tour & Travel"} sebagai tanda penyelesaian pembayaran layanan kepada pihak penyedia.`
+                : `Kwitansi ini adalah bukti pembayaran yang sah dari ${receipt.sellerLegalName || receipt.sellerName || "PT Tamima Tour & Travel"}. Pembayaran transfer bank dinyatakan sah setelah dana efektif masuk ke rekening perusahaan.`}
             </p>
-            {d.showBankDetails && Boolean(receipt.bankAccountNumber) && (
+            {!isVendorDisbursement && d.showBankDetails && Boolean(receipt.bankAccountNumber) && (
               <div style={{ marginTop: "3px", fontSize: "8.5px", color: "#475569" }}>
                 Rek: <strong>{receipt.bankName}</strong> {receipt.bankAccountNumber} A.N {receipt.bankAccountName || receipt.sellerName}
               </div>
@@ -2546,20 +2920,1092 @@ export function CashReceiptPaper({
 }
 
 /* ==========================================================================
+   3B. RESERVATION VOUCHER PAPER (VOUCHER RESERVASI TANPA HARGA · A4 STANDARD)
+   ========================================================================== */
+
+export function VoucherReservationPaper({
+  voucher,
+  documentNumber,
+  design = DEFAULT_DOCUMENT_DESIGN,
+  customHeading = "",
+}: {
+  voucher: ReservationVoucherSnapshot;
+  documentNumber: string;
+  design?: DocumentDesignSettings;
+  customHeading?: string;
+}) {
+  const cleanCustomHeading = customHeading.trim();
+  const d = design || DEFAULT_DOCUMENT_DESIGN;
+  const primary = d.primaryColor || "#0f284e";
+  const accent = d.accentColor || "#d97706";
+  const density = getDensityStyle(d.density);
+  const fontFam = getFontFamilyStyle(d.fontFamily);
+  const paddingMm = d.paperPaddingMm || 12;
+  const isVendorVoucher = voucher.recipientAudience === "VENDOR";
+  const voucherAudience = isVendorVoucher ? "VENDOR" : "AGENT";
+  const safeVoucherNotes = sanitizeExternalText(voucher.notes, voucherAudience) || voucher.notes;
+
+  const sellerAddress = [voucher.sellerAddress, voucher.sellerCity]
+    .filter(Boolean)
+    .join(", ");
+
+  const vCaps = getProductCapabilities(voucher.serviceType);
+  const hasHotels = vCaps.hasHotels && d.clShowHotelsTable && voucher.hotels.length > 0;
+  const hasServiceItems = Boolean(voucher.serviceItems?.length);
+  const showTransportDetails =
+    vCaps.hasTransport &&
+    (Boolean(voucher.transportType) ||
+      (Boolean(voucher.transportRoute) && hasRealRouteSegments(voucher.transportRoute)));
+  const showHhrDetails = vCaps.hasTrain && d.clShowHhr && Boolean(voucher.trainHhr);
+  const showTransportCard = d.clShowTransport && (showTransportDetails || showHhrDetails);
+  const showVisaCard = vCaps.hasVisa && d.clShowVisaHandling && Boolean(voucher.visaInfo);
+
+  return (
+    <article
+      data-print-target="true"
+      className="print-paper-target print-paper-a4 tamima-a4-doc voucher-paper-root"
+      style={{
+        width: "100%",
+        maxWidth: "210mm",
+        minHeight: "297mm",
+        margin: "0 auto",
+        background: "#ffffff",
+        color: "#1e293b",
+        fontFamily: fontFam,
+        padding: `${paddingMm}mm ${Math.round(paddingMm * 1.15)}mm`,
+        boxSizing: "border-box",
+        position: "relative",
+        boxShadow: "0 4px 25px rgba(0,0,0,0.06)",
+        fontSize: density.fontSize,
+        lineHeight: density.lineHeight,
+      }}
+    >
+      <DocumentWatermarkOverlay design={d} />
+
+      {d.headerStyle === "modern" && (
+        <div
+          style={{
+            height: "4px",
+            background: `linear-gradient(90deg, ${primary}, ${accent})`,
+            marginBottom: "12px",
+            borderRadius: "2px",
+          }}
+        />
+      )}
+
+      {/* KOP SURAT PERUSAHAAN */}
+      <header
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "flex-start",
+          borderBottom:
+            d.headerStyle === "minimal"
+              ? "1px solid #cbd5e1"
+              : `2.5px solid ${primary}`,
+          paddingBottom: "10px",
+          gap: "16px",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
+          {d.showLogo &&
+            (Boolean(voucher.logoData) ? (
+              <img
+                src={voucher.logoData}
+                alt="Logo Perusahaan"
+                style={{
+                  maxHeight: "60px",
+                  maxWidth: "150px",
+                  objectFit: "contain",
+                  flexShrink: 0,
+                }}
+              />
+            ) : (
+              <div
+                style={{
+                  width: "48px",
+                  height: "48px",
+                  borderRadius: "8px",
+                  background: primary,
+                  color: "#ffffff",
+                  display: "grid",
+                  placeItems: "center",
+                  fontWeight: 900,
+                  fontSize: "22px",
+                  flexShrink: 0,
+                }}
+              >
+                T
+              </div>
+            ))}
+          <div>
+            <h1
+              style={{
+                margin: 0,
+                fontSize: "17px",
+                fontWeight: 900,
+                color: primary,
+                letterSpacing: "-0.2px",
+                textTransform: "uppercase",
+              }}
+            >
+              {voucher.sellerName || "TAMIMA HAJJ & UMRAH SERVICE"}
+            </h1>
+            {d.showLegalName && (
+              <div style={{ fontSize: "10px", fontWeight: 700, color: "#64748b" }}>
+                {voucher.sellerLegalName || "PT TAMIMA TOUR & TRAVEL"}
+                {d.showLicenseKemenag &&
+                  (voucher.sellerLicenseNumber
+                    ? ` · ${voucher.sellerLicenseNumber}`
+                    : " · SK Kemenag No. 129/2021")}
+              </div>
+            )}
+            <div style={{ fontSize: "9px", color: "#64748b", marginTop: "2px" }}>
+              {sellerAddress || "Jl. TB Simatupang No. 18, Jakarta Selatan"}
+              {voucher.sellerPhone ? ` · Telp: ${voucher.sellerPhone}` : ""}
+            </div>
+          </div>
+        </div>
+
+        <div style={{ textAlign: "right" }}>
+          <div
+            style={{
+              fontSize: "10px",
+              fontWeight: 800,
+              color: accent,
+              textTransform: "uppercase",
+              letterSpacing: "1px",
+            }}
+          >
+            RESERVATION VOUCHER
+          </div>
+          <div
+            style={{
+              fontSize: "13px",
+              fontWeight: 900,
+              color: primary,
+              fontFamily: "monospace",
+              fontVariantNumeric: "tabular-nums",
+              marginTop: "2px",
+            }}
+          >
+            {documentNumber}
+          </div>
+          <div style={{ fontSize: "9.5px", color: "#64748b", marginTop: "1px" }}>
+            Tanggal Terbit: {dmy(voucher.voucherDate)}
+          </div>
+        </div>
+      </header>
+
+      {/* DOCUMENT HEADING */}
+      <div style={{ textAlign: "center", margin: "12px 0 10px" }}>
+        <h2
+          style={{
+            margin: 0,
+            fontSize: "14px",
+            fontWeight: 900,
+            color: primary,
+            letterSpacing: "0.5px",
+            textTransform: "uppercase",
+          }}
+        >
+          {cleanCustomHeading
+            ? cleanCustomHeading.toUpperCase()
+            : vCaps.voucherHeading}
+        </h2>
+        <div
+          style={{
+            fontSize: "9.5px",
+            color: "#64748b",
+            marginTop: "2px",
+          }}
+        >
+          Official Service Reservation Voucher · Bukti Konfirmasi Check-In &amp; Layanan Operasional
+        </div>
+      </div>
+
+      {/* PROMINENT HCN / RESV & CONTACT PERSON PANEL (NO PRICE DATA) */}
+      <section
+        style={{
+          display: "grid",
+          gridTemplateColumns: "1fr 1fr 1fr",
+          border: `1.5px solid ${primary}`,
+          borderRadius: "6px",
+          overflow: "hidden",
+          marginBottom: "12px",
+          background: "#ffffff",
+        }}
+      >
+        <div
+          style={{
+            padding: "9px 12px",
+            borderRight: "1px solid #cbd5e1",
+            background: "#f8fafc",
+          }}
+        >
+          <div
+            style={{
+              fontSize: "8.5px",
+              fontWeight: 800,
+              color: "#64748b",
+              textTransform: "uppercase",
+              letterSpacing: "0.4px",
+            }}
+          >
+            HCN / RESV NUMBER
+          </div>
+          <div
+            style={{
+              marginTop: "3px",
+              fontSize: "13px",
+              fontWeight: 900,
+              fontFamily: "monospace",
+              fontVariantNumeric: "tabular-nums",
+              color: voucher.hcnResvNumber ? primary : "#94a3b8",
+              wordBreak: "break-word",
+            }}
+          >
+            {voucher.hcnResvNumber || "—"}
+          </div>
+          <div style={{ fontSize: "9px", color: "#475569", marginTop: "3px" }}>
+            Ref Booking:{" "}
+            <strong style={{ fontFamily: "monospace", color: "#0f172a" }}>
+              {voucher.bookingReference}
+            </strong>
+          </div>
+        </div>
+
+        <div
+          style={{
+            padding: "9px 12px",
+            borderRight: "1px solid #cbd5e1",
+            background: "#ffffff",
+          }}
+        >
+          <div
+            style={{
+              fontSize: "8.5px",
+              fontWeight: 800,
+              color: "#64748b",
+              textTransform: "uppercase",
+              letterSpacing: "0.4px",
+            }}
+          >
+            CONTACT PERSON (NAMA &amp; NO.)
+          </div>
+          <div
+            style={{
+              marginTop: "3px",
+              fontSize: "11.5px",
+              fontWeight: 800,
+              color: "#0f172a",
+            }}
+          >
+            {voucher.contactPersonName || "—"}
+          </div>
+          <div
+            style={{
+              marginTop: "2px",
+              fontSize: "10.5px",
+              fontWeight: 700,
+              fontFamily: "monospace",
+              fontVariantNumeric: "tabular-nums",
+              color: primary,
+            }}
+          >
+            Telp / WA: {voucher.contactPersonPhone || "—"}
+          </div>
+        </div>
+
+        <div
+          style={{
+            padding: "9px 12px",
+            background: "#f8fafc",
+          }}
+        >
+          <div
+            style={{
+              fontSize: "8.5px",
+              fontWeight: 800,
+              color: "#64748b",
+              textTransform: "uppercase",
+              letterSpacing: "0.4px",
+            }}
+          >
+            {isVendorVoucher ? "PIHAK PENYEDIA (VENDOR / HOTEL)" : "PIHAK PEMESAN / PARTNER"}
+          </div>
+          <div
+            style={{
+              marginTop: "3px",
+              fontSize: "11px",
+              fontWeight: 800,
+              color: "#0f172a",
+            }}
+          >
+            {isVendorVoucher
+              ? (voucher.supplierName || "Penyedia Layanan")
+              : (voucher.guestOrAgencyCompany && voucher.guestOrAgencyCompany !== "-"
+                  ? voucher.guestOrAgencyCompany
+                  : voucher.guestOrAgencyName)}
+          </div>
+          <div style={{ fontSize: "9px", color: "#475569", marginTop: "2px" }}>
+            {isVendorVoucher
+              ? (voucher.supplierCity && voucher.supplierCity !== "-"
+                  ? `Kota: ${voucher.supplierCity} · Pemesan: ${voucher.sellerName || "Tamima Operations"}`
+                  : `Pemesan: ${voucher.sellerName || "Tamima Operations"}`)
+              : (voucher.guestOrAgencyCity && voucher.guestOrAgencyCity !== "-"
+                  ? `Kota: ${voucher.guestOrAgencyCity}`
+                  : "Status: Confirmed Reservation")}
+          </div>
+        </div>
+      </section>
+
+      {/* ROUTE PASS BANNER (ONLY for route-based products with real route stops — never Hotel or Visa) */}
+      {(() => {
+        if (!vCaps.hasRoute) return null;
+        const routeCandidate =
+          (vCaps.category === "ticket" && voucher.flightDeparture) ||
+          (vCaps.category === "haramain" && (voucher.transportRoute || voucher.trainHhr)) ||
+          (vCaps.category === "vehicle" && voucher.transportRoute) ||
+          (vCaps.category === "la" || vCaps.category === "other"
+            ? voucher.transportRoute || voucher.flightDeparture || voucher.trainHhr
+            : "") ||
+          "";
+        if (!hasRealRouteSegments(routeCandidate)) return null;
+        const segments = parseRouteSegments(routeCandidate);
+        if (segments.length < 2) return null;
+        const isMulti = segments.length > 2;
+        const origin = segments[0];
+        const dest = segments[segments.length - 1];
+        const rawTimeStart = formatTimeDisplay(
+          vCaps.hasFlight ? (voucher.startEta || voucher.flightDeparture) : voucher.startEta
+        );
+        const rawTimeEnd = formatTimeDisplay(voucher.endEtd);
+        const timeStart = /\d{2}:\d{2}/.test(rawTimeStart) ? rawTimeStart : "—";
+        const timeEnd = /\d{2}:\d{2}/.test(rawTimeEnd) ? rawTimeEnd : "—";
+        const modeLabel = vCaps.routeBannerLabel || "SERVICE ROUTE PASS";
+        const carrierText =
+          (vCaps.hasFlight && voucher.airlineCarrier) ||
+          (vCaps.hasTransport && voucher.transportType) ||
+          (vCaps.hasTrain && voucher.trainHhr) ||
+          voucher.serviceType ||
+          "Route Service";
+        return (
+          <section
+            style={{
+              border: "1.5px solid #0f172a",
+              borderRadius: "8px",
+              overflow: "hidden",
+              marginBottom: "12px",
+              background: "#ffffff",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+                padding: "6px 12px",
+                background: "#f8fafc",
+                borderBottom: "1px solid #e2e8f0",
+                fontSize: "8.5px",
+                fontWeight: 800,
+                letterSpacing: "0.08em",
+                color: "#475569",
+                textTransform: "uppercase",
+              }}
+            >
+              <span>{modeLabel} · {carrierText}</span>
+              <span style={{ fontVariantNumeric: "tabular-nums", color: "#0f172a" }}>
+                {dmy(voucher.checkInDate)}{voucher.checkOutDate ? ` – ${dmy(voucher.checkOutDate)}` : ""}
+              </span>
+            </div>
+            <div style={{ padding: "12px 14px" }}>
+              {isMulti ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: "8px",
+                    fontSize: "22px",
+                    fontWeight: 900,
+                    letterSpacing: "-0.02em",
+                    color: "#0f172a",
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  {segments.map((seg, i) => (
+                    <React.Fragment key={`${seg.code}-${i}`}>
+                      <span>{seg.code}</span>
+                      {i < segments.length - 1 && (
+                        <span style={{ color: "#94a3b8", fontSize: "16px", fontWeight: 700 }}>→</span>
+                      )}
+                    </React.Fragment>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "minmax(0,1fr) auto minmax(0,1fr)",
+                    alignItems: "center",
+                    gap: "12px",
+                  }}
+                >
+                  <div style={{ textAlign: "left" }}>
+                    <div style={{ fontSize: "30px", fontWeight: 900, lineHeight: 1, letterSpacing: "-0.03em", color: "#0f172a", fontVariantNumeric: "tabular-nums" }}>
+                      {origin.code}
+                    </div>
+                    <div style={{ fontSize: "9.5px", fontWeight: 600, color: "#475569", marginTop: "3px" }}>
+                      {origin.name}
+                    </div>
+                  </div>
+                  <div style={{ textAlign: "center", padding: "0 6px" }}>
+                    <div style={{ fontSize: "20px", fontWeight: 700, color: "#64748b", lineHeight: 1 }}>→</div>
+                    {(timeStart !== "—" || timeEnd !== "—") && (
+                      <div style={{ fontSize: "9px", fontWeight: 800, color: "#0f172a", marginTop: "3px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
+                        {timeStart !== "—" ? timeStart : ""}{timeEnd !== "—" ? ` – ${timeEnd}` : ""}
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <div style={{ fontSize: "30px", fontWeight: 900, lineHeight: 1, letterSpacing: "-0.03em", color: "#0f172a", fontVariantNumeric: "tabular-nums" }}>
+                      {dest.code}
+                    </div>
+                    <div style={{ fontSize: "9.5px", fontWeight: 600, color: "#475569", marginTop: "3px" }}>
+                      {dest.name}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(4, minmax(0,1fr))",
+                borderTop: "1px solid #e2e8f0",
+                background: "#f8fafc",
+                textAlign: "center",
+              }}
+            >
+              {[
+                { k: "Ref / HCN", v: voucher.hcnResvNumber || voucher.bookingReference || "—" },
+                { k: "Schedule", v: timeStart !== "—" ? timeStart : dmy(voucher.checkInDate) },
+                { k: "Pax / Qty", v: voucher.paxCount > 0 ? `${voucher.paxCount} Pax` : "—" },
+                { k: "Service", v: voucher.serviceType || "Route" },
+              ].map((cell, ci) => (
+                <div
+                  key={cell.k}
+                  style={{
+                    padding: "6px 8px",
+                    borderRight: ci < 3 ? "1px solid #e2e8f0" : "none",
+                  }}
+                >
+                  <div style={{ fontSize: "7.5px", fontWeight: 800, letterSpacing: "0.08em", color: "#64748b", textTransform: "uppercase" }}>
+                    {cell.k}
+                  </div>
+                  <div style={{ fontSize: "11px", fontWeight: 900, color: "#0f172a", marginTop: "1px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {cell.v}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+      })()}
+
+      {/* SECTION 1: RESERVATION SPECIFICATION */}
+      <section
+        style={{
+          border: "1px solid #cbd5e1",
+          borderRadius: "6px",
+          overflow: "hidden",
+          marginBottom: "12px",
+        }}
+      >
+        <div
+          style={{
+            background: primary,
+            color: "#ffffff",
+            padding: "5px 10px",
+            fontSize: "10px",
+            fontWeight: 800,
+            letterSpacing: "0.5px",
+            textTransform: "uppercase",
+          }}
+        >
+          1. SPESIFIKASI RESERVASI LAYANAN (RESERVATION DETAILS)
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(3, 1fr)",
+            gap: "8px 12px",
+            padding: "9px 12px",
+            fontSize: "10px",
+            background: "#ffffff",
+          }}
+        >
+          <div>
+            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+              Nama Layanan / Grup:
+            </span>
+            <strong style={{ color: "#0f172a" }}>{stripServiceCompositionAndPrice(voucher.groupName) || voucher.groupName}</strong>
+          </div>
+          <div>
+            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+              Kategori Layanan:
+            </span>
+            <strong style={{ color: primary }}>{voucher.serviceType || "Travel Service"}</strong>
+          </div>
+          <div>
+            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+              Kuantitas / Peserta:
+            </span>
+            <strong style={{ color: "#0f172a", fontVariantNumeric: "tabular-nums" }}>
+              {voucher.quantitySummary ||
+                (voucher.paxCount > 0 ? `${voucher.paxCount} Pax` : "Sesuai Reservasi")}
+            </strong>
+          </div>
+          <div>
+            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+              {vCaps.dateStartLabel === "CHECK IN"
+                ? "Tanggal Check-In:"
+                : vCaps.dateStartLabel === "BERANGKAT"
+                ? "Tanggal Berangkat:"
+                : vCaps.dateStartLabel === "PENGAJUAN"
+                ? "Tanggal Pengajuan:"
+                : "Tanggal Mulai:"}
+            </span>
+            <strong style={{ color: "#0f172a", fontFamily: "monospace" }}>
+              {dmy(voucher.checkInDate)}
+            </strong>
+          </div>
+          <div>
+            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+              {vCaps.dateEndLabel === "CHECK OUT"
+                ? "Tanggal Check-Out:"
+                : vCaps.dateEndLabel === "KEMBALI"
+                ? "Tanggal Kembali:"
+                : vCaps.dateEndLabel === "TIBA / PP"
+                ? "Tanggal Tiba / PP:"
+                : "Tanggal Selesai:"}
+            </span>
+            <strong style={{ color: "#0f172a", fontFamily: "monospace" }}>
+              {voucher.checkOutDate ? dmy(voucher.checkOutDate) : "—"}
+            </strong>
+          </div>
+          <div>
+            <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+              Durasi Program:
+            </span>
+            <strong style={{ color: "#0f172a" }}>
+              {voucher.programDuration || "Sesuai Jadwal"}
+            </strong>
+          </div>
+          {(voucher.startEta || voucher.endEtd) && (
+            <div>
+              <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+                {vCaps.timeRangeLabel}
+              </span>
+              <strong style={{ color: "#0f172a" }}>
+                {[voucher.startEta, voucher.endEtd].filter(Boolean).join(" – ")}
+              </strong>
+            </div>
+          )}
+          {vCaps.hasFlight && Boolean(voucher.airlineCarrier) && (
+            <div>
+              <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+                Maskapai / Penerbangan:
+              </span>
+              <strong style={{ color: "#0f172a" }}>{voucher.airlineCarrier}</strong>
+            </div>
+          )}
+          {vCaps.hasFlight && Boolean(voucher.flightDeparture) && (
+            <div>
+              <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+                Rute Penerbangan:
+              </span>
+              <strong style={{ color: "#334155" }}>{voucher.flightDeparture}</strong>
+            </div>
+          )}
+          {(vCaps.hasFlight || vCaps.hasTrain || vCaps.hasTransport) && Boolean(voucher.tripType || voucher.seatClass) && (
+            <div>
+              <span style={{ color: "#64748b", display: "block", fontSize: "9px" }}>
+                Tipe Trip &amp; Kelas Kursi:
+              </span>
+              <strong style={{ color: primary }}>
+                {[voucher.tripType, voucher.seatClass].filter(Boolean).join(" · ")}
+              </strong>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* SECTION 2: HOTELS TABLE (NO PRICES) */}
+      {hasHotels && (
+        <section
+          style={{
+            border: "1px solid #cbd5e1",
+            borderRadius: "6px",
+            overflow: "hidden",
+            marginBottom: "12px",
+          }}
+        >
+          <div
+            style={{
+              background: primary,
+              color: "#ffffff",
+              padding: "5px 10px",
+              fontSize: "10px",
+              fontWeight: 800,
+              letterSpacing: "0.5px",
+              textTransform: "uppercase",
+            }}
+          >
+            2. RINCIAN AKOMODASI &amp; KAMAR TERKONFIRMASI
+          </div>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "9.5px" }}>
+            <thead>
+              <tr style={{ background: "#f1f5f9", color: "#334155", borderBottom: "1px solid #cbd5e1" }}>
+                <th style={{ padding: "6px 8px", textAlign: "left" }}>KOTA</th>
+                <th style={{ padding: "6px 8px", textAlign: "left" }}>NAMA HOTEL / VILLA</th>
+                <th style={{ padding: "6px 8px", textAlign: "center" }}>CHECK IN</th>
+                <th style={{ padding: "6px 8px", textAlign: "center" }}>CHECK OUT</th>
+                <th style={{ padding: "6px 8px", textAlign: "center" }}>DURASI</th>
+                <th style={{ padding: "6px 8px", textAlign: "left" }}>TIPE KAMAR / UNIT</th>
+                <th style={{ padding: "6px 8px", textAlign: "left" }}>KETERANGAN</th>
+              </tr>
+            </thead>
+            <tbody>
+              {voucher.hotels.map((h, i) => (
+                <tr
+                  key={i}
+                  style={{
+                    borderBottom: i === voucher.hotels.length - 1 ? "none" : "1px solid #e2e8f0",
+                    background: i % 2 === 0 ? "#ffffff" : "#fbfcfe",
+                  }}
+                >
+                  <td style={{ padding: "6px 8px", fontWeight: 800, color: primary }}>{h.city}</td>
+                  <td style={{ padding: "6px 8px", fontWeight: 700, color: "#0f172a" }}>{h.hotelName}</td>
+                  <td style={{ padding: "6px 8px", textAlign: "center", fontFamily: "monospace" }}>
+                    {dmy(h.checkIn)}
+                  </td>
+                  <td style={{ padding: "6px 8px", textAlign: "center", fontFamily: "monospace" }}>
+                    {dmy(h.checkOut)}
+                  </td>
+                  <td style={{ padding: "6px 8px", textAlign: "center", fontWeight: 700 }}>
+                    {h.durationNights} Malam
+                  </td>
+                  <td style={{ padding: "6px 8px", color: "#334155", fontWeight: 600 }}>
+                    {h.roomType || "-"}
+                  </td>
+                  <td style={{ padding: "6px 8px", color: "#475569" }}>
+                    {h.mealPlan || "Sesuai Kontrak"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* SECTION 2B: SERVICE ITEMS (NO PRICES) */}
+      {hasServiceItems && (
+        <section
+          style={{
+            border: "1px solid #cbd5e1",
+            borderRadius: "6px",
+            overflow: "hidden",
+            marginBottom: "12px",
+          }}
+        >
+          <div
+            style={{
+              background: primary,
+              color: "#ffffff",
+              padding: "5px 10px",
+              fontSize: "10px",
+              fontWeight: 800,
+              letterSpacing: "0.5px",
+              textTransform: "uppercase",
+            }}
+          >
+            {hasHotels
+              ? "RINCIAN KOMPONEN LAYANAN TAMBAHAN"
+              : "2. RINCIAN LAYANAN TERKONFIRMASI"}
+          </div>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "9.5px" }}>
+            <thead>
+              <tr style={{ background: "#f1f5f9", color: "#334155", borderBottom: "1px solid #cbd5e1" }}>
+                <th style={{ padding: "5px 8px", textAlign: "left", width: "110px" }}>KATEGORI</th>
+                <th style={{ padding: "5px 8px", textAlign: "left" }}>DESKRIPSI LAYANAN</th>
+                <th style={{ padding: "5px 8px", textAlign: "center", width: "125px" }}>TANGGAL / PERIODE</th>
+                <th style={{ padding: "5px 8px", textAlign: "center", width: "95px" }}>KUANTITAS</th>
+                <th style={{ padding: "5px 8px", textAlign: "left" }}>KODE / CATATAN</th>
+              </tr>
+            </thead>
+            <tbody>
+              {voucher.serviceItems!.map((item, idx) => (
+                <tr
+                  key={idx}
+                  style={{
+                    borderBottom:
+                      idx === voucher.serviceItems!.length - 1
+                        ? "none"
+                        : "1px solid #e2e8f0",
+                    background: idx % 2 === 0 ? "#ffffff" : "#fbfcfe",
+                  }}
+                >
+                  <td style={{ padding: "5px 8px", fontWeight: 800, color: primary }}>{item.category}</td>
+                  <td style={{ padding: "5px 8px", fontWeight: 700, color: "#0f172a" }}>{item.name}</td>
+                  <td style={{ padding: "5px 8px", textAlign: "center", fontFamily: "monospace", fontSize: "9px" }}>
+                    {item.startDate
+                      ? `${dmy(item.startDate)}${item.endDate ? ` – ${dmy(item.endDate)}` : ""}`
+                      : "-"}
+                  </td>
+                  <td style={{ padding: "5px 8px", textAlign: "center", fontWeight: 700 }}>
+                    {item.qtyLabel}
+                  </td>
+                  <td style={{ padding: "5px 8px", color: "#475569", fontSize: "9px" }}>
+                    {[item.confirmationCode ? `Ref: ${item.confirmationCode}` : "", item.notes || ""]
+                      .filter(Boolean)
+                      .join(" · ") || "-"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* TRANSPORT / HHR / VISA OPERATIONAL DETAILS (NO PRICES) */}
+      {(showTransportCard || showVisaCard) && (
+        <section
+          style={{
+            display: "grid",
+            gridTemplateColumns: showTransportCard && showVisaCard ? "1fr 1fr" : "1fr",
+            gap: "10px",
+            marginBottom: "12px",
+          }}
+        >
+          {showTransportCard && (
+            <div style={{ border: "1px solid #cbd5e1", borderRadius: "6px", overflow: "hidden" }}>
+              <div
+                style={{
+                  background: "#f1f5f9",
+                  padding: "4px 8px",
+                  fontSize: "9.5px",
+                  fontWeight: 800,
+                  color: primary,
+                  borderBottom: "1px solid #cbd5e1",
+                  textTransform: "uppercase",
+                }}
+              >
+                {showHhrDetails && !showTransportDetails
+                  ? "KERETA CEPAT HARAMAIN (HHR)"
+                  : "TRANSPORTASI & PERJALANAN"}
+              </div>
+              <div style={{ padding: "8px", fontSize: "9.5px", lineHeight: 1.45 }}>
+                {vCaps.hasTransport && Boolean(voucher.transportType) && (
+                  <div>
+                    <span style={{ color: "#64748b" }}>Armada / Kendaraan:</span>{" "}
+                    <strong>{voucher.transportType}</strong>
+                  </div>
+                )}
+                {vCaps.hasTransport && Boolean(voucher.transportRoute) && hasRealRouteSegments(voucher.transportRoute) && (
+                  <div style={{ marginTop: "2px" }}>
+                    <span style={{ color: "#64748b" }}>Rute Layanan:</span>{" "}
+                    <span style={{ color: "#334155" }}>{voucher.transportRoute}</span>
+                  </div>
+                )}
+                {showHhrDetails && (
+                  <div style={{ marginTop: "2px" }}>
+                    <span style={{ color: "#64748b" }}>Kereta Cepat HHR:</span>{" "}
+                    <span style={{ color: primary, fontWeight: 600 }}>{voucher.trainHhr}</span>
+                  </div>
+                )}
+                {Boolean(voucher.tripType || voucher.seatClass) && (
+                  <div style={{ marginTop: "2px" }}>
+                    <span style={{ color: "#64748b" }}>Tipe Trip / Kelas Kursi:</span>{" "}
+                    <strong style={{ color: primary }}>
+                      {[voucher.tripType, voucher.seatClass].filter(Boolean).join(" · ")}
+                    </strong>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {showVisaCard && (
+            <div style={{ border: "1px solid #cbd5e1", borderRadius: "6px", overflow: "hidden" }}>
+              <div
+                style={{
+                  background: "#f1f5f9",
+                  padding: "4px 8px",
+                  fontSize: "9.5px",
+                  fontWeight: 800,
+                  color: primary,
+                  borderBottom: "1px solid #cbd5e1",
+                  textTransform: "uppercase",
+                }}
+              >
+                VISA &amp; DOKUMEN PERJALANAN
+              </div>
+              <div style={{ padding: "8px", fontSize: "9.5px", lineHeight: 1.45 }}>
+                <div>
+                  <span style={{ color: "#64748b" }}>Rincian Visa:</span>{" "}
+                  <strong style={{ color: "#047857" }}>{voucher.visaInfo}</strong>
+                </div>
+                <div style={{ marginTop: "2px", color: "#475569" }}>
+                  Sesuai data manifest booking {voucher.bookingReference}.
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* OPERATIONAL NOTES & CHECK-IN INSTRUCTIONS */}
+      {Boolean(safeVoucherNotes) && (
+        <section
+          style={{
+            border: "1px solid #e2e8f0",
+            borderRadius: "6px",
+            background: "#f8fafc",
+            padding: "8px 10px",
+            marginBottom: "10px",
+          }}
+        >
+          <div
+            style={{
+              fontSize: "9px",
+              fontWeight: 800,
+              color: primary,
+              textTransform: "uppercase",
+              marginBottom: "3px",
+            }}
+          >
+            CATATAN OPERASIONAL RESERVASI:
+          </div>
+          <div style={{ fontSize: "9.5px", color: "#334155", lineHeight: 1.45 }}>
+            {safeVoucherNotes}
+          </div>
+        </section>
+      )}
+
+      {d.showTerms && voucher.terms.length > 0 && (
+        <section style={{ marginBottom: "12px" }}>
+          <div style={{ fontSize: "9px", fontWeight: 800, color: primary, textTransform: "uppercase" }}>
+            KETENTUAN PENGGUNAAN VOUCHER (CHECK-IN &amp; LAYANAN):
+          </div>
+          <ul style={{ margin: "3px 0 0", paddingLeft: "14px", fontSize: "8.5px", color: "#475569", lineHeight: 1.4 }}>
+            {voucher.terms.map((t, i) => (
+              <li key={i}>{t}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* SIGNATURE & VALIDATION SECTION */}
+      {d.showSignature && (
+        <section
+          style={{
+            display: "grid",
+            gridTemplateColumns: d.showQrStamp ? "1fr 1fr 90px" : "1fr 1fr",
+            gap: "16px",
+            marginTop: "16px",
+            textAlign: "center",
+          }}
+        >
+          {/* ISSUED BY TAMIMA */}
+          <div
+            style={{
+              border: `1px solid ${primary}`,
+              borderRadius: "6px",
+              padding: "8px",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "space-between",
+              minHeight: "95px",
+              position: "relative",
+              background: "#ffffff",
+            }}
+          >
+            <div style={{ fontSize: "9px", fontWeight: 800, color: primary, textTransform: "uppercase" }}>
+              Diterbitkan Oleh (Issuing Office):
+            </div>
+
+            <div
+              style={{
+                position: "relative",
+                height: "50px",
+                width: "100%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {d.showStamp && Boolean(voucher.stampData) && (
+                <img
+                  src={voucher.stampData}
+                  alt="Stamp"
+                  style={{
+                    position: "absolute",
+                    maxHeight: "50px",
+                    maxWidth: "90px",
+                    objectFit: "contain",
+                    opacity: 0.82,
+                    zIndex: 0,
+                    pointerEvents: "none",
+                  }}
+                />
+              )}
+              {Boolean(voucher.signatureData) ? (
+                <img
+                  src={voucher.signatureData}
+                  alt="Signature"
+                  style={{
+                    position: "relative",
+                    maxHeight: "44px",
+                    maxWidth: "120px",
+                    objectFit: "contain",
+                    zIndex: 1,
+                    pointerEvents: "none",
+                  }}
+                />
+              ) : (
+                <span style={{ fontSize: "8.5px", color: "#94a3b8", fontStyle: "italic" }}>
+                  [ Otorisasi Operasional ]
+                </span>
+              )}
+            </div>
+
+            <div>
+              <strong style={{ display: "block", fontSize: "10.5px", color: "#0f172a" }}>
+                {voucher.signerName || "Operations Division"}
+              </strong>
+              <span style={{ fontSize: "8.5px", color: "#64748b" }}>
+                {voucher.signerRole || voucher.sellerName || "Tamima Operations"}
+              </span>
+            </div>
+          </div>
+
+          {/* CONTACT PERSON / CHECK-IN COORDINATOR */}
+          <div
+            style={{
+              border: "1px solid #cbd5e1",
+              borderRadius: "6px",
+              padding: "8px",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "space-between",
+              minHeight: "95px",
+            }}
+          >
+            <div style={{ fontSize: "9px", fontWeight: 800, color: primary, textTransform: "uppercase" }}>
+              Contact Person / Penerima Layanan:
+            </div>
+            <div style={{ height: "38px", display: "grid", placeItems: "center", fontSize: "9.5px", color: "#475569" }}>
+              {voucher.hcnResvNumber ? `HCN / RESV: ${voucher.hcnResvNumber}` : `Ref: ${voucher.bookingReference}`}
+            </div>
+            <div>
+              <strong style={{ display: "block", fontSize: "10.5px", color: "#0f172a" }}>
+                {voucher.contactPersonName || (!isVendorVoucher ? voucher.guestOrAgencyName : "") || "Contact Person"}
+              </strong>
+              <span style={{ fontSize: "8.5px", color: "#64748b", fontFamily: "monospace" }}>
+                {voucher.contactPersonPhone ? `Telp/WA: ${voucher.contactPersonPhone}` : "Tanda Terima / Check-In"}
+              </span>
+            </div>
+          </div>
+
+          {/* QR VALIDATION BADGE */}
+          {d.showQrStamp && (
+            <div
+              style={{
+                border: "1px dashed #cbd5e1",
+                borderRadius: "6px",
+                padding: "6px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                background: "#f8fafc",
+              }}
+            >
+              <div
+                style={{
+                  width: "48px",
+                  height: "48px",
+                  background: "#ffffff",
+                  border: "1px solid #e2e8f0",
+                  borderRadius: "4px",
+                  display: "grid",
+                  placeItems: "center",
+                  color: primary,
+                }}
+              >
+                <QrCode size={36} />
+              </div>
+              <span
+                style={{
+                  fontSize: "7px",
+                  color: "#64748b",
+                  fontWeight: 700,
+                  marginTop: "4px",
+                  textTransform: "uppercase",
+                }}
+              >
+                Validasi Voucher
+              </span>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* FOOTER */}
+      <footer
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          borderTop: "1px solid #e2e8f0",
+          paddingTop: "6px",
+          marginTop: "12px",
+          fontSize: "8.5px",
+          color: "#94a3b8",
+        }}
+      >
+        <span>
+          Voucher reservasi resmi · Hanya memuat informasi reservasi, HCN/RESV &amp; Contact Person (tanpa harga).
+        </span>
+        <span>Halaman 1 dari 1 · Ukuran Cetak: A4 Standard (210 × 297 mm)</span>
+      </footer>
+    </article>
+  );
+}
+
+/* ==========================================================================
    4. DOCUMENT VIEWER & PRINT MODAL (UNIFIED TEMPLATE HUB)
    ========================================================================== */
 
-export type DocumentTemplateType = "INVOICE" | "CL" | "RECEIPT";
+export type DocumentTemplateType = "INVOICE" | "CL" | "RECEIPT" | "VOUCHER";
 
 export function DocumentTemplateViewerModal({
   defaultType = "INVOICE",
   invoiceData,
   clData,
   receiptData,
+  voucherData,
+  vendorInfo,
   documentNumber,
   initialDesign,
   onSaveDesign,
   onSaveDocument,
+  onUpdateBookingVoucherMeta,
   onClose,
   onToast,
 }: {
@@ -2567,17 +4013,27 @@ export function DocumentTemplateViewerModal({
   invoiceData?: InvoiceSnapshot;
   clData?: ConfirmationLetterSnapshot;
   receiptData?: CashReceiptSnapshot;
+  voucherData?: ReservationVoucherSnapshot;
+  vendorInfo?: { name?: string | null; city?: string | null };
   documentNumber?: string;
   initialDesign?: DocumentDesignSettings;
   onSaveDesign?: (design: DocumentDesignSettings) => Promise<void> | void;
   onSaveDocument?: (
     type: DocumentTemplateType,
-    payload: InvoiceSnapshot | ConfirmationLetterSnapshot | CashReceiptSnapshot
+    payload: InvoiceSnapshot | ConfirmationLetterSnapshot | CashReceiptSnapshot | ReservationVoucherSnapshot
   ) => Promise<{ documentNumber?: string } | void>;
+  onUpdateBookingVoucherMeta?: (patch: {
+    hcnResvNumber: string;
+    contactPersonName: string;
+    contactPersonPhone: string;
+  }) => Promise<void>;
   onClose: () => void;
   onToast?: (message: string) => void;
 }) {
   const [activeType, setActiveType] = useState<DocumentTemplateType>(defaultType);
+  const [voucherAudience, setVoucherAudience] = useState<"AGENT" | "VENDOR">(() =>
+    voucherData?.recipientAudience === "VENDOR" ? "VENDOR" : "AGENT"
+  );
   const [scale, setScale] = useState<"fit" | "actual">("fit");
   const [isExpanded, setIsExpanded] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(true);
@@ -2586,6 +4042,30 @@ export function DocumentTemplateViewerModal({
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [savingDocType, setSavingDocType] = useState<DocumentTemplateType | null>(null);
   const [savedDocNumbers, setSavedDocNumbers] = useState<Partial<Record<DocumentTemplateType, string>>>({});
+  const [showWaDraft, setShowWaDraft] = useState(false);
+
+  const [voucherDraftHcn, setVoucherDraftHcn] = useState<string>(() =>
+    voucherData?.hcnResvNumber ?? clData?.hcnResvNumber ?? invoiceData?.hcnResvNumber ?? ""
+  );
+  const [voucherDraftCpName, setVoucherDraftCpName] = useState<string>(() =>
+    voucherData?.contactPersonName ?? clData?.clientPic ?? invoiceData?.customerName ?? ""
+  );
+  const [voucherDraftCpPhone, setVoucherDraftCpPhone] = useState<string>(() =>
+    voucherData?.contactPersonPhone ?? clData?.clientPhone ?? ""
+  );
+  const [savingVoucherMeta, setSavingVoucherMeta] = useState(false);
+
+  useEffect(() => {
+    setVoucherDraftHcn(
+      voucherData?.hcnResvNumber ?? clData?.hcnResvNumber ?? invoiceData?.hcnResvNumber ?? ""
+    );
+    setVoucherDraftCpName(
+      voucherData?.contactPersonName ?? clData?.clientPic ?? invoiceData?.customerName ?? ""
+    );
+    setVoucherDraftCpPhone(
+      voucherData?.contactPersonPhone ?? clData?.clientPhone ?? ""
+    );
+  }, [voucherData, clData, invoiceData]);
 
   const [design, setDesign] = useState<DocumentDesignSettings>(() =>
     initialDesign ? normalizeDocumentDesign(initialDesign) : DEFAULT_DOCUMENT_DESIGN
@@ -2671,7 +4151,7 @@ export function DocumentTemplateViewerModal({
       return normalizeConfirmationLetter({
         bookingReference: invoiceData.bookingReference,
         serviceType: invoiceData.service,
-        groupName: invoiceData.productDetail || invoiceData.bookingReference || "Konfirmasi Layanan",
+        groupName: stripServiceCompositionAndPrice(invoiceData.productDetail) || invoiceData.bookingReference || "Konfirmasi Layanan",
         letterDate: invoiceData.invoiceDate,
         departureDate: invoiceData.invoiceDate,
         paymentDeadline: invoiceData.dueDate,
@@ -2778,7 +4258,7 @@ export function DocumentTemplateViewerModal({
         paidAmount: clData.depositAmount > 0 ? clData.depositAmount : clData.totalAmount,
         balanceDue: clData.balanceDue,
         currency: clData.currency || "IDR",
-        forPayment: `Pembayaran DP / Reservasi ${clData.groupName} · Booking ${clData.bookingReference}`,
+        forPayment: `Pembayaran DP / Reservasi ${stripServiceCompositionAndPrice(clData.groupName) || clData.groupName} · Booking ${clData.bookingReference}`,
         paymentTenorMilestone: clData.paymentTenor?.milestones?.[0]?.name,
         manualRate: clData.manualExchangeRate,
         bookingManualRate: clData.manualExchangeRate,
@@ -2798,6 +4278,97 @@ export function DocumentTemplateViewerModal({
     return normalizeCashReceipt({});
   }, [receiptData, invoiceData, clData]);
 
+  const effectiveVoucher = useMemo(() => {
+    const base = voucherData
+      ? voucherData
+      : clData
+        ? normalizeReservationVoucher({
+            documentNumber: `VCH-${clData.bookingReference || "DRAFT"}`,
+            voucherDate: clData.letterDate,
+            bookingReference: clData.bookingReference,
+            hcnResvNumber: clData.hcnResvNumber,
+            serviceType: clData.serviceType,
+            groupName: stripServiceCompositionAndPrice(clData.groupName) || clData.groupName,
+            description: stripServiceCompositionAndPrice(clData.groupName) || clData.groupName,
+            quantitySummary: clData.quantitySummary,
+            paxCount: clData.paxCount,
+            programDuration: clData.programDuration,
+            checkInDate: clData.departureDate,
+            checkOutDate: clData.returnDate,
+            contactPersonName: clData.clientPic || clData.clientName,
+            contactPersonPhone: clData.clientPhone,
+            guestOrAgencyName: clData.clientName,
+            guestOrAgencyCompany: clData.clientCompany,
+            guestOrAgencyCity: clData.clientCity,
+            hotels: clData.hotels,
+            serviceItems: clData.serviceItems,
+            airlineCarrier: clData.airlineCarrier,
+            flightDeparture: clData.flightDeparture,
+            flightReturn: clData.flightReturn,
+            transportType: clData.transportType,
+            transportRoute: clData.transportRoute,
+            tripType: clData.tripType,
+            seatClass: clData.seatClass,
+            trainHhr: clData.trainHhr,
+            visaInfo: clData.visaInfo,
+            sellerName: clData.sellerName,
+            sellerLegalName: clData.sellerLegalName,
+            sellerAddress: clData.sellerAddress,
+            sellerCity: clData.sellerCity,
+            sellerPhone: clData.sellerPhone,
+            sellerEmail: clData.sellerEmail,
+            sellerWebsite: clData.sellerWebsite,
+            sellerLicenseNumber: clData.sellerLicenseNumber,
+            logoData: clData.logoData,
+            stampData: clData.stampData,
+            signatureData: clData.signatureData,
+            signerName: clData.signerName,
+            signerRole: clData.signerRole,
+            signedAt: clData.signedAt,
+          })
+        : invoiceData
+          ? normalizeReservationVoucher({
+              documentNumber: `VCH-${invoiceData.bookingReference || "DRAFT"}`,
+              voucherDate: invoiceData.invoiceDate,
+              bookingReference: invoiceData.bookingReference,
+              hcnResvNumber: invoiceData.hcnResvNumber,
+              serviceType: invoiceData.service,
+              groupName: stripServiceCompositionAndPrice(invoiceData.productDetail) || invoiceData.bookingReference || "Voucher Reservasi",
+              description: stripServiceCompositionAndPrice(invoiceData.productDetail) || invoiceData.bookingReference || "-",
+              checkInDate: invoiceData.invoiceDate,
+              contactPersonName: invoiceData.customerName || invoiceData.billToName,
+              contactPersonPhone: "",
+              guestOrAgencyName: invoiceData.customerName || invoiceData.billToName,
+              guestOrAgencyCompany: invoiceData.customerCompany,
+              guestOrAgencyCity: invoiceData.customerCity,
+              sellerName: invoiceData.sellerName,
+              sellerLegalName: invoiceData.sellerLegalName,
+              sellerAddress: invoiceData.sellerAddress,
+              sellerCity: invoiceData.sellerCity,
+              sellerPhone: invoiceData.sellerPhone,
+              sellerEmail: invoiceData.sellerEmail,
+              sellerWebsite: invoiceData.sellerWebsite,
+              logoData: invoiceData.logoData,
+              stampData: invoiceData.stampData,
+              signatureData: invoiceData.signatureData,
+              signerName: invoiceData.signerName || invoiceData.approvedBy,
+              signerRole: invoiceData.signerRole,
+              signedAt: invoiceData.signedAt,
+            })
+          : normalizeReservationVoucher({});
+
+    const cleanHcn = normalizeHcnResvNumber(voucherDraftHcn);
+    const cleanCpName = normalizeContactPersonName(voucherDraftCpName);
+    const cleanCpPhone = normalizeContactPersonPhone(voucherDraftCpPhone);
+    const merged: ReservationVoucherSnapshot = {
+      ...base,
+      hcnResvNumber: cleanHcn || undefined,
+      contactPersonName: cleanCpName,
+      contactPersonPhone: cleanCpPhone,
+    };
+    return applyVoucherAudienceIsolation(merged, voucherAudience, vendorInfo);
+  }, [voucherData, clData, invoiceData, voucherDraftHcn, voucherDraftCpName, voucherDraftCpPhone, voucherAudience, vendorInfo]);
+
   const docNum =
     savedDocNumbers[activeType] ||
     (activeType === defaultType && documentNumber
@@ -2806,7 +4377,16 @@ export function DocumentTemplateViewerModal({
         ? `INV-${effectiveInvoice.bookingReference || "DRAFT"}`
         : activeType === "CL"
           ? effectiveCl.documentNumber || `CL-${effectiveCl.bookingReference || "DRAFT"}`
-          : effectiveReceipt.receiptNumber || `KWT-${effectiveReceipt.bookingReference || "DRAFT"}`);
+          : activeType === "VOUCHER"
+            ? effectiveVoucher.documentNumber || `VCH-${effectiveVoucher.bookingReference || "DRAFT"}`
+            : effectiveReceipt.receiptNumber || `KWT-${effectiveReceipt.bookingReference || "DRAFT"}`);
+
+  const waDraftContext = useMemo(() => {
+    if (activeType === "INVOICE") return buildInvoiceWhatsAppContext(effectiveInvoice, docNum);
+    if (activeType === "CL") return buildClWhatsAppContext(effectiveCl, docNum);
+    if (activeType === "VOUCHER") return buildVoucherWhatsAppContext(effectiveVoucher, docNum);
+    return buildReceiptWhatsAppContext(effectiveReceipt, docNum);
+  }, [activeType, effectiveInvoice, effectiveCl, effectiveVoucher, effectiveReceipt, docNum]);
 
   const handleSaveCurrentDocument = async () => {
     if (!onSaveDocument) return;
@@ -2817,7 +4397,9 @@ export function DocumentTemplateViewerModal({
           ? effectiveInvoice
           : activeType === "CL"
             ? effectiveCl
-            : effectiveReceipt;
+            : activeType === "VOUCHER"
+              ? effectiveVoucher
+              : effectiveReceipt;
       const result = await onSaveDocument(activeType, payload);
       if (result && result.documentNumber) {
         setSavedDocNumbers((prev) => ({ ...prev, [activeType]: result.documentNumber }));
@@ -2827,13 +4409,33 @@ export function DocumentTemplateViewerModal({
     }
   };
 
+  const handleSaveBookingVoucherMeta = async () => {
+    if (!onUpdateBookingVoucherMeta || savingVoucherMeta) return;
+    setSavingVoucherMeta(true);
+    try {
+      await onUpdateBookingVoucherMeta({
+        hcnResvNumber: normalizeHcnResvNumber(voucherDraftHcn),
+        contactPersonName: normalizeContactPersonName(voucherDraftCpName),
+        contactPersonPhone: normalizeContactPersonPhone(voucherDraftCpPhone),
+      });
+    } finally {
+      setSavingVoucherMeta(false);
+    }
+  };
+
   const [paperSize, setPaperSize] = useState<PaperSize>(DEFAULT_PRINT_SETTINGS.paperSize);
   const [orientationMode, setOrientationMode] = useState<PrintOrientationMode>("auto");
   const [marginPreset, setMarginPreset] = useState<MarginPreset>(DEFAULT_PRINT_SETTINGS.marginPreset);
   const [scaleMode, setScaleMode] = useState<"auto" | "manual">("auto");
   const [manualScalePct, setManualScalePct] = useState<number>(DEFAULT_PRINT_SETTINGS.manualScalePct);
   const [customTitle, setCustomTitle] = useState<string>(() => `TAMIMA-${defaultType}-${docNum}`);
+  const [voucherAgentTitle, setVoucherAgentTitle] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    return window.localStorage.getItem("tamima-voucher-agent-title") || "";
+  });
   const [isPrinting, setIsPrinting] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isExportingXlsx, setIsExportingXlsx] = useState(false);
   const [detectedLayout, setDetectedLayout] = useState<{
     orientation: "portrait" | "landscape";
     fitScale: number;
@@ -2847,6 +4449,12 @@ export function DocumentTemplateViewerModal({
   useEffect(() => {
     setCustomTitle(`TAMIMA-${activeType}-${docNum}`);
   }, [activeType, docNum]);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("tamima-voucher-agent-title", voucherAgentTitle);
+    }
+  }, [voucherAgentTitle]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2877,7 +4485,7 @@ export function DocumentTemplateViewerModal({
       if (onSaveDesign) {
         await onSaveDesign(design);
       } else {
-        const res = await fetch("/api/settings", {
+        const res = await apiFetch("/api/settings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ documentDesign: design }),
@@ -2955,9 +4563,77 @@ export function DocumentTemplateViewerModal({
     window.setTimeout(() => setIsPrinting(false), 1250);
   };
 
+  const handleDownloadPdf = async () => {
+    const target = paperTargetRef.current?.querySelector(".print-paper-target") as HTMLElement | null;
+    if (!target) {
+      handlePrint();
+      return;
+    }
+    setIsExportingPdf(true);
+    try {
+      const baseFilename = (customTitle.trim() || `TAMIMA-${activeType}-${docNum}`).replace(/\s+/g, "-");
+      const savedName = await exportElementToPdf({
+        element: target,
+        filename: baseFilename,
+        paperSize,
+        orientation: effectiveOrientation,
+        marginPreset,
+        printScale: effectiveFitScale,
+        title: customTitle.trim() || `TAMIMA ${activeType} ${docNum}`,
+        author: "TAMIMA Business Operations",
+        subject: `${activeType} ${docNum}`,
+      });
+      if (onToast) onToast(`PDF ${savedName} berhasil diunduh ke perangkat.`);
+    } catch (err) {
+      if (onToast) {
+        onToast(err instanceof Error ? err.message : "Gagal membuat file PDF.");
+      }
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleDownloadXlsx = async () => {
+    if (activeType !== "INVOICE" && activeType !== "RECEIPT") return;
+    setIsExportingXlsx(true);
+    try {
+      const baseFilename = (customTitle.trim() || `TAMIMA-${activeType}-${docNum}`).replace(/[^\w.-]+/g, "-");
+      const snapshot = activeType === "INVOICE" ? effectiveInvoice : effectiveReceipt;
+      const res = await apiFetch("/api/exports/document.xlsx", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          documentType: activeType,
+          documentNumber: docNum,
+          snapshot,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || "Gagal membuat file Excel (.xlsx)");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${baseFilename}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      if (onToast) onToast(`Excel ${baseFilename}.xlsx berhasil diunduh.`);
+    } catch (err) {
+      if (onToast) {
+        onToast(err instanceof Error ? err.message : "Gagal mengekspor Excel (.xlsx).");
+      }
+    } finally {
+      setIsExportingXlsx(false);
+    }
+  };
+
   const modalContent = (
     <div
-      className="print-doc-portal-root print-doc-overlay fixed inset-0 z-50 flex items-center justify-center bg-[#0B1F3A]/65 p-2 sm:p-5 backdrop-blur-xs print:static print:inset-auto print:z-auto print:bg-white print:p-0 print:block"
+      className="print-doc-portal-root print-doc-overlay fixed inset-0 z-[80] flex items-center justify-center bg-[#002B8F]/65 p-2 sm:p-5 backdrop-blur-xs print:static print:inset-auto print:z-auto print:bg-white print:p-0 print:block"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -2978,7 +4654,7 @@ export function DocumentTemplateViewerModal({
             <button
               type="button"
               onClick={onClose}
-              className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-[#0B1F3A]"
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-[#002B8F]"
               title="Tutup pratinjau dokumen (Esc)"
             >
               <X size={17} />
@@ -2988,18 +4664,20 @@ export function DocumentTemplateViewerModal({
                 <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
                   Preview &amp; Print Studio
                 </span>
-                <span className="rounded border border-[#FED7AA] bg-[#FFF7ED] px-1.5 py-0.5 text-[9px] font-extrabold text-[#EA580C]">
+                <span className="rounded border border-[#FFB98A] bg-[#FFF2EA] px-1.5 py-0.5 text-[9px] font-extrabold text-[#E04E00]">
                   {paperSize} {effectiveOrientation === "landscape" ? "Landscape" : "Portrait"} ({paperDims.widthMm} × {paperDims.heightMm} mm)
                 </span>
-                <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[9px] font-bold text-[#0B1F3A]">
+                <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[9px] font-bold text-[#002B8F]">
                   Margin {marginMetrics.label} · Skala {Math.round(effectiveFitScale * 100)}%
                 </span>
               </div>
-              <h2 className="truncate text-sm font-black text-[#0B1F3A]">
+              <h2 className="truncate text-sm font-black text-[#002B8F]">
                 {activeType === "INVOICE"
                   ? "Faktur Tagihan Komersial (Commercial Invoice)"
                   : activeType === "CL"
                   ? "Surat Konfirmasi Fasilitas (Confirmation Letter)"
+                  : activeType === "VOUCHER"
+                  ? "Voucher Reservasi Resmi (HCN & Contact Person · Tanpa Harga)"
                   : "Kwitansi Pembayaran Kas (Official Cash Receipt)"}
               </h2>
             </div>
@@ -3031,6 +4709,14 @@ export function DocumentTemplateViewerModal({
               <Receipt size={13} className="mr-1 inline text-amber-600" />
               3. Kwitansi Kas
             </button>
+            <button
+              type="button"
+              className={activeType === "VOUCHER" ? "selected" : ""}
+              onClick={() => setActiveType("VOUCHER")}
+            >
+              <Ticket size={13} className="mr-1 inline text-indigo-600" />
+              4. Voucher Reservasi
+            </button>
           </div>
 
           {/* ACTIONS & SETTINGS TOGGLE */}
@@ -3040,19 +4726,19 @@ export function DocumentTemplateViewerModal({
               onClick={() => setIsSettingsOpen((o) => !o)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition shadow-xs ${
                 isSettingsOpen
-                  ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A] ring-1 ring-[#FED7AA]"
-                  : "border-slate-300 bg-white text-[#0B1F3A] hover:bg-slate-50"
+                  ? "border-[#FF5A00] bg-[#FFF2EA] text-[#002B8F] ring-1 ring-[#FFB98A]"
+                  : "border-slate-300 bg-white text-[#002B8F] hover:bg-slate-50"
               }`}
               title="Buka atau tutup panel pengaturan cetak & desain"
             >
-              <Settings2 size={14} className={isSettingsOpen ? "text-[#F97316]" : "text-slate-500"} />
+              <Settings2 size={14} className={isSettingsOpen ? "text-[#FF5A00]" : "text-slate-500"} />
               <span>{isSettingsOpen ? "Tutup Pengaturan" : "Pengaturan"}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setScale((s) => (s === "fit" ? "actual" : "fit"))}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-[#0B1F3A] shadow-xs hover:bg-slate-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-[#002B8F] shadow-xs hover:bg-slate-50"
               title={scale === "fit" ? "Skala 100% Real Size" : "Skala Fit View"}
             >
               <span>{scale === "fit" ? "Fit View" : "100%"}</span>
@@ -3061,13 +4747,13 @@ export function DocumentTemplateViewerModal({
             <button
               type="button"
               onClick={() => setIsExpanded((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-[#0B1F3A] shadow-xs hover:bg-slate-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-[#002B8F] shadow-xs hover:bg-slate-50"
               title={isExpanded ? "Kembalikan ukuran jendela mengambang" : "Perbesar jendela penuh"}
             >
               {isExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             </button>
 
-            {onSaveDocument && !savedDocNumbers[activeType] && !(activeType === defaultType && documentNumber && !documentNumber.includes("DRAFT") && !documentNumber.startsWith("KWT-PIN") && !documentNumber.startsWith("CL-BK-") && !documentNumber.startsWith("INV-BK-")) && (
+            {onSaveDocument && !savedDocNumbers[activeType] && !(activeType === defaultType && documentNumber && !documentNumber.includes("DRAFT") && !documentNumber.startsWith("KWT-PIN") && !documentNumber.startsWith("CL-BK-") && !documentNumber.startsWith("INV-BK-") && !documentNumber.startsWith("VCH-BK-")) && (
               <button
                 type="button"
                 onClick={() => void handleSaveCurrentDocument()}
@@ -3080,17 +4766,148 @@ export function DocumentTemplateViewerModal({
               </button>
             )}
 
+            {(activeType === "INVOICE" || activeType === "RECEIPT") && (
+              <button
+                type="button"
+                onClick={() => void handleDownloadXlsx()}
+                disabled={isExportingXlsx}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-800 active:scale-95 disabled:opacity-50"
+                title="Unduh dokumen terstruktur dalam format Microsoft Excel (.xlsx)"
+              >
+                <FileSpreadsheet size={14} /> {isExportingXlsx ? "Menyiapkan..." : "Download Excel (.xlsx)"}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowWaDraft(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 shadow-xs transition hover:bg-emerald-100 active:scale-95 whitespace-nowrap"
+              title="Generate draft kalimat pengantar WhatsApp (siap copy paste)"
+            >
+              <MessageCircle size={14} className="text-emerald-700" />
+              <span>Draft WA</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleDownloadPdf()}
+              disabled={isExportingPdf}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#002B8F] px-3 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-[#0D47C9] active:scale-95"
+              title="Unduh langsung dokumen menjadi file PDF (direkomendasikan di Android)"
+            >
+              <Download size={14} /> {isExportingPdf ? "Mengunduh..." : "Download PDF"}
+            </button>
+
             <button
               type="button"
               onClick={handlePrint}
               disabled={isPrinting}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#F97316] px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-[#EA580C] active:scale-95"
-              title="Cetak atau simpan dokumen sebagai PDF"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-[#E04E00] active:scale-95"
+              title="Cetak atau simpan dokumen lewat dialog cetak sistem"
             >
-              <Printer size={14} /> {isPrinting ? "Menyiapkan..." : "Print / Export PDF"}
+              <Printer size={14} /> {isPrinting ? "Menyiapkan..." : "Print"}
             </button>
           </div>
         </div>
+
+        {/* VOUCHER QUICK-EDIT BAR (HCN, CONTACT PERSON & TARGET AUDIENCE) */}
+        {activeType === "VOUCHER" && (
+          <div className="hhr-no-print flex flex-wrap items-end gap-2.5 border-b border-slate-200 bg-slate-50 px-4 py-2.5 sm:px-5">
+            <div>
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                Tujuan Cetak Voucher
+              </label>
+              <div className="inline-flex rounded-md border border-slate-300 bg-white p-0.5 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setVoucherAudience("AGENT")}
+                  className={`rounded px-2.5 py-1 transition ${
+                    voucherAudience === "AGENT"
+                      ? "bg-[#002B8F] text-white"
+                      : "text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  Untuk Agent / Tamu
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVoucherAudience("VENDOR")}
+                  className={`rounded px-2.5 py-1 transition ${
+                    voucherAudience === "VENDOR"
+                      ? "bg-[#002B8F] text-white"
+                      : "text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  Untuk Vendor / Hotel
+                </button>
+              </div>
+            </div>
+            <div className="min-w-[160px] flex-1">
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                HCN / RESV Number
+              </label>
+              <input
+                type="text"
+                value={voucherDraftHcn}
+                onChange={(e) => setVoucherDraftHcn(e.target.value)}
+                maxLength={120}
+                placeholder="Isi nomor HCN / RESV..."
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs font-semibold text-slate-900 focus:border-[#002B8F] focus:outline-none"
+              />
+            </div>
+            <div className="min-w-[170px] flex-1">
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                Nama Contact Person
+              </label>
+              <input
+                type="text"
+                value={voucherDraftCpName}
+                onChange={(e) => setVoucherDraftCpName(e.target.value)}
+                maxLength={120}
+                placeholder="Nama PIC / Contact Person..."
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900 focus:border-[#002B8F] focus:outline-none"
+              />
+            </div>
+            <div className="min-w-[150px] flex-1">
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                No. Telp / WA Contact Person
+              </label>
+              <input
+                type="text"
+                value={voucherDraftCpPhone}
+                onChange={(e) => setVoucherDraftCpPhone(e.target.value)}
+                maxLength={60}
+                placeholder="+62 / +966..."
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs font-semibold text-slate-900 focus:border-[#002B8F] focus:outline-none"
+              />
+            </div>
+            <div className="min-w-[180px] flex-1">
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-600 mb-1">
+                Judul Produk Agen
+              </label>
+              <input
+                type="text"
+                value={voucherAgentTitle}
+                onChange={(e) => setVoucherAgentTitle(e.target.value)}
+                maxLength={120}
+                placeholder="Default: Voucher Reservasi..."
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900 focus:border-[#002B8F] focus:outline-none"
+              />
+            </div>
+            {onUpdateBookingVoucherMeta && (
+              <button
+                type="button"
+                onClick={() => void handleSaveBookingVoucherMeta()}
+                disabled={savingVoucherMeta}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#002B8F] hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                title="Simpan HCN & Contact Person ke data booking"
+              >
+                <Save size={13} />
+                <span>{savingVoucherMeta ? "Menyimpan..." : "Simpan ke Booking"}</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* MAIN WORKSPACE BODY (CANVAS + DOCKED SETTINGS DRAWER) */}
         <div className="print-doc-split-body flex flex-col lg:flex-row flex-1 min-h-0 overflow-hidden relative">
@@ -3100,7 +4917,7 @@ export function DocumentTemplateViewerModal({
             className="print-doc-body flex-1 min-h-[220px] overflow-auto p-3 sm:p-7 bg-slate-200/80 print:p-0 print:bg-white flex flex-col items-center"
           >
             <div className="hhr-no-print mb-3 flex w-full max-w-[980px] flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
-              <span className="font-semibold text-[#0B1F3A]">
+              <span className="font-semibold text-[#002B8F]">
                 Pratinjau Live: {paperSize} {effectiveOrientation === "landscape" ? "Landscape" : "Portrait"}
               </span>
               <span className="font-mono text-[10.5px] text-slate-500">
@@ -3140,6 +4957,15 @@ export function DocumentTemplateViewerModal({
                 {activeType === "RECEIPT" && (
                   <CashReceiptPaper receipt={effectiveReceipt} documentNumber={docNum} design={design} />
                 )}
+
+                {activeType === "VOUCHER" && (
+                  <VoucherReservationPaper
+                    voucher={effectiveVoucher}
+                    documentNumber={docNum}
+                    design={design}
+                    customHeading={voucherAgentTitle}
+                  />
+                )}
               </div>
             </div>
           </div>
@@ -3150,9 +4976,9 @@ export function DocumentTemplateViewerModal({
               {/* Drawer Header */}
               <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-3">
                 <div className="flex items-center gap-2">
-                  <SlidersHorizontal size={15} className="text-[#F97316]" />
+                  <SlidersHorizontal size={15} className="text-[#FF5A00]" />
                   <div>
-                    <h3 className="text-xs font-black uppercase tracking-wider text-[#0B1F3A]">
+                    <h3 className="text-xs font-black uppercase tracking-wider text-[#002B8F]">
                       Pengaturan Cetak &amp; Layout
                     </h3>
                     <p className="text-[10px] text-slate-500">
@@ -3177,7 +5003,7 @@ export function DocumentTemplateViewerModal({
                   onClick={() => setSettingsTab("print")}
                   className={`flex-1 rounded px-2 py-1.5 whitespace-nowrap transition ${
                     settingsTab === "print"
-                      ? "bg-white text-[#F97316] shadow-xs"
+                      ? "bg-white text-[#FF5A00] shadow-xs"
                       : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
@@ -3188,7 +5014,7 @@ export function DocumentTemplateViewerModal({
                   onClick={() => setSettingsTab("theme")}
                   className={`flex-1 rounded px-2 py-1.5 whitespace-nowrap transition ${
                     settingsTab === "theme"
-                      ? "bg-white text-[#0B1F3A] shadow-xs"
+                      ? "bg-white text-[#002B8F] shadow-xs"
                       : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
@@ -3199,7 +5025,7 @@ export function DocumentTemplateViewerModal({
                   onClick={() => setSettingsTab("typography")}
                   className={`flex-1 rounded px-2 py-1.5 whitespace-nowrap transition ${
                     settingsTab === "typography"
-                      ? "bg-white text-[#0B1F3A] shadow-xs"
+                      ? "bg-white text-[#002B8F] shadow-xs"
                       : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
@@ -3210,7 +5036,7 @@ export function DocumentTemplateViewerModal({
                   onClick={() => setSettingsTab("header")}
                   className={`flex-1 rounded px-2 py-1.5 whitespace-nowrap transition ${
                     settingsTab === "header"
-                      ? "bg-white text-[#0B1F3A] shadow-xs"
+                      ? "bg-white text-[#002B8F] shadow-xs"
                       : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
@@ -3221,7 +5047,7 @@ export function DocumentTemplateViewerModal({
                   onClick={() => setSettingsTab("legal")}
                   className={`flex-1 rounded px-2 py-1.5 whitespace-nowrap transition ${
                     settingsTab === "legal"
-                      ? "bg-white text-[#0B1F3A] shadow-xs"
+                      ? "bg-white text-[#002B8F] shadow-xs"
                       : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
@@ -3232,7 +5058,7 @@ export function DocumentTemplateViewerModal({
                   onClick={() => setSettingsTab("watermark")}
                   className={`flex-1 rounded px-2 py-1.5 whitespace-nowrap transition ${
                     settingsTab === "watermark"
-                      ? "bg-white text-[#0B1F3A] shadow-xs"
+                      ? "bg-white text-[#002B8F] shadow-xs"
                       : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
@@ -3243,7 +5069,7 @@ export function DocumentTemplateViewerModal({
                   onClick={() => setSettingsTab("specific")}
                   className={`flex-1 rounded px-2 py-1.5 whitespace-nowrap transition ${
                     settingsTab === "specific"
-                      ? "bg-white text-[#0B1F3A] shadow-xs"
+                      ? "bg-white text-[#002B8F] shadow-xs"
                       : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
@@ -3265,7 +5091,7 @@ export function DocumentTemplateViewerModal({
                         value={customTitle}
                         onChange={(e) => setCustomTitle(e.target.value)}
                         placeholder={`TAMIMA-${activeType}-${docNum}`}
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-[#0B1F3A] focus:border-[#F97316] focus:outline-none"
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-[#002B8F] focus:border-[#FF5A00] focus:outline-none"
                       />
                     </div>
 
@@ -3281,7 +5107,7 @@ export function DocumentTemplateViewerModal({
                             onClick={() => setPaperSize(sz)}
                             className={`rounded-lg border px-2 py-2 text-xs font-bold transition ${
                               paperSize === sz
-                                ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A] ring-1 ring-[#F97316]"
+                                ? "border-[#FF5A00] bg-[#FFF2EA] text-[#002B8F] ring-1 ring-[#FF5A00]"
                                 : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                             }`}
                           >
@@ -3307,7 +5133,7 @@ export function DocumentTemplateViewerModal({
                             onClick={() => setOrientationMode(o.id)}
                             className={`rounded-lg border px-2 py-2 text-xs font-bold transition ${
                               orientationMode === o.id
-                                ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A] ring-1 ring-[#F97316]"
+                                ? "border-[#FF5A00] bg-[#FFF2EA] text-[#002B8F] ring-1 ring-[#FF5A00]"
                                 : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                             }`}
                           >
@@ -3333,7 +5159,7 @@ export function DocumentTemplateViewerModal({
                             onClick={() => setMarginPreset(m.id)}
                             className={`rounded-lg border px-2 py-2 text-xs font-bold transition ${
                               marginPreset === m.id
-                                ? "border-[#F97316] bg-[#FFF7ED] text-[#0B1F3A] ring-1 ring-[#F97316]"
+                                ? "border-[#FF5A00] bg-[#FFF2EA] text-[#002B8F] ring-1 ring-[#FF5A00]"
                                 : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                             }`}
                           >
@@ -3348,7 +5174,7 @@ export function DocumentTemplateViewerModal({
                         <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-700">
                           Skala Halaman
                         </label>
-                        <span className="font-mono text-[11px] font-extrabold text-[#0B1F3A]">
+                        <span className="font-mono text-[11px] font-extrabold text-[#002B8F]">
                           {Math.round(effectiveFitScale * 100)}%
                         </span>
                       </div>
@@ -3358,7 +5184,7 @@ export function DocumentTemplateViewerModal({
                           onClick={() => setScaleMode("auto")}
                           className={`rounded-lg border px-2 py-1.5 text-xs font-bold transition ${
                             scaleMode === "auto"
-                              ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
+                              ? "border-[#002B8F] bg-[#002B8F] text-white"
                               : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                           }`}
                         >
@@ -3369,7 +5195,7 @@ export function DocumentTemplateViewerModal({
                           onClick={() => setScaleMode("manual")}
                           className={`rounded-lg border px-2 py-1.5 text-xs font-bold transition ${
                             scaleMode === "manual"
-                              ? "border-[#0B1F3A] bg-[#0B1F3A] text-white"
+                              ? "border-[#002B8F] bg-[#002B8F] text-white"
                               : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                           }`}
                         >
@@ -3385,7 +5211,7 @@ export function DocumentTemplateViewerModal({
                             step={1}
                             value={manualScalePct}
                             onChange={(e) => setManualScalePct(Number(e.target.value))}
-                            className="w-full accent-[#F97316] cursor-pointer"
+                            className="w-full accent-[#FF5A00] cursor-pointer"
                           />
                           <div className="flex justify-between text-[9px] text-slate-400">
                             <span>55%</span>
@@ -3892,8 +5718,20 @@ export function DocumentTemplateViewerModal({
     </div>
   );
 
+  const fullContent = (
+    <>
+      {modalContent}
+      {showWaDraft && (
+        <WhatsAppDraftPanel
+          context={waDraftContext}
+          onClose={() => setShowWaDraft(false)}
+        />
+      )}
+    </>
+  );
+
   if (typeof document !== "undefined") {
-    return createPortal(modalContent, document.body);
+    return createPortal(fullContent, document.body);
   }
-  return modalContent;
+  return fullContent;
 }

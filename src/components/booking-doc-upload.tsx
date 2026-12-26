@@ -263,7 +263,7 @@ export function BookingDocUpload({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
         <div className="flex items-center gap-2">
-          <Upload size={15} className="text-[#16325c]" />
+          <Upload size={15} className="text-[#0D47C9]" />
           <div>
             <h4 className="text-xs font-black uppercase tracking-wider text-slate-800">
               Master Upload Dokumen &amp; Scan Manifest Jamaah (Ruang Penyimpanan Firebase)
@@ -279,7 +279,7 @@ export function BookingDocUpload({
             <button
               type="button"
               onClick={() => onOpenStorageVault(booking.id)}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-slate-100"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-[#002B8F] hover:bg-slate-100"
             >
               <FolderOpen size={12} />
               <span>Buka Ruang Penyimpanan</span>
@@ -342,8 +342,8 @@ export function BookingDocUpload({
             })}
           </div>
           {bookingManifests.length > 0 && (
-            <span className="inline-flex items-center gap-1 font-bold text-[#0B1F3A]">
-              <Users size={12} className="text-[#EA580C]" />
+            <span className="inline-flex items-center gap-1 font-bold text-[#002B8F]">
+              <Users size={12} className="text-[#E04E00]" />
               <span>{bookingManifests.length} Data Jamaah Termuat</span>
             </span>
           )}
@@ -374,7 +374,7 @@ export function BookingDocUpload({
                 setSigningIn(false);
               }
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#16325c] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#002B8F] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#0D47C9] disabled:opacity-60"
           >
             {signingIn ? <Loader2 size={13} className="animate-spin" /> : <LogIn size={13} />}
             <span>Masuk dengan Google</span>
@@ -394,7 +394,7 @@ export function BookingDocUpload({
                   setCategory(next);
                   if (selectedFile && autoScan) void runScan(selectedFile, next);
                 }}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-[#0B1F3A] focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-[#002B8F] focus:outline-none"
               >
                 {BOOKING_DOC_CATEGORIES.map((c) => (
                   <option key={c.value} value={c.value}>
@@ -413,7 +413,7 @@ export function BookingDocUpload({
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder={`Misal: ${CATEGORY_DISPLAY_LABELS[category]} Group`}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[#0B1F3A] focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[#002B8F] focus:outline-none"
               />
             </div>
             <div>
@@ -427,14 +427,14 @@ export function BookingDocUpload({
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder="No. paspor / SPJ / keterangan"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[#0B1F3A] focus:outline-none"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[#002B8F] focus:outline-none"
                 />
-                <label className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] font-bold text-[#0B1F3A] cursor-pointer">
+                <label className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] font-bold text-[#002B8F] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={autoScan}
                     onChange={(e) => setAutoScan(e.target.checked)}
-                    className="accent-[#F97316]"
+                    className="accent-[#FF5A00]"
                   />
                   <span>Auto Scan</span>
                 </label>
@@ -455,8 +455,8 @@ export function BookingDocUpload({
             }}
             className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-3 text-xs transition ${
               dragging
-                ? "border-[#0B1F3A] bg-sky-50/70"
-                : "border-slate-300 bg-slate-50/60 hover:border-slate-400"
+                ? "border-[#FF5A00] bg-[#FFF2EA]"
+                : "border-[#CBD2DF] bg-[#F4F4F4] hover:border-[#FF5A00]"
             }`}
           >
             <input
@@ -468,7 +468,7 @@ export function BookingDocUpload({
             />
             <div className="min-w-0 flex-1">
               {selectedFile ? (
-                <div className="flex flex-wrap items-center gap-2 text-slate-800 font-semibold">
+                <div className="flex flex-wrap items-center gap-2 text-[#002B8F] font-semibold">
                   <FileCheck2 size={15} className="text-emerald-600 shrink-0" />
                   <span className="truncate max-w-[260px]">{selectedFile.name}</span>
                   <span className="font-mono text-[10.5px] text-slate-500 shrink-0">
@@ -492,7 +492,7 @@ export function BookingDocUpload({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="font-bold text-[#0B1F3A] underline"
+                    className="font-bold text-[#E04E00] underline"
                   >
                     pilih file dari perangkat
                   </button>
@@ -506,7 +506,7 @@ export function BookingDocUpload({
                 <button
                   type="button"
                   onClick={() => void runScan(selectedFile, category)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#CBD2DF] bg-[#FFFFFF] px-2.5 py-1.5 text-[11px] font-semibold text-[#002B8F] hover:bg-[#ECEEF2]"
                 >
                   <ScanLine size={12} />
                   <span>Scan</span>
@@ -516,7 +516,7 @@ export function BookingDocUpload({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                  className="rounded-lg border border-[#CBD2DF] bg-[#FFFFFF] px-2.5 py-1.5 text-[11px] font-semibold text-[#002B8F] hover:bg-[#ECEEF2]"
                 >
                   Ganti File
                 </button>
@@ -525,7 +525,7 @@ export function BookingDocUpload({
                 type="button"
                 disabled={uploading || scanning || !selectedFile}
                 onClick={handleUpload}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#16325c] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#E04E00] disabled:opacity-50"
               >
                 {uploading ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
                 <span>
@@ -540,9 +540,9 @@ export function BookingDocUpload({
           </div>
 
           {uploading && (
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E2E6ED]">
               <div
-                className="h-full bg-[#0B1F3A] transition-all duration-150"
+                className="h-full bg-[#FF5A00] transition-all duration-150"
                 style={{ width: `${Math.max(8, progress)}%` }}
               />
             </div>
@@ -559,15 +559,15 @@ export function BookingDocUpload({
                   Booking {booking.reference}
                 </span>
               </div>
-              <div className="max-h-36 overflow-auto rounded border border-emerald-200 bg-white">
-                <table className="w-full text-left border-collapse text-[10.5px]">
-                  <thead className="bg-slate-50 text-slate-600">
+              <div className="max-h-36 min-w-0 max-w-full overflow-auto rounded border border-emerald-200 bg-white">
+                <table className="w-full min-w-[540px] text-left border-collapse text-[10.5px]">
+                  <thead className="sticky top-0 bg-slate-50 text-slate-600">
                     <tr>
-                      <th className="px-2 py-1 border-b">#</th>
-                      <th className="px-2 py-1 border-b">Nama Jamaah</th>
-                      <th className="px-2 py-1 border-b">No. Paspor</th>
-                      <th className="px-2 py-1 border-b">No. Visa</th>
-                      <th className="px-2 py-1 border-b">Voucher / SPJ</th>
+                      <th className="whitespace-nowrap px-2 py-1 border-b">#</th>
+                      <th className="whitespace-nowrap px-2 py-1 border-b">Nama Jamaah</th>
+                      <th className="whitespace-nowrap px-2 py-1 border-b">No. Paspor</th>
+                      <th className="whitespace-nowrap px-2 py-1 border-b">No. Visa</th>
+                      <th className="whitespace-nowrap px-2 py-1 border-b">Voucher / SPJ</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -631,7 +631,7 @@ export function BookingDocUpload({
                       {CATEGORY_DISPLAY_LABELS[docItem.docCategory]} · {docItem.fileName} ·{" "}
                       <span className="font-mono">{formatBytes(docItem.fileSize)}</span>
                       {typeof docItem.scannedCount === "number" && docItem.scannedCount > 0 && (
-                        <> · <span className="font-bold text-[#0B1F3A]">{docItem.scannedCount} Jamaah</span></>
+                        <> · <span className="font-bold text-[#002B8F]">{docItem.scannedCount} Jamaah</span></>
                       )}
                       {" · "}
                       <span className={isVerified ? "font-bold text-emerald-700" : "text-slate-600"}>
@@ -661,7 +661,7 @@ export function BookingDocUpload({
                     href={docItem.downloadUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-bold text-[#0B1F3A] hover:bg-slate-100"
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-bold text-[#002B8F] hover:bg-slate-100"
                   >
                     <ExternalLink size={12} />
                     <span>Buka</span>

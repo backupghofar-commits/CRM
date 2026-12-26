@@ -25,6 +25,28 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("Application ErrorBoundary caught an error:", error, info.componentStack);
+    const msg = String(error?.message || "");
+    const isStaleBundleMismatch =
+      msg.includes("Invalid hook call") ||
+      msg.includes("reading 'useState'") ||
+      msg.includes("reading 'useRef'") ||
+      msg.includes("reading 'useEffect'") ||
+      msg.includes("reading 'useContext'") ||
+      msg.includes("reading 'useMemo'") ||
+      msg.includes("Failed to fetch dynamically imported module");
+    if (isStaleBundleMismatch && typeof window !== "undefined") {
+      try {
+        const key = "tamima_chunk_recovery_ts";
+        const lastTs = Number(window.sessionStorage.getItem(key) || "0");
+        const now = Date.now();
+        if (!Number.isFinite(lastTs) || now - lastTs > 15_000) {
+          window.sessionStorage.setItem(key, String(now));
+          window.location.reload();
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
   }
 
   private handleReset = () => {
@@ -42,11 +64,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return (
         <div className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
           <div className="max-w-md w-full rounded-xl border border-slate-200 bg-white p-6 shadow-sm text-center space-y-4">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-orange-50 text-[#F97316] font-black text-xl">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-orange-50 text-[#FF5A00] font-black text-xl">
               !
             </div>
             <div className="space-y-1.5">
-              <h1 className="text-lg font-extrabold text-[#0B1F3A]">
+              <h1 className="text-lg font-extrabold text-[#002B8F]">
                 {this.props.fallbackTitle || "Terjadi Gangguan Tampilan"}
               </h1>
               <p className="text-xs text-slate-600 leading-relaxed">
@@ -62,14 +84,14 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               <button
                 type="button"
                 onClick={this.handleReset}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-[#0B1F3A] hover:bg-slate-50 transition"
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-[#002B8F] hover:bg-slate-50 transition"
               >
                 Coba Lagi
               </button>
               <button
                 type="button"
                 onClick={this.handleReload}
-                className="rounded-lg bg-[#F97316] px-4 py-2 text-xs font-bold text-white hover:bg-[#EA580C] transition"
+                className="rounded-lg bg-[#FF5A00] px-4 py-2 text-xs font-bold text-white hover:bg-[#E04E00] transition"
               >
                 Muat Ulang Halaman
               </button>

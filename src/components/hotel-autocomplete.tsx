@@ -366,7 +366,7 @@ export function HotelAutocomplete({
                         gap: "6px",
                         fontSize: "12px",
                         fontWeight: isHighlighted || isSelected ? 700 : 600,
-                        color: "#0B1F3A",
+                        color: "#002B8F",
                       }}
                     >
                       <Building2

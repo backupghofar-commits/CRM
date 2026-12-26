@@ -1,5 +1,15 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import { isAndroidUserAgent, isAndroidWebView, isStandaloneDisplayMode } from './android-app';
 import {
   getFirestore,
   doc,
@@ -739,9 +749,42 @@ export async function deleteJamaahManifestEntryFromFirebase(manifestId: string):
   }
 }
 
-export async function signInWithGooglePopup(): Promise<User> {
-  const cred = await signInWithPopup(auth, googleAuthProvider);
-  return cred.user;
+export async function completeGoogleRedirectSignIn(): Promise<User | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const result = await getRedirectResult(auth);
+    return result?.user ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function signInWithGooglePopup(): Promise<User | null> {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const preferRedirect =
+    typeof window !== 'undefined' &&
+    (isAndroidWebView(ua) || (isAndroidUserAgent(ua) && isStandaloneDisplayMode()));
+
+  if (preferRedirect) {
+    await signInWithRedirect(auth, googleAuthProvider);
+    return null;
+  }
+
+  try {
+    const cred = await signInWithPopup(auth, googleAuthProvider);
+    return cred.user;
+  } catch (err: unknown) {
+    const code = (err as { code?: string } | null)?.code || '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/cancelled-popup-request'
+    ) {
+      await signInWithRedirect(auth, googleAuthProvider);
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {

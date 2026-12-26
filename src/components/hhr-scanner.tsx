@@ -1,5 +1,6 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, AlertTriangle, BadgeCheck, Ban, CheckCircle2, Clock, CopyCheck, Eye, HelpCircle, Loader2, RefreshCw, ScanLine, SearchX, Send, ShieldAlert, UploadCloud, XCircle } from "lucide-react";
 import type { ScanHistoryItem, ScanOutcome, ScanResult, ScanStep } from "@/lib/hhr-scan";
@@ -32,7 +33,7 @@ const STEP_LABEL: Record<ScanStep["step"], string> = {
   SCAN: "Scan", DECODE: "Decode", FIND_TICKET: "Find ticket", FIND_BOOKING: "Find booking",
   FIND_PASSENGER: "Find passenger", VALIDATE_STATUS: "Validate status", RESULT: "Result",
 };
-const inputClass = "w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[12px] text-slate-800 outline-none transition focus:border-[#F97316] focus:ring-2 focus:ring-[#F97316]/15";
+const inputClass = "w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-[12px] text-slate-800 outline-none transition focus:border-[#FF5A00] focus:ring-2 focus:ring-[#FF5A00]/15";
 const labelClass = "mb-1 block text-[10px] font-bold uppercase tracking-wide text-slate-500";
 
 export function Stepper({ steps }: { steps: ScanStep[] }) {
@@ -78,7 +79,7 @@ export function HhrScannerPage({ initialOutcome, initialHistory }: { initialOutc
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true);
     try {
-      const response = await fetch("/api/hhr/scan?limit=50", { cache: "no-store" });
+      const response = await apiFetch("/api/hhr/scan?limit=50", { cache: "no-store" });
       const body = await response.json().catch(() => ({}));
       if (response.ok) {
         setHistory(body.history ?? []);
@@ -119,7 +120,7 @@ export function HhrScannerPage({ initialOutcome, initialHistory }: { initialOutc
           reader.readAsDataURL(file);
         });
       }
-      const response = await fetch("/api/hhr/scan", {
+      const response = await apiFetch("/api/hhr/scan", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ payload: payload.trim() || undefined, fileData, fileName: file?.name, scanner, gate, scanDate, expectedRoute: expectedRoute.trim() || undefined }),
       });
@@ -147,7 +148,7 @@ export function HhrScannerPage({ initialOutcome, initialHistory }: { initialOutc
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
         <form onSubmit={submit} className="rounded-lg border border-slate-200 bg-white p-4">
-          <div className="mb-3 border-b border-slate-100 pb-2 text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#0B1F3A]">Scan</div>
+          <div className="mb-3 border-b border-slate-100 pb-2 text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#002B8F]">Scan</div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label><span className={labelClass}>Scanner (petugas)</span><input className={inputClass} value={scanner} onChange={(e) => setScanner(e.target.value)} required /></label>
             <label><span className={labelClass}>Gate</span><input className={inputClass} value={gate} onChange={(e) => setGate(e.target.value)} required /></label>
@@ -175,14 +176,14 @@ export function HhrScannerPage({ initialOutcome, initialHistory }: { initialOutc
           </div>
 
           {error && <div className="mt-3 flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-700"><AlertCircle size={14} className="mt-0.5 shrink-0" /> {error}</div>}
-          <button type="submit" disabled={busy} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#F97316] px-3 py-2 text-[11px] font-bold text-white transition hover:bg-[#EA580C] disabled:opacity-60">
+          <button type="submit" disabled={busy} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#FF5A00] px-3 py-2 text-[11px] font-bold text-white transition hover:bg-[#E04E00] disabled:opacity-60">
             {busy ? <Loader2 size={14} className="animate-spin" /> : <ScanLine size={14} />} {busy ? "Memproses…" : "Scan & validasi"}
           </button>
           <p className="mt-2 text-[9px] leading-snug text-slate-400">Setiap percobaan dicatat: tiket, booking, penumpang, scanner, gate, waktu, dan hasil.</p>
         </form>
 
         <section className="rounded-lg border border-slate-200 bg-white p-4">
-          <div className="mb-3 border-b border-slate-100 pb-2 text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#0B1F3A]">Hasil</div>
+          <div className="mb-3 border-b border-slate-100 pb-2 text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#002B8F]">Hasil</div>
           {!outcome && !busy && (
             <div className="flex h-[320px] flex-col items-center justify-center gap-2 text-center text-slate-400">
               <ScanLine size={26} />
@@ -209,7 +210,7 @@ export function HhrScannerPage({ initialOutcome, initialHistory }: { initialOutc
                     ))}
                   </div>
                   <div className="mt-2 flex flex-wrap gap-2">
-                    {outcome.ticket.reconId && <a href={`/ticket/hhr-tickets?ticket=${outcome.ticket.reconId}`} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#0B1F3A] transition hover:border-[#F97316] hover:text-[#EA580C]"><Eye size={11} /> Tamima Ticket View</a>}
+                    {outcome.ticket.reconId && <a href={`/ticket/hhr-tickets?ticket=${outcome.ticket.reconId}`} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#002B8F] transition hover:border-[#FF5A00] hover:text-[#E04E00]"><Eye size={11} /> Tamima Ticket View</a>}
                     {outcome.ticket.source.fileName && <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-1 text-[10px] text-slate-500">{outcome.ticket.source.fileName}{outcome.ticket.source.page ? ` · hal. ${outcome.ticket.source.page}` : ""}</span>}
                   </div>
                 </div>
@@ -268,9 +269,9 @@ export function HhrScannerPage({ initialOutcome, initialHistory }: { initialOutc
             </button>
           </div>
         </div>
-        <div className="table-wrap overflow-x-visible">
-          <table className="w-full border-collapse">
-            <thead><tr>{["#", "Hasil", "Tiket", "Booking", "Penumpang", "Scanner", "Gate", "Tanggal", "Waktu"].map((h) => <th key={h} className="px-2 py-2 text-left text-[9px] font-bold uppercase tracking-wide text-slate-400">{h}</th>)}</tr></thead>
+        <div className="table-wrap overflow-x-auto">
+          <table className="w-full min-w-[760px] border-collapse">
+            <thead><tr>{["#", "Hasil", "Tiket", "Booking", "Penumpang", "Scanner", "Gate", "Tanggal", "Waktu"].map((h) => <th key={h} className="whitespace-nowrap px-2 py-2 text-left text-[9px] font-bold uppercase tracking-wide text-slate-400">{h}</th>)}</tr></thead>
             <tbody>
               {history.length ? history.map((h) => (
                 <tr key={h.id} className="border-t border-slate-100">

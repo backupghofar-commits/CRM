@@ -10,6 +10,7 @@ interface HhrGroupManifestProps {
   operator?: string;
   hideActions?: boolean;
   showFare?: boolean;
+  customTitle?: string;
 }
 
 export function HhrGroupManifest({
@@ -18,7 +19,9 @@ export function HhrGroupManifest({
   operator = "Operator Tamima",
   hideActions = false,
   showFare = true,
+  customTitle = "",
 }: HhrGroupManifestProps) {
+  const agentTitle = customTitle.trim();
   // Aggregate metadata from tickets
   const firstTicket = tickets[0];
   const departureTime =
@@ -55,10 +58,10 @@ export function HhrGroupManifest({
             </div>
             <div>
               <span className="text-[10px] font-black tracking-widest text-[#16325c] uppercase">
-                TAMIMA HAJJ &amp; UMRAH HANDLING SERVICE
+                {agentTitle ? agentTitle.toUpperCase() : "TAMIMA HAJJ & UMRAH HANDLING SERVICE"}
               </span>
               <h1 className="text-xl font-black uppercase tracking-tight text-slate-900 sm:text-2xl">
-                Manifest Penumpang Rombongan HHR
+                {agentTitle ? `Manifest Penumpang · ${agentTitle}` : "Manifest Penumpang Rombongan HHR"}
               </h1>
               <p className="text-[10px] text-slate-500 font-semibold tracking-wide">
                 Haramain High Speed Railway · Group Clearance &amp; Boarding Roster
@@ -116,18 +119,18 @@ export function HhrGroupManifest({
       </header>
 
       {/* MANIFEST TABLE */}
-      <section className="my-5 overflow-x-visible">
-        <table className="w-full border-collapse text-left text-[11px] break-words">
+      <section className="my-5 min-w-0 max-w-full overflow-x-auto print:overflow-visible">
+        <table className="w-full min-w-[680px] print:min-w-0 border-collapse text-left text-[11px]">
           <thead>
             <tr className="border-b-2 border-slate-200 bg-slate-100 text-[9px] font-black uppercase tracking-wider text-slate-600">
-              <th className="py-2 px-1.5 text-center w-8">No</th>
-              <th className="py-2 px-2">Nama Jamaah (Sesuai Tiket)</th>
-              <th className="py-2 px-1.5 font-mono">No. Tiket HHR</th>
-              <th className="py-2 px-1.5 font-mono">No. Paspor</th>
-              <th className="py-2 px-1.5">Gerbong / Kursi</th>
-              {showFare && <th className="py-2 px-1.5 text-right">Tarif (SAR)</th>}
-              <th className="py-2 px-1.5 text-center">QR Asli</th>
-              <th className="py-2 px-1.5 text-center">Status</th>
+              <th className="whitespace-nowrap py-2 px-1.5 text-center w-8">No</th>
+              <th className="whitespace-nowrap py-2 px-2">Nama Jamaah (Sesuai Tiket)</th>
+              <th className="whitespace-nowrap py-2 px-1.5 font-mono">No. Tiket HHR</th>
+              <th className="whitespace-nowrap py-2 px-1.5 font-mono">No. Paspor</th>
+              <th className="whitespace-nowrap py-2 px-1.5">Gerbong / Kursi</th>
+              {showFare && <th className="whitespace-nowrap py-2 px-1.5 text-right">Tarif (SAR)</th>}
+              <th className="whitespace-nowrap py-2 px-1.5 text-center">QR Asli</th>
+              <th className="whitespace-nowrap py-2 px-1.5 text-center">Status</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -217,13 +220,13 @@ export function HhrGroupManifest({
       {/* FOOTER & PENGESAHAN */}
       <footer className="mt-8 border-t border-slate-200 pt-4">
         <p className="text-[9.5px] leading-relaxed text-slate-400">
-          * Dokumen manifest rombongan ini diterbitkan oleh Tamima Hajj &amp; Umrah Handling Service sebagai dokumen clearance boarding resmi keberangkatan kereta cepat Haramain. Data penumpang dicocokkan dengan rekonsiliasi tiket asli HHR dan database manifest perjalanan.
+          * Dokumen manifest rombongan ini diterbitkan oleh {agentTitle || "Tamima Hajj & Umrah Handling Service"} sebagai dokumen clearance boarding resmi keberangkatan kereta cepat Haramain. Data penumpang dicocokkan dengan rekonsiliasi tiket asli HHR dan database manifest perjalanan.
         </p>
 
         <div className="mt-6 grid grid-cols-2 gap-8 text-center sm:grid-cols-2">
           <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
             <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400">
-              Petugas Handling Tamima (Saudi Handling Team)
+              {agentTitle ? `Petugas Handling (${agentTitle})` : "Petugas Handling Tamima (Saudi Handling Team)"}
             </span>
             <div className="my-3 h-12 flex items-center justify-center">
               <span className="rounded border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[10px] font-black text-emerald-800">

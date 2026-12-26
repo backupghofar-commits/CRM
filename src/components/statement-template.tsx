@@ -1,5 +1,6 @@
 "use client";
 
+import { apiFetch } from "@/lib/api-auth";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -25,7 +26,20 @@ import {
   Info,
 } from "lucide-react";
 import {
+  sanitizeExternalDocumentNumber,
+  sanitizeExternalPaymentMethod,
+  type DocumentAudience,
+} from "@/lib/calc";
+import {
   computeStatementData,
+  formatStatementDescription,
+  resolveDefaultLedgerSignatories,
+  sanitizeStatementMilestone,
+  type CurrencyBreakdownItem,
+  type CashFlowCurrencyBreakdownItem,
+  type InternalCurrencyBreakdownItem,
+  type LedgerSignatories,
+  type SignatoryUserLike,
   type StatementFilterState,
   type StatementLedgerRow,
   type StatementSummary,
@@ -39,10 +53,23 @@ import {
   FloatingPrintPreviewModal,
   type PreviewExportFormat,
 } from "@/components/print-preview-modal";
+import {
+  LedgerSignatureBlock,
+  LedgerSignatoryControls,
+} from "@/components/ledger-signatories";
+import { buildStatementWhatsAppContext } from "@/lib/whatsapp-draft";
 import type { Booking, Party, Payment, Account } from "@/components/booking-helpers";
 
 export { computeStatementData };
-export type { StatementType, StatementFilterState, StatementLedgerRow, StatementSummary };
+export type {
+  StatementType,
+  StatementFilterState,
+  StatementLedgerRow,
+  StatementSummary,
+  CurrencyBreakdownItem,
+  CashFlowCurrencyBreakdownItem,
+  InternalCurrencyBreakdownItem,
+};
 
 /* ==========================================================================
    HELPER UTILITIES
@@ -86,6 +113,8 @@ export function StatementPaper({
   showHeader = true,
   showSummary = true,
   showSignature = true,
+  showStamp = true,
+  signatories,
   embeddedInPreview = false,
   paperSize = "A4",
   orientation = "portrait",
@@ -101,6 +130,8 @@ export function StatementPaper({
   showHeader?: boolean;
   showSummary?: boolean;
   showSignature?: boolean;
+  showStamp?: boolean;
+  signatories?: LedgerSignatories;
   embeddedInPreview?: boolean;
   paperSize?: PaperSize;
   orientation?: ResolvedPrintOrientation;
@@ -109,6 +140,7 @@ export function StatementPaper({
   const isClient = filters.tab === "Client";
   const isVendor = filters.tab === "Vendor";
   const isInternal = filters.tab === "Internal";
+  const statementAudience: DocumentAudience = isInternal ? "INTERNAL" : isVendor ? "VENDOR" : "AGENT";
   const isLandscape = orientation === "landscape";
 
   const address = [
@@ -130,6 +162,11 @@ export function StatementPaper({
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const docRefNumber = `SOA-${filters.tab.toUpperCase().slice(0, 3)}-${todayStr.replace(/-/g, "")}`;
+  const currencyBreakdowns = summary.totalsByCurrency || [];
+  const cashFlowBreakdowns = summary.cashFlowByCurrency || [];
+  const internalBreakdowns = summary.internalTotalsByCurrency || [];
+  const showMultiCurrencyPanel =
+    currencyBreakdowns.length > 1 || cashFlowBreakdowns.length > 1;
 
   return (
     <div
@@ -159,7 +196,7 @@ export function StatementPaper({
     >
       {/* 1. KOP SURAT RESMI (COMPANY LETTERHEAD) */}
       {showHeader && (
-      <div className="print-avoid-break flex items-start justify-between border-b-2 border-[#0B1F3A] pb-2 mb-2.5">
+      <div className="print-avoid-break flex flex-wrap items-start justify-between gap-3 border-b-2 border-[#002B8F] pb-2 mb-2.5">
         <div className="flex items-center gap-3.5 min-w-0">
           {companyProfile?.logoData ? (
             <img
@@ -172,12 +209,12 @@ export function StatementPaper({
               }}
             />
           ) : (
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#0B1F3A] text-white font-black text-xl shrink-0">
-              T<span className="text-[#F97316]">.</span>
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#002B8F] text-white font-black text-xl shrink-0">
+              T<span className="text-[#FF5A00]">.</span>
             </div>
           )}
           <div className="min-w-0">
-            <h1 className="text-base font-black tracking-tight text-[#0B1F3A] m-0 break-words">
+            <h1 className="text-base font-black tracking-tight text-[#002B8F] m-0 break-words">
               {companyProfile?.companyName || "TAMIMA TOURS & TRAVEL"}
             </h1>
             {companyProfile?.legalName && companyProfile.legalName !== companyProfile?.companyName && (
@@ -191,19 +228,19 @@ export function StatementPaper({
           </div>
         </div>
 
-        <div className="text-right shrink-0">
+        <div className="text-left sm:text-right shrink-0">
           <span
             className={`inline-block px-2.5 py-0.5 rounded text-[10px] font-black uppercase tracking-wider ${
               isInternal
                 ? "bg-orange-50 text-orange-800 border border-orange-200"
                 : isClient
-                ? "bg-[#EFF3F8] text-[#0B1F3A] border border-slate-300"
+                ? "bg-[#EFF3F8] text-[#002B8F] border border-slate-300"
                 : "bg-emerald-50 text-emerald-800 border border-emerald-200"
             }`}
           >
             {isInternal ? "INTERNAL AUDIT STATEMENT" : isClient ? "CLIENT / AGENT STATEMENT" : "VENDOR DISBURSEMENT STATEMENT"}
           </span>
-          <div className="font-mono text-[11px] font-extrabold text-[#0B1F3A] mt-1">
+          <div className="font-mono text-[11px] font-extrabold text-[#002B8F] mt-1">
             {docRefNumber}
           </div>
           <div className="text-[9.5px] text-slate-500">
@@ -214,7 +251,7 @@ export function StatementPaper({
       )}
 
       {/* 2. STATEMENT TITLE & RECIPIENT INFORMATION */}
-      <div className="print-avoid-break grid grid-cols-2 gap-3 bg-slate-50 p-2.5 rounded-lg border border-slate-200 mb-2.5 text-xs">
+      <div className="print-avoid-break grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 p-2.5 rounded-lg border border-slate-200 mb-2.5 text-xs">
         <div>
           <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400 mb-0.5">
             {isClient ? "DITUJUKAN KEPADA (BILLED TO):" : isVendor ? "VENDOR / SUPPLIER (PAYEE):" : "AUDIT INTERNAL PERUSAHAAN:"}
@@ -239,7 +276,7 @@ export function StatementPaper({
           )}
         </div>
 
-        <div className="text-right flex flex-col justify-between">
+        <div className="text-left sm:text-right flex flex-col justify-between">
           <div>
             <span className="block text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400 mb-0.5">
               PERIODE &amp; KRITERIA STATEMENT:
@@ -259,7 +296,7 @@ export function StatementPaper({
             )}
           </div>
 
-          <div className="mt-2 text-right">
+          <div className="mt-2 text-left sm:text-right">
             <span className="text-[10px] text-slate-500 block">Status Pelunasan:</span>
             <span
               className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -286,19 +323,24 @@ export function StatementPaper({
       {summary.hasMixedCurrencies && (
         <div className="print-avoid-break mb-2 px-2.5 py-1.5 rounded-md border border-amber-200 bg-amber-50 text-[10px] text-amber-900 flex items-center justify-between gap-2">
           <span>
-            <strong>Konsolidasi Multi-Mata Uang ({summary.currenciesPresent?.join(", ")}):</strong> Ringkasan total dikonversi ke <strong>IDR</strong> sesuai kurs historis/acuan masing-masing transaksi agar tidak terjadi penjumlahan lintas valuta.
+            <strong>Multi-Kurs Terdeteksi ({summary.currenciesPresent?.join(", ")}):</strong> Setiap mata uang asal ditampilkan terpisah per valuta agar akurat, disertai konsolidasi <strong>IDR</strong> sesuai kurs transaksi berlaku.
           </span>
         </div>
       )}
-      <div className="print-avoid-break grid grid-cols-3 gap-2 mb-2.5">
+      <div className="print-avoid-break grid grid-cols-1 sm:grid-cols-3 gap-2 mb-2.5">
         <div className="p-2 rounded-lg border border-slate-200 bg-white">
           <span className="text-[9px] font-extrabold uppercase tracking-wider text-slate-500 block">
-            {isClient ? "Total Tagihan Jual (Selling)" : isVendor ? "Total Beban Biaya (HPP)" : "Total Penjualan (Revenue)"}
+            {isClient ? "Total Tagihan Jual (Selling)" : isVendor ? "Total Tagihan Layanan" : "Total Penjualan (Revenue)"}
           </span>
-          <div className="font-mono text-sm font-black text-slate-900 mt-0.5">
+          <div className="font-mono text-sm font-black text-slate-900 mt-0.5 tabular-nums">
             {money(summary.totalDebit, summary.primaryCurrency)}
           </div>
-          <small className="text-[9px] text-slate-500 block">
+          {currencyBreakdowns.length > 0 && (
+            <div className="font-mono text-[9px] text-slate-600 mt-0.5 leading-snug tabular-nums">
+              {currencyBreakdowns.map((c) => money(c.totalDebit, c.currency)).join(" · ")}
+            </div>
+          )}
+          <small className="text-[9px] text-slate-500 block mt-0.5">
             {summary.bookingCount} Dokumen / Reservasi
           </small>
         </div>
@@ -307,10 +349,15 @@ export function StatementPaper({
           <span className="text-[9px] font-extrabold uppercase tracking-wider text-emerald-800 block">
             {isClient ? "Total Pembayaran Masuk (In)" : isVendor ? "Total Pembayaran Vendor (Out)" : "Total Kas Masuk (In)"}
           </span>
-          <div className="font-mono text-sm font-black text-emerald-700 mt-0.5">
+          <div className="font-mono text-sm font-black text-emerald-700 mt-0.5 tabular-nums">
             {money(summary.totalCredit, summary.primaryCurrency)}
           </div>
-          <small className="text-[9px] text-emerald-700 block">
+          {cashFlowBreakdowns.length > 0 && (
+            <div className="font-mono text-[9px] text-emerald-800 mt-0.5 leading-snug tabular-nums">
+              Kas Aktual: {cashFlowBreakdowns.map((cf) => money(isVendor ? cf.cashOut : cf.cashIn || cf.cashOut, cf.currency)).join(" · ")}
+            </div>
+          )}
+          <small className="text-[9px] text-emerald-700 block mt-0.5">
             {summary.paymentCount} Transaksi Pembayaran Riil
           </small>
         </div>
@@ -330,23 +377,84 @@ export function StatementPaper({
             {isClient ? "Sisa Piutang Berjalan (Outstanding)" : isVendor ? "Sisa Hutang ke Vendor" : "Net Saldo Berjalan"}
           </span>
           <div
-            className={`font-mono text-sm font-black mt-0.5 ${
+            className={`font-mono text-sm font-black mt-0.5 tabular-nums ${
               summary.netBalance <= 0 ? "text-emerald-700" : "text-blue-900"
             }`}
           >
             {money(Math.max(0, summary.netBalance), summary.primaryCurrency)}
           </div>
-          <small className="text-[9px] text-slate-500 block">
+          {currencyBreakdowns.length > 1 && (
+            <div className="font-mono text-[9px] text-slate-700 mt-0.5 leading-snug tabular-nums">
+              {currencyBreakdowns.map((c) => money(Math.max(0, c.netBalance), c.currency)).join(" · ")}
+            </div>
+          )}
+          <small className="text-[9px] text-slate-500 block mt-0.5">
             {summary.netBalanceIdr > 0 ? `Setara: ${money(summary.netBalanceIdr, "IDR")}` : "Saldo Kliring Lunas"}
           </small>
         </div>
       </div>
+
+      {/* Multi-Currency Breakdown Strip when multiple origin or payment currencies are present */}
+      {showMultiCurrencyPanel && (
+        <div className="print-avoid-break mb-2.5 rounded-lg border border-slate-200 bg-slate-50/80 p-2">
+          <div className="text-[9px] font-extrabold uppercase tracking-wider text-slate-600 mb-1.5">
+            Rekapitulasi Multi-Kurs Per Mata Uang Asal &amp; Arus Kas Aktual
+          </div>
+          <div className="overflow-x-auto print:overflow-visible">
+            <table className="w-full min-w-[520px] print:min-w-0 text-[9.5px] border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500 uppercase text-[8.5px]">
+                  <th className="py-1 px-1.5 text-left">Mata Uang</th>
+                  <th className="py-1 px-1.5 text-right">Tagihan (Asal)</th>
+                  <th className="py-1 px-1.5 text-right">Terbayar (Ekuivalen)</th>
+                  <th className="py-1 px-1.5 text-right">Balance (Asal)</th>
+                  <th className="py-1 px-1.5 text-right">Kas Aktual (Valuta Bayar)</th>
+                  <th className="py-1 px-1.5 text-right">Balance (IDR)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                {Array.from(
+                  new Set([
+                    ...currencyBreakdowns.map((c) => c.currency),
+                    ...cashFlowBreakdowns.map((cf) => cf.currency),
+                  ])
+                ).map((cur) => {
+                  const orig = currencyBreakdowns.find((c) => c.currency === cur);
+                  const cf = cashFlowBreakdowns.find((x) => x.currency === cur);
+                  return (
+                    <tr key={cur}>
+                      <td className="py-1 px-1.5 font-sans font-bold text-slate-800">{cur}</td>
+                      <td className="py-1 px-1.5 text-right text-slate-800">
+                        {orig ? money(orig.totalDebit, cur) : "—"}
+                      </td>
+                      <td className="py-1 px-1.5 text-right text-emerald-700 font-semibold">
+                        {orig ? money(orig.totalCredit, cur) : "—"}
+                      </td>
+                      <td className="py-1 px-1.5 text-right font-bold text-blue-900">
+                        {orig ? money(Math.max(0, orig.netBalance), cur) : "—"}
+                      </td>
+                      <td className="py-1 px-1.5 text-right text-slate-700">
+                        {cf
+                          ? `In ${money(cf.cashIn, cur)} · Out ${money(cf.cashOut, cur)}`
+                          : "—"}
+                      </td>
+                      <td className="py-1 px-1.5 text-right text-slate-600">
+                        {orig ? money(Math.max(0, orig.netBalanceIdr), "IDR") : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
         </>
       )}
 
       {/* Internal Management Highlight (if Internal statement) */}
       {isInternal && summary.internalGrossProfit !== undefined && (
-        <div className="print-avoid-break p-2 rounded-lg border border-indigo-200 bg-indigo-50/70 mb-2.5 flex items-center justify-between text-xs">
+        <div className="print-avoid-break p-2 rounded-lg border border-indigo-200 bg-indigo-50/70 mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div>
             <strong className="text-indigo-950 font-bold block">
               Ringkasan Rekonsiliasi Internal Manajemen:
@@ -354,10 +462,20 @@ export function StatementPaper({
             <span className="text-indigo-800 text-[10.5px]">
               Revenue {money(summary.internalTotalSell, summary.primaryCurrency)} − HPP {money(summary.internalTotalHpp, summary.primaryCurrency)}
             </span>
+            {internalBreakdowns.length > 1 && (
+              <div className="text-[9.5px] font-mono text-indigo-900 mt-0.5">
+                {internalBreakdowns
+                  .map(
+                    (ib) =>
+                      `${ib.currency}: Jual ${ib.sell.toLocaleString("en-US", { maximumFractionDigits: 2 })} | HPP ${ib.hpp.toLocaleString("en-US", { maximumFractionDigits: 2 })} | Piutang ${ib.receivable.toLocaleString("en-US", { maximumFractionDigits: 2 })} | Hutang ${ib.payable.toLocaleString("en-US", { maximumFractionDigits: 2 })}`
+                  )
+                  .join(" · ")}
+              </div>
+            )}
           </div>
-          <div className="text-right font-mono">
+          <div className="text-left sm:text-right font-mono">
             <span className="text-[10px] text-indigo-700 block uppercase font-bold">Proyeksi Gross Profit</span>
-            <strong className="text-indigo-900 text-sm font-black">
+            <strong className="text-indigo-900 text-sm font-black tabular-nums">
               {money(summary.internalGrossProfit, summary.primaryCurrency)} (
               {summary.internalTotalSell && summary.internalTotalSell > 0
                 ? `${((summary.internalGrossProfit / summary.internalTotalSell) * 100).toFixed(1)}%`
@@ -368,30 +486,71 @@ export function StatementPaper({
         </div>
       )}
 
+      {/* Admin Fee Allocation Summary (Strictly Internal Only) */}
+      {isInternal && showSummary && (summary.totalAdminFeeIdr || 0) > 0 && (
+        <div className="print-avoid-break mb-2.5 px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50/70 flex flex-wrap items-center justify-between gap-2 text-[10px] text-amber-900">
+          <span>
+            <strong>Alokasi Biaya Admin Terintegrasi ({summary.adminFeeCount || 0} transaksi):</strong> Dicatat otomatis ke beban admin perusahaan tanpa menambah nominal tagihan Vendor maupun Agent.
+          </span>
+          <strong className="font-mono tabular-nums font-black text-amber-950 shrink-0">
+            Total Adm: {money(summary.totalAdminFeeIdr || 0, "IDR")}
+          </strong>
+        </div>
+      )}
+
       {/* 4. CHRONOLOGICAL LEDGER TABLE */}
-      <div className="mb-2.5 overflow-x-visible print:overflow-visible rounded-lg border border-slate-200">
-        <table className="w-full text-left text-[10px] border-collapse">
+      <div className="mb-2.5 overflow-x-auto print:overflow-visible rounded-lg border border-slate-200">
+        <table className="w-full min-w-[780px] print:min-w-0 text-left text-[10px] border-collapse">
           <thead>
             <tr className="border-b border-slate-300 bg-slate-100 text-[9px] font-black uppercase tracking-wider text-slate-700">
               <th className="py-1.5 px-2">Tanggal</th>
-              <th className="py-1.5 px-2">No. Bukti / Ref</th>
+              <th className="py-1.5 px-2">{isVendor ? "Transfer / Ref Bukti" : "No. Bukti / Ref"}</th>
               <th className="py-1.5 px-2">Layanan &amp; Deskripsi Transaksi</th>
+              <th className="py-1.5 px-2">{isInternal ? "Sumber → Tujuan / Audit" : "Metode"}</th>
               <th className="py-1.5 px-2 text-right">
-                {isClient ? "Tagihan (Debit)" : isVendor ? "Biaya Vendor" : "Debit"}
+                {isClient ? "Tagihan (Debit)" : isVendor ? "Tagihan Layanan" : "Debit"}
               </th>
               <th className="py-1.5 px-2 text-right">
-                {isClient ? "Pembayaran (Kredit)" : isVendor ? "Dibayarkan" : "Kredit"}
+                {isClient ? "Pembayaran (Kredit)" : isVendor ? "Gross Settlement" : "Kredit"}
               </th>
+              {isVendor && <th className="py-1.5 px-2 text-right">Potongan Admin (Fee)</th>}
+              {isVendor && <th className="py-1.5 px-2 text-right">Net Receipt</th>}
+              {isInternal && <th className="py-1.5 px-2 text-right">Biaya Admin (All)</th>}
               {showRunningBalance && (
                 <th className="py-1.5 px-2 text-right">Saldo Berjalan</th>
               )}
-              <th className="py-1.5 px-1.5 text-center">Mata Uang</th>
+              <th className="py-1.5 px-1.5 text-center">Mata Uang / Kurs</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {entries.length > 0 ? (
               entries.map((row) => {
                 const isBooking = row.type === "BOOKING";
+                const rowAdminBase = Number(row.adminFeeBaseIdr || 0);
+                const rowAdminOrig = Number(row.adminFee || 0);
+                const vendorDeductedFee =
+                  !isBooking && row.feeBearer === "VENDOR" ? rowAdminOrig : 0;
+                const displayDocNumber = isInternal
+                  ? row.documentNumber
+                  : sanitizeExternalDocumentNumber(row.documentNumber, row.bookingRef, row.type, statementAudience);
+                const vendorTransferRef =
+                  row.transferRef || row.evidenceRef || displayDocNumber;
+                const displayDescription = isInternal
+                  ? row.description
+                  : formatStatementDescription(row, statementAudience);
+                const safeMilestoneName = isInternal
+                  ? row.milestoneName
+                  : sanitizeStatementMilestone(row.milestoneName, statementAudience);
+                const displayMethod = sanitizeExternalPaymentMethod(row.method, statementAudience);
+                const grossSettlementVal =
+                  !isBooking && row.grossAmount !== undefined
+                    ? Number(row.grossAmount)
+                    : Math.abs(Number(row.creditAmount || 0));
+                const netReceiptVal =
+                  !isBooking && row.netAmount !== undefined
+                    ? Number(row.netAmount)
+                    : Math.max(0, grossSettlementVal - vendorDeductedFee);
+                const paymentCcy = row.originalPaymentCurrency || row.currency;
                 return (
                   <tr
                     key={row.id}
@@ -404,14 +563,24 @@ export function StatementPaper({
                       {formatDmy(row.date)}
                     </td>
 
-                    {/* 2. Ref / Doc Number */}
+                    {/* 2. Ref / Doc / Transfer Number */}
                     <td className="py-2 px-2 break-words">
                       <strong className="font-mono text-slate-900 block text-[10px]">
-                        {row.documentNumber}
+                        {isVendor && !isBooking ? vendorTransferRef : displayDocNumber}
                       </strong>
-                      <span className="font-mono text-[9px] text-slate-400">
+                      <span className="font-mono text-[9px] text-slate-400 block">
                         Ref: {row.bookingRef}
                       </span>
+                      {row.hcnResvNumber && (
+                        <span className="block font-mono text-[8.5px] font-bold text-[#002B8F]">
+                          HCN/RESV: {row.hcnResvNumber}
+                        </span>
+                      )}
+                      {isInternal && row.journalNumber && (
+                        <span className="block font-mono text-[8.5px] font-bold text-indigo-700">
+                          JRN: {row.journalNumber}
+                        </span>
+                      )}
                     </td>
 
                     {/* 3. Description & Tenor */}
@@ -426,18 +595,19 @@ export function StatementPaper({
                         >
                           {isBooking ? row.service : "PAYMENT"}
                         </span>
-                        {row.description}
+                        {displayDescription}
                       </div>
 
                       {showTenorInfo && isBooking && row.tenorCount && row.tenorCount > 1 ? (
                         <div className="text-[9px] text-blue-700 mt-0.5">
-                          🗓️ Skema Tenor: {row.tenorCount} Termin · Kurs Acuan: Rp {row.manualExchangeRate?.toLocaleString("id-ID")}
+                          Skema Tenor: {row.tenorCount} Termin · Kurs Acuan: Rp {row.manualExchangeRate?.toLocaleString("id-ID")}
                         </div>
                       ) : null}
 
                       {showTenorInfo && !isBooking && row.termin ? (
                         <div className="text-[9px] text-emerald-700 mt-0.5">
-                          ✓ Termin {row.termin} {row.milestoneName ? `(${row.milestoneName})` : ""} · {row.accountName ? `Rek: ${row.accountName}` : ""}
+                          Termin {row.termin} {safeMilestoneName ? `(${safeMilestoneName})` : ""}
+                          {isInternal && row.accountName ? ` · Rek: ${row.accountName}` : ""}
                         </div>
                       ) : null}
                       {!isBooking && row.originalPaymentCurrency && row.originalPaymentCurrency !== row.currency ? (
@@ -445,58 +615,215 @@ export function StatementPaper({
                           Bayar: {money(row.originalPaymentAmount || 0, row.originalPaymentCurrency)} · Aktual Kurs Rp {Number(row.actualRate || 1).toLocaleString("id-ID")} → Kurs Asal Rp {Number(row.originRate || 1).toLocaleString("id-ID")}
                           {row.percentageOfBill ? ` · ${row.percentageOfBill.toFixed(1)}% tagihan` : ""}
                         </div>
+                      ) : !isBooking && row.originalPaymentCurrency && row.originalPaymentCurrency !== "IDR" ? (
+                        <div className="text-[9px] text-slate-600 mt-0.5 font-mono">
+                          Bayar: {money(row.originalPaymentAmount || 0, row.originalPaymentCurrency)} @ Rp {Number(row.actualRate || 1).toLocaleString("id-ID")} (Setara {money(row.baseAmountIdr || 0, "IDR")})
+                          {row.percentageOfBill ? ` · ${row.percentageOfBill.toFixed(1)}%` : ""}
+                        </div>
                       ) : !isBooking && row.percentageOfBill ? (
                         <div className="text-[9px] text-slate-500 mt-0.5 font-mono">
                           Kontribusi: {row.percentageOfBill.toFixed(1)}% tagihan
                         </div>
                       ) : null}
+                      {row.bookingId !== null && row.originTotalBill !== undefined && (
+                        <div className="text-[8.5px] text-slate-500 mt-0.5 font-mono tabular-nums">
+                          Tagihan Asal: {money(row.originTotalBill, row.currency)} · Sisa Balance: {money(row.originRemainingAfter ?? Math.max(0, row.runningBalance), row.currency)}
+                        </div>
+                      )}
                     </td>
 
-                    {/* 4. Debit (Charge) */}
-                    <td className="py-2 px-2 text-right font-mono font-bold text-slate-900">
+                    {/* 4. Sumber Dana & Akun Tujuan (Internal) OR Safe Method (External) */}
+                    <td className="py-2 px-2 break-words text-[9.5px] text-slate-700">
+                      {!isBooking ? (
+                        isInternal ? (
+                          <>
+                            <div><span className="text-slate-400">Dari:</span> <strong>{row.sourceAccountName || "—"}</strong></div>
+                            <div><span className="text-slate-400">Ke:</span> <strong>{row.destinationAccountName || row.accountName || "—"}</strong></div>
+                            {row.method && <div className="text-[8.5px] text-slate-400">{row.method}</div>}
+                            {row.evidenceRef && (
+                              <div className="text-[8.5px] font-mono text-slate-600">
+                                Bukti: {row.evidenceRef}
+                              </div>
+                            )}
+                            {row.coaClassification && (
+                              <div className="text-[8.5px] text-indigo-700 font-semibold">
+                                {row.coaClassification}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <strong className="text-slate-700">{displayMethod}</strong>
+                        )
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+
+                    {/* 5. Debit (Charge) */}
+                    <td className="py-2 px-2 text-right font-mono font-bold text-slate-900 tabular-nums">
                       {row.debitAmount > 0 ? money(row.debitAmount, row.currency) : "—"}
                     </td>
 
-                    {/* 5. Credit (Payment) */}
-                    <td className="py-2 px-2 text-right font-mono font-black text-emerald-700">
-                      {row.creditAmount > 0 ? `−${money(row.creditAmount, row.currency)}` : "—"}
+                    {/* 6. Credit / Gross Settlement */}
+                    <td className="py-2 px-2 text-right font-mono font-black text-emerald-700 tabular-nums">
+                      {isVendor
+                        ? !isBooking
+                          ? money(grossSettlementVal, paymentCcy)
+                          : "—"
+                        : row.creditAmount !== 0
+                        ? `${row.creditAmount < 0 ? "+" : "−"}${money(Math.abs(row.creditAmount), row.currency)}`
+                        : "—"}
                     </td>
 
-                    {/* 6. Running Balance */}
+                    {/* 6b. Vendor Admin Deduction (Strictly feeBearer === 'VENDOR') */}
+                    {isVendor && (
+                      <td className="py-2 px-2 text-right font-mono text-[9.5px] tabular-nums text-amber-800">
+                        {!isBooking
+                          ? vendorDeductedFee > 0
+                            ? `−${money(vendorDeductedFee, row.adminFeeCurrency || paymentCcy)}`
+                            : money(0, paymentCcy)
+                          : "—"}
+                      </td>
+                    )}
+
+                    {/* 6c. Vendor Net Receipt */}
+                    {isVendor && (
+                      <td className="py-2 px-2 text-right font-mono font-black text-slate-900 tabular-nums">
+                        {!isBooking ? money(netReceiptVal, paymentCcy) : "—"}
+                      </td>
+                    )}
+
+                    {/* 7. Biaya Admin (Strictly Internal Only - All Bearers + COA + Bearer Label) */}
+                    {isInternal && (
+                      <td className="py-2 px-2 text-right font-mono text-[9.5px] tabular-nums text-amber-800">
+                        {!isBooking && rowAdminBase > 0 ? (
+                          <>
+                            <strong className="block">{money(rowAdminBase, "IDR")}</strong>
+                            {row.feeBearer && (
+                              <span className="text-[8px] font-sans font-bold text-slate-600 block">
+                                Beban: {row.feeBearer}
+                              </span>
+                            )}
+                            {row.adminFeeCurrency && row.adminFeeCurrency !== "IDR" && (
+                              <span className="text-[8.5px] text-slate-500 block">
+                                ({money(rowAdminOrig, row.adminFeeCurrency)})
+                              </span>
+                            )}
+                            {row.adminFeeAllocationAccountName && (
+                              <span className="text-[8px] text-slate-500 block font-sans">
+                                → {row.adminFeeAllocationAccountName}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    )}
+
+                    {/* 8. Running Balance */}
                     {showRunningBalance && (
-                      <td className="py-2 px-2 text-right font-mono font-black text-blue-900">
+                      <td className="py-2 px-2 text-right font-mono font-black text-blue-900 tabular-nums">
                         {money(Math.max(0, row.runningBalance), row.currency)}
                       </td>
                     )}
 
-                    {/* 7. Currency */}
-                    <td className="py-2 px-1.5 text-center font-mono text-[9.5px] text-slate-500">
-                      {row.currency}
+                    {/* 9. Currency & FX Rate */}
+                    <td className="py-2 px-1.5 text-center font-mono text-[9.5px] text-slate-600 tabular-nums">
+                      <span className="font-bold text-slate-800 block">{row.currency}</span>
+                      {!isBooking && row.actualRate && (paymentCcy !== "IDR" || row.currency !== "IDR") && (
+                        <span className="text-[8px] text-slate-500 block">
+                          @{Number(row.actualRate).toLocaleString("id-ID")}
+                        </span>
+                      )}
                     </td>
                   </tr>
                 );
               })
             ) : (
               <tr>
-                <td colSpan={7} className="py-8 text-center text-slate-400">
+                <td colSpan={(isInternal ? 8 : isVendor ? 9 : 7) + (showRunningBalance ? 1 : 0)} className="py-8 text-center text-slate-400">
                   Tidak ada data transaksi yang cocok dengan filter yang dipilih.
                 </td>
               </tr>
             )}
           </tbody>
           <tfoot className="border-t-2 border-slate-300 bg-slate-50 font-bold text-[10.5px]">
+            {currencyBreakdowns.length > 1 &&
+              currencyBreakdowns.map((cb) => (
+                <tr key={`sub-${cb.currency}`} className="border-b border-slate-200 bg-white/80 text-[9.5px]">
+                  <td colSpan={4} className="py-1.5 px-2.5 text-right uppercase tracking-wider text-slate-500 font-bold">
+                    Subtotal Mata Uang {cb.currency}:
+                  </td>
+                  <td className="py-1.5 px-2 text-right font-mono font-bold text-slate-800 tabular-nums">
+                    {money(cb.totalDebit, cb.currency)}
+                  </td>
+                  <td className="py-1.5 px-2 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                    {money(cb.totalCredit, cb.currency)}
+                  </td>
+                  {isVendor && <td className="py-1.5 px-2 text-right font-mono text-slate-400 tabular-nums">—</td>}
+                  {isVendor && <td className="py-1.5 px-2 text-right font-mono text-slate-400 tabular-nums">—</td>}
+                  {isInternal && <td className="py-1.5 px-2 text-right font-mono text-slate-400 tabular-nums">—</td>}
+                  {showRunningBalance && (
+                    <td className="py-1.5 px-2 text-right font-mono font-bold text-blue-900 tabular-nums">
+                      {money(Math.max(0, cb.netBalance), cb.currency)}
+                    </td>
+                  )}
+                  <td className="py-1.5 px-1.5 text-center font-mono text-[9px] text-slate-600">
+                    {cb.currency}
+                  </td>
+                </tr>
+              ))}
             <tr>
-              <td colSpan={3} className="py-2.5 px-2.5 text-right uppercase tracking-wider text-slate-600 font-extrabold">
-                Total Akumulasi:
+              <td colSpan={4} className="py-2.5 px-2.5 text-right uppercase tracking-wider text-slate-600 font-extrabold">
+                {summary.hasMixedCurrencies ? "Total Konsolidasi (IDR):" : "Total Akumulasi:"}
               </td>
-              <td className="py-2.5 px-2 text-right font-mono font-black text-slate-900">
+              <td className="py-2.5 px-2 text-right font-mono font-black text-slate-900 tabular-nums">
                 {money(summary.totalDebit, summary.primaryCurrency)}
               </td>
-              <td className="py-2.5 px-2 text-right font-mono font-black text-emerald-700">
+              <td className="py-2.5 px-2 text-right font-mono font-black text-emerald-700 tabular-nums">
                 {money(summary.totalCredit, summary.primaryCurrency)}
               </td>
+              {isVendor && (
+                <td className="py-2.5 px-2 text-right font-mono font-bold text-amber-800 tabular-nums">
+                  {money(
+                    entries.reduce(
+                      (s, r) => s + (r.type === "PAYMENT" && r.feeBearer === "VENDOR" ? Number(r.adminFee || 0) : 0),
+                      0
+                    ),
+                    summary.primaryCurrency
+                  )}
+                </td>
+              )}
+              {isVendor && (
+                <td className="py-2.5 px-2 text-right font-mono font-black text-slate-900 tabular-nums">
+                  {money(
+                    entries.reduce(
+                      (s, r) =>
+                        s +
+                        (r.type === "PAYMENT"
+                          ? Number(
+                              r.netAmount ??
+                                Math.max(
+                                  0,
+                                  Number(r.grossAmount ?? Math.abs(r.creditAmount || 0)) -
+                                    (r.feeBearer === "VENDOR" ? Number(r.adminFee || 0) : 0)
+                                )
+                            )
+                          : 0),
+                      0
+                    ),
+                    summary.primaryCurrency
+                  )}
+                </td>
+              )}
+              {isInternal && (
+                <td className="py-2.5 px-2 text-right font-mono font-black text-amber-800 tabular-nums">
+                  {(summary.totalAdminFeeIdr || 0) > 0 ? money(summary.totalAdminFeeIdr || 0, "IDR") : "—"}
+                </td>
+              )}
               {showRunningBalance && (
-                <td className="py-2.5 px-2 text-right font-mono font-black text-blue-900">
+                <td className="py-2.5 px-2 text-right font-mono font-black text-blue-900 tabular-nums">
                   {money(Math.max(0, summary.netBalance), summary.primaryCurrency)}
                 </td>
               )}
@@ -509,28 +836,56 @@ export function StatementPaper({
       </div>
 
       {/* 5. PAYMENT INSTRUCTIONS & BANK DETAILS */}
-      <div className="print-avoid-break grid grid-cols-2 gap-3 border-t border-slate-200 pt-2.5 mb-2.5 text-[10px] text-slate-600">
+      <div className="print-avoid-break grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-slate-200 pt-2.5 mb-2.5 text-[10px] text-slate-600">
         <div>
-          <strong className="block text-slate-900 text-[10.5px] mb-1">
-            Instruksi &amp; Rekening Pembayaran Resmi:
-          </strong>
-          {companyProfile?.bankName ? (
-            <div className="p-2 bg-slate-50 rounded border border-slate-200 space-y-0.5">
-              <div>Bank: <strong>{companyProfile.bankName}</strong></div>
-              <div>Nomor Rekening: <strong className="font-mono">{companyProfile.bankAccountNumber}</strong></div>
-              <div>Atas Nama: <strong>{companyProfile.bankAccountName || companyProfile.companyName}</strong></div>
-            </div>
+          {isVendor ? (
+            <>
+              <strong className="block text-slate-900 text-[10.5px] mb-1">
+                Informasi Disbursement / Pembayaran ke Vendor:
+              </strong>
+              <div className="p-2 bg-slate-50 rounded border border-slate-200 space-y-0.5">
+                {party?.bankName ? (
+                  <>
+                    <div>Bank Penerima: <strong>{party.bankName}</strong></div>
+                    {party.bankAccountNumber && (
+                      <div>Nomor Rekening: <strong className="font-mono">{party.bankAccountNumber}</strong></div>
+                    )}
+                    {party.bankAccountName && (
+                      <div>Atas Nama: <strong>{party.bankAccountName}</strong></div>
+                    )}
+                  </>
+                ) : (
+                  <div>Pembayaran diselesaikan ke rekening resmi Vendor/Partner sesuai jadwal konfirmasi reservasi.</div>
+                )}
+              </div>
+              <p className="mt-1 text-[9px] text-slate-400">
+                * Cantumkan nomor booking reference pada korespondensi rekonsiliasi disbursement.
+              </p>
+            </>
           ) : (
-            <div className="p-2 bg-slate-50 rounded border border-slate-200">
-              Silakan hubungi bagian keuangan untuk konfirmasi nomor rekening transfer resmi.
-            </div>
+            <>
+              <strong className="block text-slate-900 text-[10.5px] mb-1">
+                Instruksi &amp; Rekening Pembayaran Resmi:
+              </strong>
+              {companyProfile?.bankName ? (
+                <div className="p-2 bg-slate-50 rounded border border-slate-200 space-y-0.5">
+                  <div>Bank: <strong>{companyProfile.bankName}</strong></div>
+                  <div>Nomor Rekening: <strong className="font-mono">{companyProfile.bankAccountNumber}</strong></div>
+                  <div>Atas Nama: <strong>{companyProfile.bankAccountName || companyProfile.companyName}</strong></div>
+                </div>
+              ) : (
+                <div className="p-2 bg-slate-50 rounded border border-slate-200">
+                  Silakan hubungi bagian keuangan untuk konfirmasi nomor rekening transfer resmi.
+                </div>
+              )}
+              <p className="mt-1 text-[9px] text-slate-400">
+                * Harap cantumkan nomor booking reference pada berita transfer untuk memudahkan rekonsiliasi kas.
+              </p>
+            </>
           )}
-          <p className="mt-1 text-[9px] text-slate-400">
-            * Harap cantumkan nomor booking reference pada berita transfer untuk memudahkan rekonsiliasi kas.
-          </p>
         </div>
 
-        <div className="text-right">
+        <div className="text-left sm:text-right">
           <strong className="block text-slate-900 text-[10.5px] mb-1">
             Klausul Konfirmasi &amp; Rekonsiliasi:
           </strong>
@@ -540,73 +895,35 @@ export function StatementPaper({
         </div>
       </div>
 
-      {/* 6. AUTHORIZED SIGNATURE & STAMP BLOCK */}
-      {showSignature && (
-      <div className="print-avoid-break mt-2 pt-2.5 border-t border-dashed border-slate-300 flex justify-between items-end text-xs">
-        <div className="text-[10px] text-slate-500 max-w-xs">
-          <strong className="block text-slate-800 text-[11px] mb-0.5">
-            {companyProfile?.companyName || "TAMIMA"}
-          </strong>
-          <div>Dokumen resmi dicetak secara otomatis melalui sistem keuangan perusahaan.</div>
-          <div className="text-[9px] text-slate-400 mt-1">
-            Timestamp: {new Date().toISOString()} · Status: Verified Ledger
-          </div>
-        </div>
-
-        {/* Signature & Stamp container */}
-        <div className="w-56 text-center border border-slate-200 rounded-lg p-2.5 bg-slate-50 relative">
-          <span className="text-[9px] font-extrabold uppercase tracking-wider text-slate-500 block mb-1">
-            PENGESAHAN KEUANGAN RESMI
-          </span>
-
-          <div className="relative h-14 w-full flex items-center justify-center my-1">
-            {companyProfile?.stampData && (
-              <img
-                src={companyProfile.stampData}
-                alt="Stamp"
-                style={{
-                  position: "absolute",
-                  maxHeight: "60px",
-                  maxWidth: "95px",
-                  objectFit: "contain",
-                  opacity: 0.85,
-                  pointerEvents: "none",
-                  zIndex: 0,
-                }}
-              />
-            )}
-            {companyProfile?.signatureData ? (
-              <img
-                src={companyProfile.signatureData}
-                alt="Signature"
-                style={{
-                  position: "relative",
-                  maxHeight: "50px",
-                  maxWidth: "130px",
-                  objectFit: "contain",
-                  pointerEvents: "none",
-                  zIndex: 1,
-                }}
-              />
-            ) : (
-              <div className="w-32 border-b border-dashed border-slate-400 my-auto" />
-            )}
-          </div>
-
-          <div>
-            <strong className="block text-[10.5px] text-slate-900 font-bold">
-              {companyProfile?.signerName || "Head of Finance & Operations"}
-            </strong>
-            <span className="block text-[9px] text-slate-500">
-              {companyProfile?.signerRole || "Authorized Financial Signer"}
-            </span>
-            <span className="block text-[8px] text-emerald-700 font-bold mt-0.5">
-              ✓ DIGITALLY SIGNED &amp; VERIFIED
-            </span>
-          </div>
-        </div>
-      </div>
-      )}
+      {/* 6. 3-COLUMN SIGNATURE, APPROVAL & STAMP BLOCK */}
+      {showSignature && (() => {
+        const resolvedSignatories: LedgerSignatories = signatories
+          ? signatories
+          : {
+              ...resolveDefaultLedgerSignatories({
+                tab: filters.tab,
+                party,
+                companyProfile,
+              }),
+              showSignature,
+              showStamp,
+            };
+        return (
+          <LedgerSignatureBlock
+            signatories={resolvedSignatories}
+            companyProfile={companyProfile}
+            documentLabel={
+              isVendor
+                ? "Vendor Settlement Statement"
+                : isClient
+                  ? "Client / Agent Statement"
+                  : "Internal General Financial Ledger"
+            }
+            generatedDateText={new Date().toISOString().slice(0, 10)}
+            compact
+          />
+        );
+      })()}
     </div>
   );
 }
@@ -620,6 +937,8 @@ export interface StatementXlsOptions {
   showSummary?: boolean;
   showRunningBalance?: boolean;
   showTenorInfo?: boolean;
+  showSignature?: boolean;
+  signatories?: LedgerSignatories;
 }
 
 export function StatementPreviewModal({
@@ -628,6 +947,7 @@ export function StatementPreviewModal({
   summary,
   party,
   companyProfile,
+  currentUser,
   initialFormat = "pdf",
   onExportXls,
   onClose,
@@ -637,6 +957,7 @@ export function StatementPreviewModal({
   summary: StatementSummary;
   party?: Party | null;
   companyProfile?: any;
+  currentUser?: SignatoryUserLike | null;
   initialFormat?: PreviewExportFormat;
   onExportXls?: (filename: string, opts?: StatementXlsOptions) => void;
   onClose: () => void;
@@ -649,10 +970,82 @@ export function StatementPreviewModal({
   const [showTenorInfo, setShowTenorInfo] = useState(
     filters.showTenorInfo !== false
   );
-  const [showSignature, setShowSignature] = useState(true);
+  const [showSignatureBlock, setShowSignatureBlock] = useState(true);
+
+  const [signatories, setSignatories] = useState<LedgerSignatories>(() =>
+    resolveDefaultLedgerSignatories({
+      tab: filters.tab,
+      party,
+      companyProfile,
+      currentUser,
+    })
+  );
+
+  // Auto-sync signatory defaults whenever report tab, active party, or user changes
+  const syncKey = `${filters.tab}|${party?.id ?? "all"}|${party?.picName ?? ""}|${party?.name ?? ""}|${currentUser?.displayName ?? ""}|${currentUser?.email ?? ""}|${currentUser?.role ?? ""}|${companyProfile?.signerName ?? ""}|${companyProfile?.signerRole ?? ""}`;
+  useEffect(() => {
+    const defaults = resolveDefaultLedgerSignatories({
+      tab: filters.tab,
+      party,
+      companyProfile,
+      currentUser,
+    });
+    setSignatories((prev) => ({
+      ...defaults,
+      showSignature: prev.showSignature,
+      showStamp: prev.showStamp,
+    }));
+  }, [syncKey]);
+
+  const handleResetSignatories = () => {
+    setSignatories(
+      resolveDefaultLedgerSignatories({
+        tab: filters.tab,
+        party,
+        companyProfile,
+        currentUser,
+      })
+    );
+  };
 
   const partySlug = party ? party.name.replace(/\s+/g, "-") : "Konsolidasi";
   const defaultFilename = `Statement-${filters.tab}-${partySlug}-${new Date().toISOString().slice(0, 10)}`;
+
+  const handleDefaultXlsxExport = async (name: string) => {
+    try {
+      const res = await apiFetch("/api/exports/statement.xlsx", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filters,
+          entries,
+          summary,
+          partyName: party?.name || undefined,
+          companyName: companyProfile?.companyName || undefined,
+          signatories: showSignatureBlock ? signatories : undefined,
+          includeSignatureBlock: showSignatureBlock,
+          companyProfile: showSignatureBlock
+            ? {
+                signatureData: signatories.showSignature ? companyProfile?.signatureData : undefined,
+                stampData: signatories.showStamp ? companyProfile?.stampData : undefined,
+              }
+            : undefined,
+        }),
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${name.replace(/[^\w.-]+/g, "-")}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      // swallow browser download error cleanly
+    }
+  };
 
   return (
     <FloatingPrintPreviewModal
@@ -662,19 +1055,31 @@ export function StatementPreviewModal({
       defaultFilename={defaultFilename}
       initialFormat={initialFormat}
       initialOrientation="auto"
-      onExportXls={
-        onExportXls
-          ? (name) =>
-              onExportXls(name, {
-                showHeader,
-                showSummary,
-                showRunningBalance,
-                showTenorInfo,
-              })
-          : undefined
-      }
+      onExportXls={(name) => {
+        if (onExportXls) {
+          onExportXls(name, {
+            showHeader,
+            showSummary,
+            showRunningBalance,
+            showTenorInfo,
+            showSignature: showSignatureBlock,
+            signatories: showSignatureBlock ? signatories : undefined,
+          });
+        } else {
+          void handleDefaultXlsxExport(name);
+        }
+      }}
       onClose={onClose}
-      renderKey={`${entries.length}-${filters.tab}-${filters.partyId}-${showHeader}-${showSummary}-${showRunningBalance}-${showTenorInfo}-${showSignature}`}
+      whatsappDraft={() =>
+        buildStatementWhatsAppContext({
+          filters,
+          summary,
+          party,
+          companyName: companyProfile?.companyName || companyProfile?.legalName || "TAMIMA",
+          entriesCount: entries.length,
+        })
+      }
+      renderKey={`${entries.length}-${filters.tab}-${filters.partyId}-${showHeader}-${showSummary}-${showRunningBalance}-${showTenorInfo}-${showSignatureBlock}-${signatories.showSignature}-${signatories.showStamp}-${signatories.receivedByName}-${signatories.issuedByName}-${signatories.approvedByName}`}
       contentToggles={[
         {
           id: "header",
@@ -706,12 +1111,24 @@ export function StatementPreviewModal({
         },
         {
           id: "signature",
-          label: "Blok Pengesahan & Stempel",
-          description: "Tampilkan tanda tangan elektronik dan stempel resmi",
-          checked: showSignature,
-          onChange: setShowSignature,
+          label: "Blok Pengesahan (3 Kolom)",
+          description: "Tampilkan Received by, Issued by, dan Approved by",
+          checked: showSignatureBlock,
+          onChange: setShowSignatureBlock,
         },
       ]}
+      sidebarExtras={
+        showSignatureBlock ? (
+          <LedgerSignatoryControls
+            value={signatories}
+            onChange={setSignatories}
+            onResetAutoSync={handleResetSignatories}
+            hasSignatureAsset={Boolean(companyProfile?.signatureData)}
+            hasStampAsset={Boolean(companyProfile?.stampData)}
+            receivedByHint={party ? `Auto: ${party.name}` : "Konsolidasi"}
+          />
+        ) : undefined
+      }
       renderDocument={({ paperSize, orientation }) => (
         <StatementPaper
           filters={filters}
@@ -723,7 +1140,9 @@ export function StatementPreviewModal({
           showTenorInfo={showTenorInfo}
           showHeader={showHeader}
           showSummary={showSummary}
-          showSignature={showSignature}
+          showSignature={showSignatureBlock}
+          showStamp={signatories.showStamp}
+          signatories={signatories}
           embeddedInPreview
           paperSize={paperSize}
           orientation={orientation}

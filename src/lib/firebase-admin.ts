@@ -1,11 +1,12 @@
-import { initializeApp, getApps } from 'firebase-admin/app';
+import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-if (!getApps().length) {
-  initializeApp({
-    projectId: firebaseConfig.projectId,
-  });
+const projectId = String(firebaseConfig.projectId || '').trim();
+if (!projectId || projectId === 'remixed-project-id') {
+  throw new Error('Firebase Admin SDK is not configured with a valid projectId.');
 }
 
-export const adminAuth = getAuth();
+const adminApp = getApps().length > 0 ? getApp() : initializeApp({ projectId });
+
+export const adminAuth = getAuth(adminApp);
