@@ -9,8 +9,10 @@ import {
   buildTrialBalanceStatement,
   reconcileSourcesAgainstGl,
 } from '../lib/accounting-statements.ts';
+import { requireRole } from '../middleware/auth.ts';
 
 export const accountingStatementsRouter = Router();
+accountingStatementsRouter.use(requireRole('admin', 'finance'));
 
 function isIsoDate(raw: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(raw);

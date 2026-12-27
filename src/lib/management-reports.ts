@@ -1,6 +1,7 @@
 import ExcelJS from "exceljs";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import {
+  buildBalanceSheetStatement,
   buildCashFlowStatement,
   buildProfitAndLossStatement,
   buildTrialBalanceStatement,
@@ -25,6 +26,8 @@ export type ManagementReportSectionKey =
   | "executive"
   | "revenue-hpp"
   | "profitability"
+  | "trial-balance"
+  | "balance-sheet"
   | "cashflow"
   | "cash-bank"
   | "aging"
@@ -35,7 +38,10 @@ export type ManagementReportSectionKey =
   | "hotel-visa"
   | "operations"
   | "fx"
-  | "remittance";
+  | "remittance"
+  | "gl-recon"
+  | "hhr-vat"
+  | "tax-id-audit";
 
 export const MANAGEMENT_REPORT_SECTIONS: Array<{
   key: ManagementReportSectionKey;
@@ -45,6 +51,8 @@ export const MANAGEMENT_REPORT_SECTIONS: Array<{
   { key: "executive", label: "Executive Dashboard", internalOnly: false },
   { key: "revenue-hpp", label: "Revenue & HPP", internalOnly: true },
   { key: "profitability", label: "Gross & Net Profit", internalOnly: true },
+  { key: "trial-balance", label: "Trial Balance", internalOnly: true },
+  { key: "balance-sheet", label: "Balance Sheet", internalOnly: true },
   { key: "cashflow", label: "Cashflow", internalOnly: true },
   { key: "cash-bank", label: "Cash & Bank", internalOnly: true },
   { key: "aging", label: "AR / AP Aging", internalOnly: true },
@@ -56,6 +64,9 @@ export const MANAGEMENT_REPORT_SECTIONS: Array<{
   { key: "operations", label: "Operational Performance", internalOnly: true },
   { key: "fx", label: "FX Gain / Loss", internalOnly: true },
   { key: "remittance", label: "Remittance", internalOnly: true },
+  { key: "gl-recon", label: "Source vs GL Recon", internalOnly: true },
+  { key: "hhr-vat", label: "HHR Ticket VAT Summary", internalOnly: true },
+  { key: "tax-id-audit", label: "Tax ID / NPWP Completeness", internalOnly: true },
 ];
 
 export interface MgmtPartyLike {
@@ -63,7 +74,24 @@ export interface MgmtPartyLike {
   name: string;
   code: string;
   kind: string;
+  country?: string | null;
+  status?: string | null;
+  taxNumber?: string | null;
   paymentTerms?: number | null;
+}
+
+export interface MgmtHhrTicketLike {
+  id: number;
+  ticketNumber: string;
+  pnr?: string | null;
+  route?: string | null;
+  departureDate?: string | Date | null;
+  status: string;
+  fareCurrency: string;
+  fareAmount: string | number;
+  vatAmount?: string | number | null;
+  totalAmount?: string | number | null;
+  createdAt?: string | Date | null;
 }
 
 export interface MgmtBookingLike {
@@ -271,7 +299,10 @@ export interface ManagementReportSourceData {
   visaApplications?: MgmtVisaApplicationLike[];
   ziaratDepartures?: MgmtZiaratDepartureLike[];
   serviceVouchers?: MgmtServiceVoucherLike[];
+  hhrTickets?: MgmtHhrTicketLike[];
   companyName?: string;
+  companyLegalName?: string | null;
+  companyTaxNumber?: string | null;
 }
 
 export interface BookingProfitRow {
@@ -466,6 +497,7 @@ export interface ManagementReportsBundle {
   cashFlow: CashFlowStatement | null;
   profitAndLoss: ProfitAndLossStatement | null;
   trialBalance: TrialBalanceStatement | null;
+  balanceSheet: BalanceSheetStatement | null;
   glCrossCheck: {
     bookingRevenueIdr: number;
     glRevenueIdr: number;
@@ -539,6 +571,69 @@ export interface ManagementReportsBundle {
     pendingCount: number;
     completedCount: number;
     rows: RemittanceReportRow[];
+  } | null;
+  taxReport: {
+    companyName: string;
+    companyLegalName: string | null;
+    companyTaxNumber: string | null;
+    hhrVat: {
+      ticketsCount: number;
+      ticketsWithVatCount: number;
+      ticketsWithoutVatCount: number;
+      byCurrency: Array<{
+        currency: string;
+        count: number;
+        withVatCount: number;
+        fareTotal: number;
+        vatTotal: number;
+        grossTotal: number;
+      }>;
+      byRoute: Array<{
+        route: string;
+        currency: string;
+        count: number;
+        fareTotal: number;
+        vatTotal: number;
+        grossTotal: number;
+      }>;
+      rows: Array<{
+        id: number;
+        ticketNumber: string;
+        pnr: string | null;
+        route: string;
+        effectiveDate: string;
+        status: string;
+        currency: string;
+        fareAmount: number;
+        vatAmount: number;
+        totalAmount: number;
+        hasVat: boolean;
+      }>;
+    };
+    taxIdAudit: {
+      totalParties: number;
+      withTaxIdCount: number;
+      missingTaxIdCount: number;
+      completenessPct: number;
+      byKind: Array<{
+        kind: string;
+        total: number;
+        withTaxId: number;
+        missingTaxId: number;
+        completenessPct: number;
+      }>;
+      rows: Array<{
+        partyId: number;
+        code: string;
+        name: string;
+        kind: string;
+        segment: PartySegment;
+        country: string;
+        status: string;
+        taxNumber: string | null;
+        hasTaxId: boolean;
+      }>;
+    };
   } | null;
 }
 
@@ -918,6 +1013,15 @@ export function buildManagementReportsBundle(
       })
     : null;
 
+  const balanceSheet = isInternal
+    ? buildBalanceSheetStatement({
+        accounts: source.accounts,
+        journals: source.journals,
+        journalLines: source.journalLines,
+        asOf: toDate,
+      })
+    : null;
+
   // 7. Cash & Bank Accounts (reconciling GL posted balance vs Payment deltas)
   const cashBank: CashBankAccountRow[] = [];
   if (isInternal) {
@@ -1289,6 +1393,143 @@ export function buildManagementReportsBundle(
     };
   }
 
+  // 13. Tax Reports (Honest scope only: HHR Ticket VAT Summary + Tax ID/NPWP Completeness; no fabricated PPN/PPh/e-Faktur)
+  let taxReport: ManagementReportsBundle["taxReport"] = null;
+  if (isInternal) {
+    const vatRows = (source.hhrTickets || [])
+      .map((t) => {
+        const depIso =
+          t.departureDate instanceof Date
+            ? t.departureDate.toISOString().slice(0, 10)
+            : String(t.departureDate || "").slice(0, 10);
+        const createdIso =
+          t.createdAt instanceof Date
+            ? t.createdAt.toISOString().slice(0, 10)
+            : String(t.createdAt || "").slice(0, 10);
+        const effectiveDate = /^\d{4}-\d{2}-\d{2}$/.test(depIso)
+          ? depIso
+          : /^\d{4}-\d{2}-\d{2}$/.test(createdIso)
+            ? createdIso
+            : "";
+        const cur = String(t.fareCurrency || "SAR").toUpperCase();
+        const fareAmount = r2(t.fareAmount);
+        const vatAmount = r2(t.vatAmount ?? 0);
+        const rawTotal = t.totalAmount != null ? r2(t.totalAmount) : r2(fareAmount + vatAmount);
+        return {
+          id: t.id,
+          ticketNumber: t.ticketNumber,
+          pnr: t.pnr ? String(t.pnr) : null,
+          route: String(t.route || "Unspecified"),
+          effectiveDate,
+          status: String(t.status || "ISSUED").toUpperCase(),
+          currency: cur,
+          fareAmount,
+          vatAmount,
+          totalAmount: rawTotal,
+          hasVat: vatAmount > 0,
+        };
+      })
+      .filter((t) => {
+        if (currency !== "ALL" && t.currency !== currency) return false;
+        if (t.effectiveDate && !isDateInRange(t.effectiveDate, fromDate, toDate)) return false;
+        return true;
+      })
+      .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate) || b.id - a.id);
+
+    const byCurMap = new Map<
+      string,
+      { currency: string; count: number; withVatCount: number; fareTotal: number; vatTotal: number; grossTotal: number }
+    >();
+    const byRouteMap = new Map<
+      string,
+      { route: string; currency: string; count: number; fareTotal: number; vatTotal: number; grossTotal: number }
+    >();
+    for (const r of vatRows) {
+      const cs = byCurMap.get(r.currency) || {
+        currency: r.currency,
+        count: 0,
+        withVatCount: 0,
+        fareTotal: 0,
+        vatTotal: 0,
+        grossTotal: 0,
+      };
+      cs.count += 1;
+      if (r.hasVat) cs.withVatCount += 1;
+      cs.fareTotal = r2(cs.fareTotal + r.fareAmount);
+      cs.vatTotal = r2(cs.vatTotal + r.vatAmount);
+      cs.grossTotal = r2(cs.grossTotal + r.totalAmount);
+      byCurMap.set(r.currency, cs);
+
+      const rKey = `${r.route}||${r.currency}`;
+      const rs = byRouteMap.get(rKey) || {
+        route: r.route,
+        currency: r.currency,
+        count: 0,
+        fareTotal: 0,
+        vatTotal: 0,
+        grossTotal: 0,
+      };
+      rs.count += 1;
+      rs.fareTotal = r2(rs.fareTotal + r.fareAmount);
+      rs.vatTotal = r2(rs.vatTotal + r.vatAmount);
+      rs.grossTotal = r2(rs.grossTotal + r.totalAmount);
+      byRouteMap.set(rKey, rs);
+    }
+
+    const ticketsWithVatCount = vatRows.filter((r) => r.hasVat).length;
+
+    const auditRows = source.parties
+      .map((p) => {
+        const cleanTax = String(p.taxNumber || "").trim();
+        return {
+          partyId: p.id,
+          code: p.code,
+          name: p.name,
+          kind: String(p.kind || "client").toLowerCase(),
+          segment: segmentCache.get(p.id) || "customer",
+          country: String(p.country || "—"),
+          status: String(p.status || "Active"),
+          taxNumber: cleanTax || null,
+          hasTaxId: cleanTax.length > 0,
+        };
+      })
+      .sort((a, b) => Number(a.hasTaxId) - Number(b.hasTaxId) || a.name.localeCompare(b.name));
+
+    const kindMap = new Map<string, { kind: string; total: number; withTaxId: number; missingTaxId: number; completenessPct: number }>();
+    for (const p of auditRows) {
+      const slot = kindMap.get(p.kind) || { kind: p.kind, total: 0, withTaxId: 0, missingTaxId: 0, completenessPct: 0 };
+      slot.total += 1;
+      if (p.hasTaxId) slot.withTaxId += 1;
+      else slot.missingTaxId += 1;
+      slot.completenessPct = pct(slot.withTaxId, slot.total);
+      kindMap.set(p.kind, slot);
+    }
+    const withTaxIdCount = auditRows.filter((r) => r.hasTaxId).length;
+    const companyTax = String(source.companyTaxNumber || "").trim() || null;
+
+    taxReport = {
+      companyName: source.companyName || "TAMIMA BUSINESS OPERATIONS",
+      companyLegalName: source.companyLegalName ? String(source.companyLegalName).trim() || null : null,
+      companyTaxNumber: companyTax,
+      hhrVat: {
+        ticketsCount: vatRows.length,
+        ticketsWithVatCount,
+        ticketsWithoutVatCount: vatRows.length - ticketsWithVatCount,
+        byCurrency: Array.from(byCurMap.values()).sort((a, b) => b.vatTotal - a.vatTotal),
+        byRoute: Array.from(byRouteMap.values()).sort((a, b) => b.vatTotal - a.vatTotal),
+        rows: vatRows,
+      },
+      taxIdAudit: {
+        totalParties: auditRows.length,
+        withTaxIdCount,
+        missingTaxIdCount: auditRows.length - withTaxIdCount,
+        completenessPct: pct(withTaxIdCount, auditRows.length),
+        byKind: Array.from(kindMap.values()).sort((a, b) => b.total - a.total),
+        rows: auditRows,
+      },
+    };
+  }
+
   const cashAndBankIdr = isInternal ? r2(cashBank.reduce((s, a) => s + a.glClosingIdr, 0)) : null;
 
   return {
@@ -1324,12 +1565,14 @@ export function buildManagementReportsBundle(
     cashFlow,
     profitAndLoss,
     trialBalance,
+    balanceSheet,
     glCrossCheck,
     hotelReport,
     visaReport,
     operations,
     fxReport,
     remittanceReport,
+    taxReport,
   };
 }
 
@@ -1403,6 +1646,47 @@ export function extractExportSection(
           ["SUMMARY", "", "Gross Profit (GL)", bundle.profitAndLoss?.grossProfitIdr ?? 0],
           ...(bundle.profitAndLoss?.expenses || []).map((l) => ["EXPENSE", l.code, l.name, l.balanceIdr]),
           ["SUMMARY", "", "Net Income (GL)", bundle.profitAndLoss?.netIncomeIdr ?? 0],
+        ],
+      };
+
+    case "trial-balance":
+      return {
+        title: "Trial Balance (Posted GL)",
+        headers: ["Account Code", "Account Name", "Type", "Debit (IDR)", "Credit (IDR)", "Balance (IDR)"],
+        rows: [
+          ...(bundle.trialBalance?.lines || []).map((l) => [
+            l.code,
+            l.name,
+            l.bucket,
+            l.debitIdr,
+            l.creditIdr,
+            l.balanceIdr,
+          ]),
+          [
+            "TOTAL",
+            bundle.trialBalance?.isBalanced ? "Balanced" : "Out of Balance",
+            "",
+            bundle.trialBalance?.totalDebitIdr ?? 0,
+            bundle.trialBalance?.totalCreditIdr ?? 0,
+            bundle.trialBalance?.differenceIdr ?? 0,
+          ],
+        ],
+      };
+
+    case "balance-sheet":
+      return {
+        title: "Balance Sheet (Posted GL)",
+        headers: ["Section", "Account Code", "Account Name", "Balance (IDR)"],
+        rows: [
+          ...(bundle.balanceSheet?.assets || []).map((l) => ["ASSET", l.code, l.name, l.balanceIdr]),
+          ["SUMMARY", "", "Total Assets", bundle.balanceSheet?.totalAssetsIdr ?? 0],
+          ...(bundle.balanceSheet?.liabilities || []).map((l) => ["LIABILITY", l.code, l.name, l.balanceIdr]),
+          ["SUMMARY", "", "Total Liabilities", bundle.balanceSheet?.totalLiabilitiesIdr ?? 0],
+          ...(bundle.balanceSheet?.equity || []).map((l) => ["EQUITY", l.code, l.name, l.balanceIdr]),
+          ["EQUITY", "", "Current Period Earnings", bundle.balanceSheet?.currentEarningsIdr ?? 0],
+          ["SUMMARY", "", "Total Equity (incl. Earnings)", (bundle.balanceSheet?.totalEquityIdr ?? 0) + (bundle.balanceSheet?.currentEarningsIdr ?? 0)],
+          ["SUMMARY", "", "Total Liabilities & Equity", bundle.balanceSheet?.totalLiabilitiesAndEquityIdr ?? 0],
+          ["CHECK", "", "Difference (A - L - E)", bundle.balanceSheet?.differenceIdr ?? 0],
         ],
       };
 
@@ -1510,6 +1794,65 @@ export function extractExportSection(
         ]),
       };
 
+    case "gl-recon":
+      return {
+        title: "Source vs General Ledger Reconciliation",
+        headers: ["Severity", "Code", "Entity Type", "Reference", "Detail"],
+        rows: (bundle.glCrossCheck?.reconciliation.issues || []).map((i) => [
+          i.severity,
+          i.code,
+          i.entityType,
+          i.reference,
+          i.detail,
+        ]),
+      };
+
+    case "hhr-vat":
+      return {
+        title: "HHR Ticket VAT Summary (Saudi Rail)",
+        headers: ["Ticket No", "PNR", "Route", "Date", "Status", "Currency", "Fare", "VAT", "Total"],
+        rows: [
+          ...(bundle.taxReport?.hhrVat.rows || []).map((r) => [
+            r.ticketNumber,
+            r.pnr || "-",
+            r.route,
+            r.effectiveDate || "-",
+            r.status,
+            r.currency,
+            r.fareAmount,
+            r.vatAmount,
+            r.totalAmount,
+          ]),
+          ...(bundle.taxReport?.hhrVat.byCurrency || []).map((c) => [
+            "SUMMARY",
+            `${c.count} tickets`,
+            `${c.withVatCount} with VAT`,
+            "",
+            "",
+            c.currency,
+            c.fareTotal,
+            c.vatTotal,
+            c.grossTotal,
+          ]),
+        ],
+      };
+
+    case "tax-id-audit":
+      return {
+        title: "Tax ID / NPWP Completeness Audit",
+        headers: ["Code", "Party Name", "Kind", "Segment", "Country", "Status", "Tax ID / NPWP", "Complete"],
+        rows: (bundle.taxReport?.taxIdAudit.rows || []).map((r) => [
+          r.code,
+          r.name,
+          r.kind,
+          r.segment,
+          r.country,
+          r.status,
+          r.taxNumber || "MISSING",
+          r.hasTaxId ? "YES" : "NO",
+        ]),
+      };
+
     case "bookings":
     default:
       if (!internal) {
@@ -1573,7 +1916,8 @@ export async function buildManagementReportXlsxBuffer(
   wb.created = new Date();
 
   const addSheet = (name: string, sec: TabularExportSection) => {
-    const ws = wb.addWorksheet(name.slice(0, 31));
+    const safeName = name.replace(/[*?:\\/[\]]/g, "-").replace(/\s+/g, " ").trim().slice(0, 31) || "Report";
+    const ws = wb.addWorksheet(safeName);
     ws.addRow([sec.title]);
     ws.getRow(1).font = { bold: true, size: 13, color: { argb: "FF0F2547" } };
     ws.addRow([

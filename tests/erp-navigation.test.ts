@@ -157,6 +157,7 @@ describe('ERP UI Components SSR smoke checks', () => {
         assetBalance: 10000000,
         formatMoney: (v, c = 'IDR') => `${c} ${Number(v).toLocaleString('en-US')}`,
         partyName: () => 'PT Contoh Travel',
+        userRole: 'admin',
         onNavigate: () => {},
         onNewBooking: () => {},
         onOpenPayment: () => {},

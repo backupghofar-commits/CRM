@@ -84,6 +84,7 @@ __export(schema_exports, {
   accountingAuditLogs: () => accountingAuditLogs,
   accounts: () => accounts,
   appSettings: () => appSettings,
+  approvalRequests: () => approvalRequests,
   bankStatementLines: () => bankStatementLines,
   bankStatements: () => bankStatements,
   bookings: () => bookings,
@@ -105,6 +106,7 @@ __export(schema_exports, {
   hhrTickets: () => hhrTickets,
   journalEntries: () => journalEntries,
   journalLines: () => journalLines,
+  ocrDocumentIntakes: () => ocrDocumentIntakes,
   parties: () => parties,
   payments: () => payments,
   remittanceTransfers: () => remittanceTransfers,
@@ -131,7 +133,7 @@ __export(schema_exports, {
 });
 import { sql } from "drizzle-orm";
 import { pgTable, serial, varchar, text, numeric, timestamp, date, integer, boolean, uniqueIndex, index, foreignKey, check } from "drizzle-orm/pg-core";
-var users, parties, businessLeads, accounts, bookings, payments, remittances, remittanceTransfers, appSettings, documents, fxRates, fiscalPeriods, journalEntries, journalLines, feeLedger, fxRevaluations, bankStatements, bankStatementLines, accountingAuditLogs, hhrBookings, hhrPassengers, hhrTickets, hhrSourceDocuments, hhrQrAssets, hhrOcrResults, hhrReconciliations, hhrReconciliationLog, hhrScanLog, hhrAuditLog, umrahShirkas, umrahGroups, umrahPassengers, umrahHotels, umrahHotelStays, umrahRooms, umrahRoomAssignments, umrahFlights, umrahBuses, umrahBusAssignments, umrahOperationalCosts, travelServiceCatalog, ziaratPackages, ziaratDepartures, visaApplications, travelDocuments, serviceVouchers, travelDocAuditLogs;
+var users, parties, businessLeads, accounts, bookings, payments, remittances, remittanceTransfers, appSettings, documents, fxRates, fiscalPeriods, journalEntries, journalLines, feeLedger, fxRevaluations, bankStatements, bankStatementLines, accountingAuditLogs, hhrBookings, hhrPassengers, hhrTickets, hhrSourceDocuments, hhrQrAssets, hhrOcrResults, hhrReconciliations, hhrReconciliationLog, hhrScanLog, hhrAuditLog, umrahShirkas, umrahGroups, umrahPassengers, umrahHotels, umrahHotelStays, umrahRooms, umrahRoomAssignments, umrahFlights, umrahBuses, umrahBusAssignments, umrahOperationalCosts, travelServiceCatalog, ziaratPackages, ziaratDepartures, visaApplications, travelDocuments, serviceVouchers, travelDocAuditLogs, ocrDocumentIntakes, approvalRequests;
 var init_schema = __esm({
   "src/db/schema.ts"() {
     users = pgTable("users", {
@@ -1307,6 +1309,79 @@ var init_schema = __esm({
       (t) => [
         index("idx_travel_doc_audit_entity").on(t.entityType, t.entityId),
         index("idx_travel_doc_audit_created").on(t.createdAt)
+      ]
+    );
+    ocrDocumentIntakes = pgTable(
+      "ocr_document_intakes",
+      {
+        id: serial("id").primaryKey(),
+        intakeCode: varchar("intake_code", { length: 48 }).notNull().unique(),
+        fileSha256: varchar("file_sha256", { length: 64 }).notNull(),
+        originalFileName: varchar("original_file_name", { length: 255 }).notNull(),
+        mimeType: varchar("mime_type", { length: 120 }).notNull(),
+        fileSizeBytes: integer("file_size_bytes").notNull(),
+        originalDataBase64: text("original_data_base64").notNull(),
+        pgDocumentId: integer("pg_document_id").references(() => documents.id, { onDelete: "set null" }),
+        linkedBookingId: integer("linked_booking_id").references(() => bookings.id, { onDelete: "set null" }),
+        documentClass: varchar("document_class", { length: 32 }).notNull().default("UNKNOWN"),
+        classificationConfidence: numeric("classification_confidence", { precision: 5, scale: 2 }).notNull().default("0"),
+        ocrEngine: varchar("ocr_engine", { length: 48 }).notNull().default("TESSERACT"),
+        meanConfidence: numeric("mean_confidence", { precision: 5, scale: 2 }),
+        rawText: text("raw_text").notNull().default(""),
+        qrPayloadsJson: text("qr_payloads_json").notNull().default("[]"),
+        extractedFieldsJson: text("extracted_fields_json").notNull().default("{}"),
+        correctedFieldsJson: text("corrected_fields_json"),
+        validationIssuesJson: text("validation_issues_json").notNull().default("[]"),
+        duplicateMatchJson: text("duplicate_match_json").notNull().default("[]"),
+        reviewStatus: varchar("review_status", { length: 32 }).notNull().default("NEEDS_REVIEW"),
+        reviewedByUid: varchar("reviewed_by_uid", { length: 128 }),
+        reviewedByEmail: varchar("reviewed_by_email", { length: 160 }),
+        reviewedAt: timestamp("reviewed_at"),
+        approvalRequestId: integer("approval_request_id"),
+        uploadedByUid: varchar("uploaded_by_uid", { length: 128 }),
+        uploadedByEmail: varchar("uploaded_by_email", { length: 160 }),
+        createdAt: timestamp("created_at").defaultNow().notNull(),
+        updatedAt: timestamp("updated_at").defaultNow().notNull()
+      },
+      (t) => [
+        index("idx_ocr_intake_sha256").on(t.fileSha256),
+        index("idx_ocr_intake_status").on(t.reviewStatus),
+        index("idx_ocr_intake_class").on(t.documentClass)
+      ]
+    );
+    approvalRequests = pgTable(
+      "approval_requests",
+      {
+        id: serial("id").primaryKey(),
+        requestCode: varchar("request_code", { length: 48 }).notNull().unique(),
+        requestType: varchar("request_type", { length: 40 }).notNull(),
+        entityType: varchar("entity_type", { length: 32 }).notNull(),
+        entityId: integer("entity_id"),
+        referenceLabel: varchar("reference_label", { length: 120 }),
+        amountIdr: numeric("amount_idr", { precision: 20, scale: 2 }).notNull().default("0"),
+        currency: varchar("currency", { length: 10 }).notNull().default("IDR"),
+        title: varchar("title", { length: 220 }).notNull(),
+        summary: text("summary").notNull().default(""),
+        payloadJson: text("payload_json").notNull().default("{}"),
+        sourceOrigin: varchar("source_origin", { length: 24 }).notNull().default("MANUAL"),
+        ocrIntakeId: integer("ocr_intake_id").references(() => ocrDocumentIntakes.id, { onDelete: "set null" }),
+        requiredRole: varchar("required_role", { length: 24 }).notNull().default("finance"),
+        status: varchar("status", { length: 24 }).notNull().default("PENDING"),
+        requestedByUid: varchar("requested_by_uid", { length: 128 }).notNull(),
+        requestedByEmail: varchar("requested_by_email", { length: 160 }),
+        requestedAt: timestamp("requested_at").defaultNow().notNull(),
+        reviewedByUid: varchar("reviewed_by_uid", { length: 128 }),
+        reviewedByEmail: varchar("reviewed_by_email", { length: 160 }),
+        reviewedAt: timestamp("reviewed_at"),
+        decisionNote: text("decision_note"),
+        auditTrailJson: text("audit_trail_json").notNull().default("[]"),
+        createdAt: timestamp("created_at").defaultNow().notNull(),
+        updatedAt: timestamp("updated_at").defaultNow().notNull()
+      },
+      (t) => [
+        index("idx_approval_requests_status").on(t.status),
+        index("idx_approval_requests_type").on(t.requestType),
+        index("idx_approval_requests_entity").on(t.entityType, t.entityId)
       ]
     );
   }
@@ -5431,18 +5506,18 @@ function buildInvoiceLinesFromBooking(booking) {
   }
   const pax = Math.max(1, Number(q.pax ?? q.rooms ?? q.units ?? q.qty) || 1);
   const rate = Number(details?.sellRate) > 0 ? Number(details?.sellRate) : sellNum / pax;
-  let desc15 = booking.description || `${booking.service} service`;
+  let desc17 = booking.description || `${booking.service} service`;
   if (booking.service === "Ticket") {
-    desc15 = `${details?.airline ? `[${details.airline}] ` : ""}${details?.route ? `Tiket Pesawat ${details.route}` : desc15}`;
+    desc17 = `${details?.airline ? `[${details.airline}] ` : ""}${details?.route ? `Tiket Pesawat ${details.route}` : desc17}`;
   } else if (booking.service === "Haramain") {
-    desc15 = `${details?.route ? `Kereta Cepat Haramain (${details.route})` : desc15}`;
-  } else if (booking.service === "Visa" && details?.visaProduct && !desc15.toLowerCase().includes(details.visaProduct.toLowerCase())) {
-    desc15 = `${desc15} \xB7 ${details.visaProduct}`;
+    desc17 = `${details?.route ? `Kereta Cepat Haramain (${details.route})` : desc17}`;
+  } else if (booking.service === "Visa" && details?.visaProduct && !desc17.toLowerCase().includes(details.visaProduct.toLowerCase())) {
+    desc17 = `${desc17} \xB7 ${details.visaProduct}`;
   }
   return [
     computeLine({
       itemNo: "1",
-      description: `${desc15}${etaEtdSuffix}`,
+      description: `${desc17}${etaEtdSuffix}`,
       quantity: pax,
       unit: "pax",
       checkIn: baseDate,
@@ -7262,9 +7337,50 @@ async function getCompanyFullBackup() {
     db.select().from(hhrScanLog),
     db.select().from(hhrAuditLog)
   ]);
-  return {
-    backupVersion: 4,
-    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+  const [
+    umShirkas,
+    umGroups,
+    umPassengers,
+    umHotels,
+    umStays,
+    umRooms,
+    umRoomAssigns,
+    umFlights,
+    umBuses,
+    umBusAssigns,
+    umCosts,
+    tvCatalog,
+    zrPackages,
+    zrDepartures,
+    vsApps,
+    tvDocs,
+    svcVouchers,
+    tvAuditLogs,
+    ocrIntakes,
+    aprRequests
+  ] = await Promise.all([
+    db.select().from(umrahShirkas),
+    db.select().from(umrahGroups),
+    db.select().from(umrahPassengers),
+    db.select().from(umrahHotels),
+    db.select().from(umrahHotelStays),
+    db.select().from(umrahRooms),
+    db.select().from(umrahRoomAssignments),
+    db.select().from(umrahFlights),
+    db.select().from(umrahBuses),
+    db.select().from(umrahBusAssignments),
+    db.select().from(umrahOperationalCosts),
+    db.select().from(travelServiceCatalog),
+    db.select().from(ziaratPackages),
+    db.select().from(ziaratDepartures),
+    db.select().from(visaApplications),
+    db.select().from(travelDocuments),
+    db.select().from(serviceVouchers),
+    db.select().from(travelDocAuditLogs),
+    db.select().from(ocrDocumentIntakes),
+    db.select().from(approvalRequests)
+  ]);
+  const payload = {
     users: usrs,
     parties: pts,
     leads: leadsList,
@@ -7293,10 +7409,83 @@ async function getCompanyFullBackup() {
     hhrReconciliationLog: hhrReconLogs,
     hhrOcrResults: hhrOcrs,
     hhrScanLog: hhrScans,
-    hhrAuditLog: hhrAudits
+    hhrAuditLog: hhrAudits,
+    umrahShirkas: umShirkas,
+    umrahGroups: umGroups,
+    umrahPassengers: umPassengers,
+    umrahHotels: umHotels,
+    umrahHotelStays: umStays,
+    umrahRooms: umRooms,
+    umrahRoomAssignments: umRoomAssigns,
+    umrahFlights: umFlights,
+    umrahBuses: umBuses,
+    umrahBusAssignments: umBusAssigns,
+    umrahOperationalCosts: umCosts,
+    travelServiceCatalog: tvCatalog,
+    ziaratPackages: zrPackages,
+    ziaratDepartures: zrDepartures,
+    visaApplications: vsApps,
+    travelDocuments: tvDocs,
+    serviceVouchers: svcVouchers,
+    travelDocAuditLogs: tvAuditLogs,
+    ocrDocumentIntakes: ocrIntakes,
+    approvalRequests: aprRequests
+  };
+  const tableCounts = Object.fromEntries(
+    Object.entries(payload).map(([k, rows]) => [k, Array.isArray(rows) ? rows.length : 0])
+  );
+  const checksumSha256 = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  return {
+    backupVersion: 5,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    tableCount: Object.keys(payload).length,
+    tableCounts,
+    checksumSha256,
+    ...payload
   };
 }
-var OPENING_BALANCE_EQUITY_CODE, ASIA_SPECIAL_RATE, DEFAULT_COMPANY_PROFILE, SAFE_IMAGE_DATA_URL_RE, BRANDING_ASSET_REF_RE, ASSET_FIELD_BY_KIND, n, today, daysAgo, isSeeded, seedPromise;
+function verifyBackupPayloadIntegrity(backup) {
+  const missingTables = [];
+  const tableCounts = {};
+  const payloadOnly = {};
+  for (const key of REQUIRED_BACKUP_TABLES) {
+    const val = backup[key];
+    if (!Array.isArray(val)) {
+      missingTables.push(key);
+    } else {
+      tableCounts[key] = val.length;
+      payloadOnly[key] = val;
+    }
+  }
+  let checksumValid = null;
+  if (typeof backup.checksumSha256 === "string" && missingTables.length === 0) {
+    const computed = createHash("sha256").update(JSON.stringify(payloadOnly)).digest("hex");
+    checksumValid = computed === backup.checksumSha256;
+  }
+  const unbalancedPostedJournals = [];
+  if (Array.isArray(backup.journalEntries) && Array.isArray(backup.journalLines)) {
+    const totals = /* @__PURE__ */ new Map();
+    for (const line of backup.journalLines) {
+      const jeId = Number(line.journalEntryId);
+      if (!Number.isFinite(jeId)) continue;
+      const cur = totals.get(jeId) || { dr: 0, cr: 0 };
+      cur.dr += Number(line.idrDebit || 0);
+      cur.cr += Number(line.idrCredit || 0);
+      totals.set(jeId, cur);
+    }
+    for (const je of backup.journalEntries) {
+      if (String(je.status || "").toUpperCase() !== "POSTED") continue;
+      const jeId = Number(je.id);
+      const t = totals.get(jeId) || { dr: 0, cr: 0 };
+      if (Math.abs(t.dr - t.cr) >= 0.01) {
+        unbalancedPostedJournals.push(jeId);
+      }
+    }
+  }
+  const ok = missingTables.length === 0 && checksumValid !== false && unbalancedPostedJournals.length === 0;
+  return { ok, missingTables, checksumValid, unbalancedPostedJournals, tableCounts };
+}
+var OPENING_BALANCE_EQUITY_CODE, ASIA_SPECIAL_RATE, DEFAULT_COMPANY_PROFILE, SAFE_IMAGE_DATA_URL_RE, BRANDING_ASSET_REF_RE, ASSET_FIELD_BY_KIND, n, today, daysAgo, isSeeded, seedPromise, REQUIRED_BACKUP_TABLES;
 var init_finance = __esm({
   "src/lib/finance.ts"() {
     init_db();
@@ -7352,6 +7541,57 @@ var init_finance = __esm({
     };
     isSeeded = false;
     seedPromise = null;
+    REQUIRED_BACKUP_TABLES = [
+      "users",
+      "parties",
+      "leads",
+      "accounts",
+      "bookings",
+      "payments",
+      "documents",
+      "remittances",
+      "remittanceTransfers",
+      "settings",
+      "fxRates",
+      "fiscalPeriods",
+      "journalEntries",
+      "journalLines",
+      "feeLedger",
+      "fxRevaluations",
+      "bankStatements",
+      "bankStatementLines",
+      "accountingAuditLogs",
+      "hhrBookings",
+      "hhrPassengers",
+      "hhrTickets",
+      "hhrSourceDocuments",
+      "hhrQrAssets",
+      "hhrReconciliations",
+      "hhrReconciliationLog",
+      "hhrOcrResults",
+      "hhrScanLog",
+      "hhrAuditLog",
+      "umrahShirkas",
+      "umrahGroups",
+      "umrahPassengers",
+      "umrahHotels",
+      "umrahHotelStays",
+      "umrahRooms",
+      "umrahRoomAssignments",
+      "umrahFlights",
+      "umrahBuses",
+      "umrahBusAssignments",
+      "umrahOperationalCosts",
+      "travelServiceCatalog",
+      "ziaratPackages",
+      "ziaratDepartures",
+      "visaApplications",
+      "travelDocuments",
+      "serviceVouchers",
+      "travelDocAuditLogs",
+      "ocrDocumentIntakes",
+      "approvalRequests"
+    ];
   }
 });
 
@@ -15376,7 +15616,7 @@ var init_travel_docs_routes = __esm({
         handleRouteError(res, err, "Unable to generate printable voucher PDF.");
       }
     });
-    travelDocsRouter.get("/audit-logs", async (req, res) => {
+    travelDocsRouter.get("/audit-logs", requireRole("admin", "finance"), async (req, res) => {
       try {
         await ensureTravelDocsSchema();
         const limit = Math.min(500, Math.max(20, Number(req.query.limit) || 200));
@@ -15757,7 +15997,7 @@ var init_cash_desk_routes = __esm({
     init_auth();
     init_security_log();
     cashDeskRouter = Router3();
-    cashDeskRouter.get("/overview", async (req, res) => {
+    cashDeskRouter.get("/overview", requireRole("admin", "finance"), async (req, res) => {
       try {
         const today2 = todayIso2();
         const rawFrom = String(req.query.from || "").trim();
@@ -16303,7 +16543,9 @@ var init_accounting_statements_routes = __esm({
     init_db();
     init_schema();
     init_accounting_statements();
+    init_auth();
     accountingStatementsRouter = Router4();
+    accountingStatementsRouter.use(requireRole("admin", "finance"));
     accountingStatementsRouter.get("/", async (req, res) => {
       try {
         const today2 = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
@@ -16449,9 +16691,9 @@ function pct(part, whole) {
   if (!whole || Math.abs(whole) < 0.01) return 0;
   return r22(part / whole * 100);
 }
-function daysBetweenIso(fromIso, toIso) {
+function daysBetweenIso(fromIso, toIso2) {
   const a = Date.parse(`${fromIso.slice(0, 10)}T00:00:00Z`);
-  const b = Date.parse(`${toIso.slice(0, 10)}T00:00:00Z`);
+  const b = Date.parse(`${toIso2.slice(0, 10)}T00:00:00Z`);
   if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
   return Math.round((b - a) / 864e5);
 }
@@ -16754,6 +16996,12 @@ function buildManagementReportsBundle(source, rawFilter) {
     toDate
   }) : null;
   const trialBalance = isInternal ? buildTrialBalanceStatement({
+    accounts: source.accounts,
+    journals: source.journals,
+    journalLines: source.journalLines,
+    asOf: toDate
+  }) : null;
+  const balanceSheet = isInternal ? buildBalanceSheetStatement({
     accounts: source.accounts,
     journals: source.journals,
     journalLines: source.journalLines,
@@ -17088,7 +17336,9 @@ function buildManagementReportsBundle(source, rawFilter) {
     const glRev = r22(
       profitAndLoss.revenue.filter((l) => String(l.code || "").startsWith("4")).reduce((s, l) => s + l.balanceIdr, 0)
     );
-    const glCogs = profitAndLoss.totalCogsIdr;
+    const glCogs = r22(
+      profitAndLoss.cogs.filter((l) => /^5[0-5]/.test(String(l.code || ""))).reduce((s, l) => s + l.balanceIdr, 0)
+    );
     glCrossCheck = {
       bookingRevenueIdr: revenueIdr,
       glRevenueIdr: glRev,
@@ -17097,6 +17347,114 @@ function buildManagementReportsBundle(source, rawFilter) {
       glCogsIdr: glCogs,
       hppVarianceIdr: r22((hppIdr || 0) - glCogs),
       reconciliation
+    };
+  }
+  let taxReport = null;
+  if (isInternal) {
+    const vatRows = (source.hhrTickets || []).map((t) => {
+      const depIso = t.departureDate instanceof Date ? t.departureDate.toISOString().slice(0, 10) : String(t.departureDate || "").slice(0, 10);
+      const createdIso = t.createdAt instanceof Date ? t.createdAt.toISOString().slice(0, 10) : String(t.createdAt || "").slice(0, 10);
+      const effectiveDate = /^\d{4}-\d{2}-\d{2}$/.test(depIso) ? depIso : /^\d{4}-\d{2}-\d{2}$/.test(createdIso) ? createdIso : "";
+      const cur = String(t.fareCurrency || "SAR").toUpperCase();
+      const fareAmount = r22(t.fareAmount);
+      const vatAmount = r22(t.vatAmount ?? 0);
+      const rawTotal = t.totalAmount != null ? r22(t.totalAmount) : r22(fareAmount + vatAmount);
+      return {
+        id: t.id,
+        ticketNumber: t.ticketNumber,
+        pnr: t.pnr ? String(t.pnr) : null,
+        route: String(t.route || "Unspecified"),
+        effectiveDate,
+        status: String(t.status || "ISSUED").toUpperCase(),
+        currency: cur,
+        fareAmount,
+        vatAmount,
+        totalAmount: rawTotal,
+        hasVat: vatAmount > 0
+      };
+    }).filter((t) => {
+      if (currency !== "ALL" && t.currency !== currency) return false;
+      if (t.effectiveDate && !isDateInRange(t.effectiveDate, fromDate, toDate)) return false;
+      return true;
+    }).sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate) || b.id - a.id);
+    const byCurMap = /* @__PURE__ */ new Map();
+    const byRouteMap = /* @__PURE__ */ new Map();
+    for (const r of vatRows) {
+      const cs = byCurMap.get(r.currency) || {
+        currency: r.currency,
+        count: 0,
+        withVatCount: 0,
+        fareTotal: 0,
+        vatTotal: 0,
+        grossTotal: 0
+      };
+      cs.count += 1;
+      if (r.hasVat) cs.withVatCount += 1;
+      cs.fareTotal = r22(cs.fareTotal + r.fareAmount);
+      cs.vatTotal = r22(cs.vatTotal + r.vatAmount);
+      cs.grossTotal = r22(cs.grossTotal + r.totalAmount);
+      byCurMap.set(r.currency, cs);
+      const rKey = `${r.route}||${r.currency}`;
+      const rs = byRouteMap.get(rKey) || {
+        route: r.route,
+        currency: r.currency,
+        count: 0,
+        fareTotal: 0,
+        vatTotal: 0,
+        grossTotal: 0
+      };
+      rs.count += 1;
+      rs.fareTotal = r22(rs.fareTotal + r.fareAmount);
+      rs.vatTotal = r22(rs.vatTotal + r.vatAmount);
+      rs.grossTotal = r22(rs.grossTotal + r.totalAmount);
+      byRouteMap.set(rKey, rs);
+    }
+    const ticketsWithVatCount = vatRows.filter((r) => r.hasVat).length;
+    const auditRows = source.parties.map((p) => {
+      const cleanTax = String(p.taxNumber || "").trim();
+      return {
+        partyId: p.id,
+        code: p.code,
+        name: p.name,
+        kind: String(p.kind || "client").toLowerCase(),
+        segment: segmentCache.get(p.id) || "customer",
+        country: String(p.country || "\u2014"),
+        status: String(p.status || "Active"),
+        taxNumber: cleanTax || null,
+        hasTaxId: cleanTax.length > 0
+      };
+    }).sort((a, b) => Number(a.hasTaxId) - Number(b.hasTaxId) || a.name.localeCompare(b.name));
+    const kindMap = /* @__PURE__ */ new Map();
+    for (const p of auditRows) {
+      const slot = kindMap.get(p.kind) || { kind: p.kind, total: 0, withTaxId: 0, missingTaxId: 0, completenessPct: 0 };
+      slot.total += 1;
+      if (p.hasTaxId) slot.withTaxId += 1;
+      else slot.missingTaxId += 1;
+      slot.completenessPct = pct(slot.withTaxId, slot.total);
+      kindMap.set(p.kind, slot);
+    }
+    const withTaxIdCount = auditRows.filter((r) => r.hasTaxId).length;
+    const companyTax = String(source.companyTaxNumber || "").trim() || null;
+    taxReport = {
+      companyName: source.companyName || "TAMIMA BUSINESS OPERATIONS",
+      companyLegalName: source.companyLegalName ? String(source.companyLegalName).trim() || null : null,
+      companyTaxNumber: companyTax,
+      hhrVat: {
+        ticketsCount: vatRows.length,
+        ticketsWithVatCount,
+        ticketsWithoutVatCount: vatRows.length - ticketsWithVatCount,
+        byCurrency: Array.from(byCurMap.values()).sort((a, b) => b.vatTotal - a.vatTotal),
+        byRoute: Array.from(byRouteMap.values()).sort((a, b) => b.vatTotal - a.vatTotal),
+        rows: vatRows
+      },
+      taxIdAudit: {
+        totalParties: auditRows.length,
+        withTaxIdCount,
+        missingTaxIdCount: auditRows.length - withTaxIdCount,
+        completenessPct: pct(withTaxIdCount, auditRows.length),
+        byKind: Array.from(kindMap.values()).sort((a, b) => b.total - a.total),
+        rows: auditRows
+      }
     };
   }
   const cashAndBankIdr = isInternal ? r22(cashBank.reduce((s, a) => s + a.glClosingIdr, 0)) : null;
@@ -17133,12 +17491,14 @@ function buildManagementReportsBundle(source, rawFilter) {
     cashFlow,
     profitAndLoss,
     trialBalance,
+    balanceSheet,
     glCrossCheck,
     hotelReport,
     visaReport,
     operations,
     fxReport,
-    remittanceReport
+    remittanceReport,
+    taxReport
   };
 }
 function extractExportSection(bundle, section) {
@@ -17194,6 +17554,45 @@ function extractExportSection(bundle, section) {
           ["SUMMARY", "", "Gross Profit (GL)", bundle.profitAndLoss?.grossProfitIdr ?? 0],
           ...(bundle.profitAndLoss?.expenses || []).map((l) => ["EXPENSE", l.code, l.name, l.balanceIdr]),
           ["SUMMARY", "", "Net Income (GL)", bundle.profitAndLoss?.netIncomeIdr ?? 0]
+        ]
+      };
+    case "trial-balance":
+      return {
+        title: "Trial Balance (Posted GL)",
+        headers: ["Account Code", "Account Name", "Type", "Debit (IDR)", "Credit (IDR)", "Balance (IDR)"],
+        rows: [
+          ...(bundle.trialBalance?.lines || []).map((l) => [
+            l.code,
+            l.name,
+            l.bucket,
+            l.debitIdr,
+            l.creditIdr,
+            l.balanceIdr
+          ]),
+          [
+            "TOTAL",
+            bundle.trialBalance?.isBalanced ? "Balanced" : "Out of Balance",
+            "",
+            bundle.trialBalance?.totalDebitIdr ?? 0,
+            bundle.trialBalance?.totalCreditIdr ?? 0,
+            bundle.trialBalance?.differenceIdr ?? 0
+          ]
+        ]
+      };
+    case "balance-sheet":
+      return {
+        title: "Balance Sheet (Posted GL)",
+        headers: ["Section", "Account Code", "Account Name", "Balance (IDR)"],
+        rows: [
+          ...(bundle.balanceSheet?.assets || []).map((l) => ["ASSET", l.code, l.name, l.balanceIdr]),
+          ["SUMMARY", "", "Total Assets", bundle.balanceSheet?.totalAssetsIdr ?? 0],
+          ...(bundle.balanceSheet?.liabilities || []).map((l) => ["LIABILITY", l.code, l.name, l.balanceIdr]),
+          ["SUMMARY", "", "Total Liabilities", bundle.balanceSheet?.totalLiabilitiesIdr ?? 0],
+          ...(bundle.balanceSheet?.equity || []).map((l) => ["EQUITY", l.code, l.name, l.balanceIdr]),
+          ["EQUITY", "", "Current Period Earnings", bundle.balanceSheet?.currentEarningsIdr ?? 0],
+          ["SUMMARY", "", "Total Equity (incl. Earnings)", (bundle.balanceSheet?.totalEquityIdr ?? 0) + (bundle.balanceSheet?.currentEarningsIdr ?? 0)],
+          ["SUMMARY", "", "Total Liabilities & Equity", bundle.balanceSheet?.totalLiabilitiesAndEquityIdr ?? 0],
+          ["CHECK", "", "Difference (A - L - E)", bundle.balanceSheet?.differenceIdr ?? 0]
         ]
       };
     case "cashflow":
@@ -17282,6 +17681,62 @@ function extractExportSection(bundle, section) {
           r.netAfterFeeIdr
         ])
       };
+    case "gl-recon":
+      return {
+        title: "Source vs General Ledger Reconciliation",
+        headers: ["Severity", "Code", "Entity Type", "Reference", "Detail"],
+        rows: (bundle.glCrossCheck?.reconciliation.issues || []).map((i) => [
+          i.severity,
+          i.code,
+          i.entityType,
+          i.reference,
+          i.detail
+        ])
+      };
+    case "hhr-vat":
+      return {
+        title: "HHR Ticket VAT Summary (Saudi Rail)",
+        headers: ["Ticket No", "PNR", "Route", "Date", "Status", "Currency", "Fare", "VAT", "Total"],
+        rows: [
+          ...(bundle.taxReport?.hhrVat.rows || []).map((r) => [
+            r.ticketNumber,
+            r.pnr || "-",
+            r.route,
+            r.effectiveDate || "-",
+            r.status,
+            r.currency,
+            r.fareAmount,
+            r.vatAmount,
+            r.totalAmount
+          ]),
+          ...(bundle.taxReport?.hhrVat.byCurrency || []).map((c) => [
+            "SUMMARY",
+            `${c.count} tickets`,
+            `${c.withVatCount} with VAT`,
+            "",
+            "",
+            c.currency,
+            c.fareTotal,
+            c.vatTotal,
+            c.grossTotal
+          ])
+        ]
+      };
+    case "tax-id-audit":
+      return {
+        title: "Tax ID / NPWP Completeness Audit",
+        headers: ["Code", "Party Name", "Kind", "Segment", "Country", "Status", "Tax ID / NPWP", "Complete"],
+        rows: (bundle.taxReport?.taxIdAudit.rows || []).map((r) => [
+          r.code,
+          r.name,
+          r.kind,
+          r.segment,
+          r.country,
+          r.status,
+          r.taxNumber || "MISSING",
+          r.hasTaxId ? "YES" : "NO"
+        ])
+      };
     case "bookings":
     default:
       if (!internal) {
@@ -17339,7 +17794,8 @@ async function buildManagementReportXlsxBuffer(bundle, section) {
   wb.creator = "TAMIMA Business Operations";
   wb.created = /* @__PURE__ */ new Date();
   const addSheet = (name, sec) => {
-    const ws = wb.addWorksheet(name.slice(0, 31));
+    const safeName = name.replace(/[*?:\\/[\]]/g, "-").replace(/\s+/g, " ").trim().slice(0, 31) || "Report";
+    const ws = wb.addWorksheet(safeName);
     ws.addRow([sec.title]);
     ws.getRow(1).font = { bold: true, size: 13, color: { argb: "FF0F2547" } };
     ws.addRow([
@@ -17465,6 +17921,8 @@ var init_management_reports = __esm({
       { key: "executive", label: "Executive Dashboard", internalOnly: false },
       { key: "revenue-hpp", label: "Revenue & HPP", internalOnly: true },
       { key: "profitability", label: "Gross & Net Profit", internalOnly: true },
+      { key: "trial-balance", label: "Trial Balance", internalOnly: true },
+      { key: "balance-sheet", label: "Balance Sheet", internalOnly: true },
       { key: "cashflow", label: "Cashflow", internalOnly: true },
       { key: "cash-bank", label: "Cash & Bank", internalOnly: true },
       { key: "aging", label: "AR / AP Aging", internalOnly: true },
@@ -17475,14 +17933,297 @@ var init_management_reports = __esm({
       { key: "hotel-visa", label: "Hotel & Visa", internalOnly: true },
       { key: "operations", label: "Operational Performance", internalOnly: true },
       { key: "fx", label: "FX Gain / Loss", internalOnly: true },
-      { key: "remittance", label: "Remittance", internalOnly: true }
+      { key: "remittance", label: "Remittance", internalOnly: true },
+      { key: "gl-recon", label: "Source vs GL Recon", internalOnly: true },
+      { key: "hhr-vat", label: "HHR Ticket VAT Summary", internalOnly: true },
+      { key: "tax-id-audit", label: "Tax ID / NPWP Completeness", internalOnly: true }
     ];
+  }
+});
+
+// src/lib/unified-audit.ts
+import ExcelJS3 from "exceljs";
+import { PDFDocument as PDFDocument3, StandardFonts as StandardFonts3, rgb as rgb3 } from "pdf-lib";
+function toIso(d) {
+  if (!d) return "";
+  if (d instanceof Date) {
+    return Number.isFinite(d.getTime()) ? d.toISOString() : "";
+  }
+  const s = String(d).trim();
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : s;
+}
+function shortText(val, max = 280) {
+  const s = String(val ?? "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  return s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
+}
+function normalizeAccountingAuditRow(row) {
+  const ref = row.entityId != null ? `${row.entityType}#${row.entityId}` : null;
+  const actor = String(row.actorEmail || row.actorUid || "system").trim();
+  const detail = shortText(row.reason) || (row.afterJson ? "State snapshot recorded" : "\u2014");
+  return {
+    key: `ACCOUNTING:${row.id}`,
+    source: "ACCOUNTING",
+    sourceId: row.id,
+    createdAt: toIso(row.createdAt),
+    event: String(row.action || "UNKNOWN").toUpperCase(),
+    entityType: String(row.entityType || "UNKNOWN").toUpperCase(),
+    entityId: row.entityId ?? null,
+    reference: ref,
+    actor,
+    result: "RECORDED",
+    detail
+  };
+}
+function normalizeHhrAuditRow(row) {
+  const refParts = [row.bookingCode, row.ticketNumber].filter((v) => v && String(v).trim());
+  const detailParts = [
+    row.passengerName ? `Pax: ${row.passengerName}` : "",
+    row.gate ? `Gate: ${row.gate}` : "",
+    row.detail ? String(row.detail) : ""
+  ].filter(Boolean);
+  return {
+    key: `HHR:${row.id}`,
+    source: "HHR",
+    sourceId: row.id,
+    createdAt: toIso(row.createdAt),
+    event: String(row.event || "UNKNOWN").toUpperCase(),
+    entityType: String(row.entityType || "HHR").toUpperCase(),
+    entityId: row.entityId ?? null,
+    reference: refParts.length ? refParts.join(" / ") : row.entityId != null ? `HHR#${row.entityId}` : null,
+    actor: String(row.actor || "system").trim(),
+    result: row.result ? String(row.result).toUpperCase() : null,
+    detail: shortText(detailParts.join(" \xB7 ")) || "\u2014"
+  };
+}
+function normalizeTravelDocAuditRow(row) {
+  const transition = row.previousStatus || row.newStatus ? `${row.previousStatus || "\u2014"} \u2192 ${row.newStatus || "\u2014"}` : null;
+  const ref = `${row.entityType}#${row.entityId}${row.version != null ? ` v${row.version}` : ""}`;
+  const actorBase = String(row.actorEmail || row.actorUid || "system").trim();
+  const actor = row.actorRole ? `${actorBase} (${row.actorRole})` : actorBase;
+  return {
+    key: `TRAVEL_DOCS:${row.id}`,
+    source: "TRAVEL_DOCS",
+    sourceId: row.id,
+    createdAt: toIso(row.createdAt),
+    event: String(row.action || "UNKNOWN").toUpperCase(),
+    entityType: String(row.entityType || "TRAVEL_DOC").toUpperCase(),
+    entityId: row.entityId,
+    reference: ref,
+    actor,
+    result: transition,
+    detail: shortText(row.summary) || "\u2014"
+  };
+}
+function filterUnifiedAuditRows(allRows, rawFilter) {
+  const source = rawFilter.source && rawFilter.source !== "ALL" ? rawFilter.source : "ALL";
+  const fromDate = rawFilter.fromDate && /^\d{4}-\d{2}-\d{2}$/.test(rawFilter.fromDate) ? rawFilter.fromDate : "";
+  const toDate = rawFilter.toDate && /^\d{4}-\d{2}-\d{2}$/.test(rawFilter.toDate) ? rawFilter.toDate : "";
+  const action = String(rawFilter.action || "").trim().toUpperCase();
+  const entityType = String(rawFilter.entityType || "").trim().toUpperCase();
+  const actor = String(rawFilter.actor || "").trim().toLowerCase();
+  const search = String(rawFilter.search || "").trim().toLowerCase();
+  return allRows.filter((r) => {
+    if (source !== "ALL" && r.source !== source) return false;
+    const day2 = r.createdAt.slice(0, 10);
+    if (fromDate && day2 && day2 < fromDate) return false;
+    if (toDate && day2 && day2 > toDate) return false;
+    if (action && action !== "ALL" && r.event !== action) return false;
+    if (entityType && entityType !== "ALL" && r.entityType !== entityType) return false;
+    if (actor && !r.actor.toLowerCase().includes(actor)) return false;
+    if (search) {
+      const hay = `${r.source} ${r.event} ${r.entityType} ${r.reference || ""} ${r.actor} ${r.result || ""} ${r.detail}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.sourceId - a.sourceId);
+}
+function filterAndPaginateUnifiedAudit(allRows, rawFilter) {
+  const filtered = filterUnifiedAuditRows(allRows, rawFilter);
+  const bySource = { ACCOUNTING: 0, HHR: 0, TRAVEL_DOCS: 0 };
+  const actorSet = /* @__PURE__ */ new Set();
+  const actionCounts = /* @__PURE__ */ new Map();
+  for (const r of filtered) {
+    bySource[r.source] += 1;
+    if (r.actor) actorSet.add(r.actor.toLowerCase());
+    actionCounts.set(r.event, (actionCounts.get(r.event) || 0) + 1);
+  }
+  const topActions = Array.from(actionCounts.entries()).map(([action, count2]) => ({ action, count: count2 })).sort((a, b) => b.count - a.count || a.action.localeCompare(b.action)).slice(0, 6);
+  const actions = Array.from(new Set(allRows.map((r) => r.event))).sort();
+  const entityTypes = Array.from(new Set(allRows.map((r) => r.entityType))).sort();
+  const pageSize = Math.max(1, Math.min(200, Math.floor(Number(rawFilter.pageSize) || 25)));
+  const total = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.max(1, Math.min(totalPages, Math.floor(Number(rawFilter.page) || 1)));
+  const start = (page - 1) * pageSize;
+  const items = filtered.slice(start, start + pageSize);
+  return {
+    items,
+    allFilteredCount: total,
+    page,
+    pageSize,
+    totalPages,
+    startIndex: total === 0 ? 0 : start + 1,
+    endIndex: Math.min(total, start + items.length),
+    summary: {
+      total,
+      bySource,
+      uniqueActors: actorSet.size,
+      topActions
+    },
+    facetOptions: {
+      actions,
+      entityTypes
+    }
+  };
+}
+function buildUnifiedAuditCsv(rows) {
+  const headers = ["Timestamp (UTC)", "Source", "Event / Action", "Entity Type", "Reference", "Actor", "Outcome", "Detail"];
+  const esc = (v) => {
+    const clean = sanitizeSpreadsheetCell(v);
+    if (clean.kind === "Number") return String(clean.raw);
+    return `"${String(clean.raw ?? "").replace(/"/g, '""')}"`;
+  };
+  const lines = [
+    headers.map(esc).join(","),
+    ...rows.map(
+      (r) => [r.createdAt, r.source, r.event, r.entityType, r.reference || "-", r.actor, r.result || "-", r.detail].map(esc).join(",")
+    )
+  ];
+  return `\uFEFF${lines.join("\r\n")}`;
+}
+async function buildUnifiedAuditXlsxBuffer(rows, filter) {
+  const wb = new ExcelJS3.Workbook();
+  wb.creator = "TAMIMA Business Operations";
+  wb.created = /* @__PURE__ */ new Date();
+  const ws = wb.addWorksheet("Unified Audit Log");
+  ws.addRow(["Unified Audit Trail Report (Admin Only)"]);
+  ws.getRow(1).font = { bold: true, size: 13, color: { argb: "FF0F2547" } };
+  ws.addRow([
+    `Source: ${filter.source || "ALL"} | Period: ${filter.fromDate || "ALL"} to ${filter.toDate || "ALL"} | Rows: ${rows.length}`
+  ]);
+  ws.getRow(2).font = { italic: true, size: 9, color: { argb: "FF475569" } };
+  ws.addRow([]);
+  const headers = ["Timestamp (UTC)", "Source", "Event / Action", "Entity Type", "Reference", "Actor", "Outcome", "Detail"];
+  const headerRow = ws.addRow(headers);
+  headerRow.eachCell((cell2) => {
+    cell2.font = { bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
+    cell2.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0F2547" } };
+  });
+  for (const r of rows) {
+    const vals = [r.createdAt, r.source, r.event, r.entityType, r.reference || "-", r.actor, r.result || "-", r.detail];
+    ws.addRow(vals.map((v) => sanitizeSpreadsheetCell(v).raw));
+  }
+  const widths = [22, 14, 22, 18, 22, 26, 16, 46];
+  widths.forEach((w, idx) => {
+    ws.getColumn(idx + 1).width = w;
+  });
+  const ab = await wb.xlsx.writeBuffer();
+  return Buffer.from(ab);
+}
+function pdfSafe2(input) {
+  return String(input ?? "").replace(/[^\x20-\x7E]/g, " ").replace(/\s+/g, " ").trim();
+}
+async function buildUnifiedAuditPdfBuffer(rows, filter, companyName = "TAMIMA BUSINESS OPERATIONS") {
+  const MAX_PDF_ROWS = 500;
+  const visible = rows.slice(0, MAX_PDF_ROWS);
+  const doc = await PDFDocument3.create();
+  const font = await doc.embedFont(StandardFonts3.Helvetica);
+  const fontBold = await doc.embedFont(StandardFonts3.HelveticaBold);
+  const navy = rgb3(0.059, 0.145, 0.278);
+  const orange = rgb3(0.922, 0.424, 0.086);
+  const ink = rgb3(0.11, 0.14, 0.2);
+  const muted = rgb3(0.42, 0.47, 0.55);
+  const stripe = rgb3(0.96, 0.97, 0.99);
+  const white = rgb3(1, 1, 1);
+  const W = 841.89;
+  const H = 595.28;
+  const M2 = 28;
+  const CW2 = W - M2 * 2;
+  const cols = [
+    { label: "Timestamp", width: 92 },
+    { label: "Source", width: 64 },
+    { label: "Event", width: 100 },
+    { label: "Entity", width: 78 },
+    { label: "Reference", width: 88 },
+    { label: "Actor", width: 112 },
+    { label: "Outcome", width: 62 },
+    { label: "Detail", width: CW2 - 596 }
+  ];
+  let page = doc.addPage([W, H]);
+  let y = H - 30;
+  const drawHeader = () => {
+    page.drawRectangle({ x: 0, y: H - 64, width: W, height: 64, color: navy });
+    page.drawRectangle({ x: 0, y: H - 68, width: W, height: 4, color: orange });
+    page.drawText(pdfSafe2(companyName).toUpperCase().slice(0, 60), { x: M2, y: H - 25, size: 11, font: fontBold, color: white });
+    page.drawText("Unified Audit Trail Report", { x: M2, y: H - 45, size: 13.5, font: fontBold, color: white });
+    page.drawText("ADMIN CONFIDENTIAL", { x: W - M2 - 135, y: H - 25, size: 8.5, font: fontBold, color: orange });
+    page.drawText(
+      pdfSafe2(`Source: ${filter.source || "ALL"} | Period: ${filter.fromDate || "ALL"} to ${filter.toDate || "ALL"}`),
+      { x: W - M2 - 235, y: H - 45, size: 8, font, color: rgb3(0.84, 0.88, 0.94) }
+    );
+    y = H - 88;
+    page.drawRectangle({ x: M2, y: y - 15, width: CW2, height: 18, color: rgb3(0.12, 0.22, 0.36) });
+    let cx = M2;
+    for (const c of cols) {
+      page.drawText(c.label, { x: cx + 3, y: y - 9, size: 7, font: fontBold, color: white });
+      cx += c.width;
+    }
+    y -= 18;
+  };
+  drawHeader();
+  for (let i = 0; i < visible.length; i++) {
+    if (y < 38) {
+      page = doc.addPage([W, H]);
+      drawHeader();
+    }
+    const r = visible[i];
+    if (i % 2 === 1) {
+      page.drawRectangle({ x: M2, y: y - 13, width: CW2, height: 15, color: stripe });
+    }
+    const vals = [
+      r.createdAt.replace("T", " ").slice(0, 19),
+      r.source,
+      r.event,
+      r.entityType,
+      r.reference || "-",
+      r.actor,
+      r.result || "-",
+      r.detail
+    ];
+    let cx = M2;
+    vals.forEach((v, idx) => {
+      const colW = cols[idx].width;
+      const maxChars = Math.max(8, Math.floor(colW / 4.1));
+      page.drawText(pdfSafe2(v).slice(0, maxChars), {
+        x: cx + 3,
+        y: y - 9,
+        size: 6.5,
+        font,
+        color: ink
+      });
+      cx += colW;
+    });
+    y -= 15;
+  }
+  const footer = rows.length > MAX_PDF_ROWS ? `Showing latest ${MAX_PDF_ROWS} of ${rows.length} matching events. Export CSV or XLSX for complete dataset.` : `Total matching events: ${rows.length}`;
+  page.drawText(pdfSafe2(footer), { x: M2, y: 18, size: 7.5, font, color: muted });
+  return doc.save();
+}
+function unifiedAuditExportFilename(ext, source) {
+  const tag = String(source || "all").toLowerCase();
+  return `${sanitizeExportFilename(`tamima-audit-${tag}`, "tamima-audit")}.${ext}`;
+}
+var init_unified_audit = __esm({
+  "src/lib/unified-audit.ts"() {
+    init_table_export();
   }
 });
 
 // src/server/management-reports-routes.ts
 import { Router as Router5 } from "express";
-import { asc as asc9, desc as desc9, eq as eq9 } from "drizzle-orm";
+import { and as and4, asc as asc9, desc as desc9, gte, inArray as inArray5, lte } from "drizzle-orm";
 function isIsoDate3(v) {
   return /^\d{4}-\d{2}-\d{2}$/.test(v);
 }
@@ -17542,6 +18283,7 @@ async function loadManagementSourceData() {
     allVisas,
     allZiaratDeps,
     allVouchers,
+    allHhrTickets,
     settingsRows
   ] = await Promise.all([
     db.select({
@@ -17549,6 +18291,9 @@ async function loadManagementSourceData() {
       name: parties.name,
       code: parties.code,
       kind: parties.kind,
+      country: parties.country,
+      status: parties.status,
+      taxNumber: parties.taxNumber,
       paymentTerms: parties.paymentTerms
     }).from(parties).orderBy(asc9(parties.name)),
     db.select().from(accounts).orderBy(asc9(accounts.code)),
@@ -17715,10 +18460,23 @@ async function loadManagementSourceData() {
       status: serviceVouchers.status,
       issueDate: serviceVouchers.issueDate
     }).from(serviceVouchers),
-    db.select({ key: appSettings.key, value: appSettings.value }).from(appSettings).where(eq9(appSettings.key, "crm_party_segments"))
+    db.select({
+      id: hhrTickets.id,
+      ticketNumber: hhrTickets.ticketNumber,
+      pnr: hhrTickets.pnr,
+      route: hhrTickets.route,
+      departureDate: hhrTickets.departureDate,
+      status: hhrTickets.status,
+      fareCurrency: hhrTickets.fareCurrency,
+      fareAmount: hhrTickets.fareAmount,
+      vatAmount: hhrTickets.vatAmount,
+      totalAmount: hhrTickets.totalAmount,
+      createdAt: hhrTickets.createdAt
+    }).from(hhrTickets).orderBy(desc9(hhrTickets.departureDate), desc9(hhrTickets.id)),
+    db.select({ key: appSettings.key, value: appSettings.value }).from(appSettings).where(inArray5(appSettings.key, ["party_segments", "companyProfile"]))
   ]);
   let partySegments = null;
-  const segRow = settingsRows.find((r) => r.key === "crm_party_segments");
+  const segRow = settingsRows.find((r) => r.key === "party_segments");
   if (segRow?.value) {
     try {
       partySegments = JSON.parse(segRow.value);
@@ -17727,13 +18485,18 @@ async function loadManagementSourceData() {
     }
   }
   let companyName = "TAMIMA BUSINESS OPERATIONS";
-  try {
-    const [cp] = await db.select({ value: appSettings.value }).from(appSettings).where(eq9(appSettings.key, "company_profile"));
-    if (cp?.value) {
-      const parsed = JSON.parse(cp.value);
-      if (parsed?.name) companyName = String(parsed.name);
+  let companyLegalName = null;
+  let companyTaxNumber = null;
+  const cpRow = settingsRows.find((r) => r.key === "companyProfile");
+  if (cpRow?.value) {
+    try {
+      const parsed = JSON.parse(cpRow.value);
+      const resolved = String(parsed?.companyName || parsed?.name || "").trim();
+      if (resolved) companyName = resolved;
+      companyLegalName = String(parsed?.legalName || "").trim() || null;
+      companyTaxNumber = String(parsed?.taxNumber || "").trim() || null;
+    } catch {
     }
-  } catch {
   }
   return {
     parties: allParties,
@@ -17756,10 +18519,112 @@ async function loadManagementSourceData() {
     visaApplications: allVisas,
     ziaratDepartures: allZiaratDeps,
     serviceVouchers: allVouchers,
-    companyName
+    hhrTickets: allHhrTickets,
+    companyName,
+    companyLegalName,
+    companyTaxNumber
   };
 }
-var managementReportsRouter, VALID_SECTIONS;
+function parseAuditQuery(query) {
+  const rawSource = String(query.source || "ALL").trim().toUpperCase();
+  const source = rawSource === "ACCOUNTING" || rawSource === "HHR" || rawSource === "TRAVEL_DOCS" ? rawSource : "ALL";
+  const fromRaw = String(query.from || "").trim();
+  const toRaw = String(query.to || "").trim();
+  return {
+    source,
+    fromDate: isIsoDate3(fromRaw) ? fromRaw : "",
+    toDate: isIsoDate3(toRaw) ? toRaw : "",
+    action: String(query.action || "").trim(),
+    entityType: String(query.entityType || "").trim(),
+    actor: String(query.actor || "").trim(),
+    search: String(query.search || "").trim(),
+    page: Number(query.page) || 1,
+    pageSize: Number(query.pageSize) || 25
+  };
+}
+async function loadUnifiedAuditRows(filter) {
+  const fromTs = filter.fromDate ? /* @__PURE__ */ new Date(`${filter.fromDate}T00:00:00.000Z`) : null;
+  const toTs = filter.toDate ? /* @__PURE__ */ new Date(`${filter.toDate}T23:59:59.999Z`) : null;
+  const accConds = [];
+  const hhrConds = [];
+  const tvConds = [];
+  if (fromTs) {
+    accConds.push(gte(accountingAuditLogs.createdAt, fromTs));
+    hhrConds.push(gte(hhrAuditLog.createdAt, fromTs));
+    tvConds.push(gte(travelDocAuditLogs.createdAt, fromTs));
+  }
+  if (toTs) {
+    accConds.push(lte(accountingAuditLogs.createdAt, toTs));
+    hhrConds.push(lte(hhrAuditLog.createdAt, toTs));
+    tvConds.push(lte(travelDocAuditLogs.createdAt, toTs));
+  }
+  const [accRows, hhrRows, tvRows, cpRows] = await Promise.all([
+    filter.source === "ALL" || filter.source === "ACCOUNTING" ? db.select({
+      id: accountingAuditLogs.id,
+      entityType: accountingAuditLogs.entityType,
+      entityId: accountingAuditLogs.entityId,
+      action: accountingAuditLogs.action,
+      actorUid: accountingAuditLogs.actorUid,
+      actorEmail: accountingAuditLogs.actorEmail,
+      reason: accountingAuditLogs.reason,
+      afterJson: accountingAuditLogs.afterJson,
+      createdAt: accountingAuditLogs.createdAt
+    }).from(accountingAuditLogs).where(accConds.length ? and4(...accConds) : void 0).orderBy(desc9(accountingAuditLogs.createdAt), desc9(accountingAuditLogs.id)).limit(AUDIT_FETCH_CAP_PER_SOURCE) : Promise.resolve([]),
+    filter.source === "ALL" || filter.source === "HHR" ? db.select({
+      id: hhrAuditLog.id,
+      event: hhrAuditLog.event,
+      entityType: hhrAuditLog.entityType,
+      entityId: hhrAuditLog.entityId,
+      bookingCode: hhrAuditLog.bookingCode,
+      ticketNumber: hhrAuditLog.ticketNumber,
+      passengerName: hhrAuditLog.passengerName,
+      actor: hhrAuditLog.actor,
+      gate: hhrAuditLog.gate,
+      result: hhrAuditLog.result,
+      detail: hhrAuditLog.detail,
+      createdAt: hhrAuditLog.createdAt
+    }).from(hhrAuditLog).where(hhrConds.length ? and4(...hhrConds) : void 0).orderBy(desc9(hhrAuditLog.createdAt), desc9(hhrAuditLog.id)).limit(AUDIT_FETCH_CAP_PER_SOURCE) : Promise.resolve([]),
+    filter.source === "ALL" || filter.source === "TRAVEL_DOCS" ? db.select({
+      id: travelDocAuditLogs.id,
+      entityType: travelDocAuditLogs.entityType,
+      entityId: travelDocAuditLogs.entityId,
+      version: travelDocAuditLogs.version,
+      action: travelDocAuditLogs.action,
+      previousStatus: travelDocAuditLogs.previousStatus,
+      newStatus: travelDocAuditLogs.newStatus,
+      actorEmail: travelDocAuditLogs.actorEmail,
+      actorUid: travelDocAuditLogs.actorUid,
+      actorRole: travelDocAuditLogs.actorRole,
+      summary: travelDocAuditLogs.summary,
+      createdAt: travelDocAuditLogs.createdAt
+    }).from(travelDocAuditLogs).where(tvConds.length ? and4(...tvConds) : void 0).orderBy(desc9(travelDocAuditLogs.createdAt), desc9(travelDocAuditLogs.id)).limit(AUDIT_FETCH_CAP_PER_SOURCE) : Promise.resolve([]),
+    db.select({ value: appSettings.value }).from(appSettings).where(inArray5(appSettings.key, ["companyProfile"])).limit(1)
+  ]);
+  let companyName = "TAMIMA BUSINESS OPERATIONS";
+  if (cpRows[0]?.value) {
+    try {
+      const parsed = JSON.parse(cpRows[0].value);
+      const resolved = String(parsed?.companyName || parsed?.name || "").trim();
+      if (resolved) companyName = resolved;
+    } catch {
+    }
+  }
+  const unified = [
+    ...accRows.map(normalizeAccountingAuditRow),
+    ...hhrRows.map(normalizeHhrAuditRow),
+    ...tvRows.map(normalizeTravelDocAuditRow)
+  ];
+  return {
+    unified,
+    companyName,
+    truncatedSources: {
+      ACCOUNTING: accRows.length >= AUDIT_FETCH_CAP_PER_SOURCE,
+      HHR: hhrRows.length >= AUDIT_FETCH_CAP_PER_SOURCE,
+      TRAVEL_DOCS: tvRows.length >= AUDIT_FETCH_CAP_PER_SOURCE
+    }
+  };
+}
+var managementReportsRouter, VALID_SECTIONS, AUDIT_FETCH_CAP_PER_SOURCE;
 var init_management_reports_routes = __esm({
   "src/server/management-reports-routes.ts"() {
     init_db();
@@ -17767,6 +18632,7 @@ var init_management_reports_routes = __esm({
     init_management_reports();
     init_auth();
     init_security_log();
+    init_unified_audit();
     managementReportsRouter = Router5();
     VALID_SECTIONS = new Set(
       MANAGEMENT_REPORT_SECTIONS.map((s) => s.key)
@@ -17870,12 +18736,2995 @@ var init_management_reports_routes = __esm({
         return res.status(500).json({ error: "Unable to export management report." });
       }
     });
+    AUDIT_FETCH_CAP_PER_SOURCE = 5e3;
+    managementReportsRouter.get("/audit-logs", requireRole("admin"), async (req, res) => {
+      try {
+        const filter = parseAuditQuery(req.query);
+        const { unified, truncatedSources } = await loadUnifiedAuditRows(filter);
+        const result = filterAndPaginateUnifiedAudit(unified, filter);
+        res.setHeader("Cache-Control", "private, no-store");
+        return res.json({
+          filter,
+          ...result,
+          truncatedSources,
+          generatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      } catch (err) {
+        console.error("Unified audit logs error:", err);
+        return res.status(500).json({ error: "Unable to load unified audit logs." });
+      }
+    });
+    managementReportsRouter.get("/audit-logs/export", requireRole("admin"), async (req, res) => {
+      try {
+        const format = String(req.query.format || "csv").trim().toLowerCase();
+        if (format !== "csv" && format !== "xlsx" && format !== "pdf") {
+          return res.status(400).json({ error: "Invalid export format. Use csv, xlsx, or pdf." });
+        }
+        const filter = parseAuditQuery(req.query);
+        const { unified, companyName } = await loadUnifiedAuditRows(filter);
+        const filtered = filterUnifiedAuditRows(unified, filter);
+        const actor = getVerifiedActor(req);
+        logSecurityEvent({
+          level: "info",
+          event: "unified_audit_exported",
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 200,
+          detail: { format, source: filter.source, fromDate: filter.fromDate, toDate: filter.toDate, rows: filtered.length }
+        });
+        const filename = unifiedAuditExportFilename(format, filter.source);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Cache-Control", "private, no-store");
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+        if (format === "csv") {
+          res.setHeader("Content-Type", "text/csv; charset=utf-8");
+          return res.send(buildUnifiedAuditCsv(filtered));
+        }
+        if (format === "pdf") {
+          const pdfBytes = await buildUnifiedAuditPdfBuffer(filtered, filter, companyName);
+          res.setHeader("Content-Type", "application/pdf");
+          return res.send(Buffer.from(pdfBytes));
+        }
+        const xlsxBuf = await buildUnifiedAuditXlsxBuffer(filtered, filter);
+        res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        return res.send(xlsxBuf);
+      } catch (err) {
+        console.error("Unified audit export error:", err);
+        return res.status(500).json({ error: "Unable to export unified audit logs." });
+      }
+    });
+  }
+});
+
+// src/lib/approvals-ocr.ts
+function canRoleDecideApproval(role, requiredRole) {
+  const r = String(role || "").toLowerCase();
+  const req = String(requiredRole || "finance").toLowerCase();
+  if (r === "admin") return true;
+  if (req === "finance" && r === "finance") return true;
+  return false;
+}
+function assertHumanAuthorizedForFinancialPosting(params) {
+  const origin = String(params.sourceOrigin || "").toUpperCase();
+  if (origin === "AI_AUTO" || origin === "AI" || origin === "OCR_UNREVIEWED") {
+    throw new Error(
+      "AI_AUTOPOST_FORBIDDEN: AI or unreviewed OCR output cannot independently authorize or post financial transactions."
+    );
+  }
+  if (origin === "OCR_REVIEWED" && params.ocrReviewStatus !== void 0 && params.ocrReviewStatus !== "HUMAN_VERIFIED" && params.ocrReviewStatus !== "SUBMITTED_FOR_APPROVAL") {
+    throw new Error(
+      "OCR_REVIEW_REQUIRED: OCR extraction must be explicitly reviewed and verified by a human before approval submission or posting."
+    );
+  }
+}
+function canTransitionApprovalStatus(from, action) {
+  if (from !== "PENDING") return null;
+  if (action === "APPROVE") return "APPROVED";
+  if (action === "REJECT") return "REJECTED";
+  if (action === "CANCEL") return "CANCELLED";
+  return null;
+}
+function appendApprovalAuditEntry(existingJson, entry) {
+  let list = [];
+  if (existingJson) {
+    try {
+      const parsed = JSON.parse(existingJson);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+  list.push({
+    ...entry,
+    at: entry.at || (/* @__PURE__ */ new Date()).toISOString()
+  });
+  return JSON.stringify(list);
+}
+function classifyDocumentText(rawText, fileName = "", qrPayloads = []) {
+  const text2 = `${rawText}
+${fileName}
+${qrPayloads.join("\n")}`.toUpperCase();
+  const scores = {
+    HHR_TICKET: 0,
+    PASSPORT: 0,
+    INVOICE: 0,
+    RECEIPT: 0
+  };
+  if (/HARAMAIN|HHR|SAR\.COM\.SA|HIGH\s*SPEED\s*RAIL/.test(text2)) scores.HHR_TICKET += 50;
+  if (/MAKKAH|MADINAH|JEDDAH|KAEC|SULAIMANIYAH/.test(text2) && /COACH|SEAT|TRAIN|TICKET|BOOKING/.test(text2)) scores.HHR_TICKET += 35;
+  if (/QR|BOARDING\s*PASS|PNR/.test(text2) && /RAIL|TRAIN|HHR/.test(text2)) scores.HHR_TICKET += 25;
+  if (/P<[A-Z]{3}[A-Z<]{10,}/.test(text2.replace(/\s+/g, ""))) scores.PASSPORT += 70;
+  if (/PASSPORT|PASPOR|REPUBLIC\s+OF|NATIONALITY|DATE\s+OF\s+EXPIRY|TANGGAL\s+BERLAKU|IMMIGRATION/.test(text2)) scores.PASSPORT += 40;
+  if (/PLACE\s+OF\s+BIRTH|SEX\s+[MF]|AUTHORITY/.test(text2)) scores.PASSPORT += 20;
+  if (/INVOICE|TAX\s+INVOICE|FAKTUR|TAGIHAN/.test(text2)) scores.INVOICE += 50;
+  if (/DUE\s+DATE|JATUH\s+TEMPO|SUBTOTAL|BILL\s+TO|INVOICE\s+NO|INV[\s\-#:]/i.test(text2)) scores.INVOICE += 30;
+  if (/TOTAL\s+DUE|BALANCE\s+DUE|VAT|PPN/.test(text2)) scores.INVOICE += 20;
+  if (/RECEIPT|KWITANSI|BUKTI\s+TRANSFER|PAYMENT\s+CONFIRMATION|BERHASIL|PAID\s+TO|TRANSFER\s+SUCCESSFUL/.test(text2)) scores.RECEIPT += 55;
+  if (/TRANSACTION\s+ID|REFERENCE\s+NO|REF[\s\-#:]/i.test(text2) && /TRANSFER|BANK|AMOUNT|NOMINAL|RP|IDR|SAR|USD/.test(text2)) scores.RECEIPT += 25;
+  if (/RECIPIENT|PENERIMA|BENEFICIARY|ADMIN\s+FEE/.test(text2)) scores.RECEIPT += 20;
+  let best = "UNKNOWN";
+  let bestScore = 0;
+  for (const [k, v] of Object.entries(scores)) {
+    if (v > bestScore) {
+      bestScore = v;
+      best = k;
+    }
+  }
+  if (bestScore < 25) return { documentClass: "UNKNOWN", confidence: 0 };
+  return { documentClass: best, confidence: Math.min(99, bestScore) };
+}
+function parseNumericAmount(raw) {
+  if (!raw) return null;
+  let s = raw.replace(/[^\d.,]/g, "").trim();
+  if (!s) return null;
+  if (/^\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(s)) {
+    s = s.replace(/\./g, "").replace(",", ".");
+  } else if (/^\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(s)) {
+    s = s.replace(/,/g, "");
+  } else if (/^\d+,\d{1,2}$/.test(s)) {
+    s = s.replace(",", ".");
+  }
+  const n2 = Number(s);
+  return Number.isFinite(n2) && n2 >= 0 ? Math.round(n2 * 100) / 100 : null;
+}
+function detectCurrency(text2) {
+  const upper = text2.toUpperCase();
+  if (/\bSAR\b|RIYAL|ر\.س/.test(upper)) return "SAR";
+  if (/\bUSD\b|\$\s*\d/.test(upper)) return "USD";
+  if (/\bIDR\b|\bRP\.?\s*\d/.test(upper)) return "IDR";
+  return "IDR";
+}
+function normalizeIsoDate(raw) {
+  if (!raw) return void 0;
+  const s = raw.trim();
+  const iso = s.match(/(\d{4})[\/\-](\d{2})[\/\-](\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const dmy = s.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+  if (dmy) {
+    const d = dmy[1].padStart(2, "0");
+    const m = dmy[2].padStart(2, "0");
+    return `${dmy[3]}-${m}-${d}`;
+  }
+  return void 0;
+}
+function parseMrzDate(yymmdd, pivotFuture = false) {
+  if (!/^\d{6}$/.test(yymmdd)) return void 0;
+  const yy = Number(yymmdd.slice(0, 2));
+  const mm = yymmdd.slice(2, 4);
+  const dd = yymmdd.slice(4, 6);
+  const fullYear = pivotFuture ? 2e3 + yy : yy > 35 ? 1900 + yy : 2e3 + yy;
+  return `${fullYear}-${mm}-${dd}`;
+}
+function extractFieldsFromOcr(documentClass, rawText, qrPayloads = []) {
+  const text2 = String(rawText || "");
+  const fields = {};
+  if (documentClass === "PASSPORT") {
+    const compactLines = text2.split(/\r?\n/).map((l) => l.replace(/\s+/g, "").toUpperCase()).filter((l) => l.length >= 28);
+    const mrz1 = compactLines.find((l) => /^P<[A-Z]{3}/.test(l));
+    const mrz2 = compactLines.find((l) => /^[A-Z0-9<]{9}\d[A-Z]{3}\d{6}\d[MF<]\d{6}/.test(l));
+    if (mrz1) {
+      const namePart = mrz1.slice(5).replace(/<+$/, "").replace(/<<+/g, " / ").replace(/</g, " ").trim();
+      const parts = namePart.split(" / ").map((p) => p.trim()).filter(Boolean);
+      fields.fullName = parts.length === 2 ? `${parts[1]} ${parts[0]}`.trim() : parts.join(" ");
+    }
+    if (mrz2) {
+      fields.passportNumber = mrz2.slice(0, 9).replace(/</g, "").trim();
+      fields.nationality = mrz2.slice(10, 13).replace(/</g, "").trim();
+      fields.dateOfBirth = parseMrzDate(mrz2.slice(13, 19), false);
+      const sx = mrz2[20];
+      fields.gender = sx === "M" || sx === "F" ? sx : "";
+      fields.expiryDate = parseMrzDate(mrz2.slice(21, 27), true);
+      fields.mrzValid = Boolean(fields.passportNumber && fields.expiryDate);
+    }
+    if (!fields.passportNumber) {
+      const m = text2.match(/(?:PASSPORT\s*(?:NO|NUMBER)|NO\.?\s*PASPOR)[:\s#]*([A-Z0-9]{6,12})/i);
+      if (m) fields.passportNumber = m[1].toUpperCase();
+    }
+    if (!fields.fullName) {
+      const m = text2.match(/(?:FULL\s*NAME|NAMA\s*LENGKAP|NAME)[:\s]*([A-Z][A-Z\s'.]{2,60})/i);
+      if (m) fields.fullName = m[1].trim();
+    }
+    if (!fields.expiryDate) {
+      const m = text2.match(/(?:DATE\s*OF\s*EXPIRY|EXPIRY\s*DATE|BERLAKU\s*SAMPAI)[:\s]*([0-9\/\-]{8,12})/i);
+      if (m) fields.expiryDate = normalizeIsoDate(m[1]);
+    }
+    if (fields.passportNumber) fields.referenceNumber = fields.passportNumber;
+    return fields;
+  }
+  if (documentClass === "HHR_TICKET") {
+    const joined = `${text2}
+${qrPayloads.join("\n")}`;
+    const tkt = joined.match(/(?:TICKET\s*(?:NO|NUMBER|#))[:\s]*([A-Z0-9\-]{6,24})/i);
+    if (tkt) fields.ticketNumber = tkt[1].toUpperCase();
+    const ref = joined.match(/(?:BOOKING\s*(?:REF|REFERENCE|CODE)|PNR)[:\s]*([A-Z0-9]{5,16})/i);
+    if (ref) fields.bookingReference = ref[1].toUpperCase();
+    const trn = joined.match(/(?:TRAIN\s*(?:NO|NUMBER|#))[:\s]*([0-9A-Z]{2,10})/i);
+    if (trn) fields.trainNumber = trn[1].toUpperCase();
+    const pax = text2.match(/(?:PASSENGER|NAME)[:\s]*([A-Z][A-Z\s'.]{2,50})/i);
+    if (pax) fields.passengerName = pax[1].trim();
+    const route = text2.match(/\b(MAKKAH|MADINAH|JEDDAH|KAEC)\b[\s\-to→>]+\b(MAKKAH|MADINAH|JEDDAH|KAEC)\b/i);
+    if (route) fields.route = `${route[1].toUpperCase()} -> ${route[2].toUpperCase()}`;
+    const dt = text2.match(/(?:DATE|DEPARTURE)[:\s]*([0-9]{4}[\/\-][0-9]{2}[\/\-][0-9]{2}|[0-9]{1,2}[\/\-][0-9]{1,2}[\/\-][0-9]{4})/i);
+    if (dt) fields.departureDate = normalizeIsoDate(dt[1]);
+    const amt = text2.match(/(?:TOTAL|PRICE|FARE|AMOUNT)[:\s]*(?:SAR|IDR|USD)?\s*([0-9.,]+)/i);
+    if (amt) fields.amount = parseNumericAmount(amt[1]);
+    fields.currency = detectCurrency(text2);
+    fields.referenceNumber = fields.ticketNumber || fields.bookingReference || "";
+    return fields;
+  }
+  fields.currency = detectCurrency(text2);
+  const invRef = text2.match(/(?:INVOICE\s*(?:NO|NUMBER|#)|INV\s*(?:NO|#)|FAKTUR\s*(?:NO|#)|RECEIPT\s*(?:NO|#)|REF(?:ERENCE)?\s*(?:NO|#)|TRANSACTION\s*ID)[:\s]*([A-Z0-9\-\/]{4,32})/i);
+  if (invRef) fields.referenceNumber = invRef[1].toUpperCase();
+  const dtMatch = text2.match(/(?:INVOICE\s*DATE|TRANSACTION\s*DATE|PAYMENT\s*DATE|TANGGAL|DATE)[:\s]*([0-9]{4}[\/\-][0-9]{2}[\/\-][0-9]{2}|[0-9]{1,2}[\/\-][0-9]{1,2}[\/\-][0-9]{4})/i);
+  if (dtMatch) fields.documentDate = normalizeIsoDate(dtMatch[1]);
+  const dueMatch = text2.match(/(?:DUE\s*DATE|JATUH\s*TEMPO)[:\s]*([0-9]{4}[\/\-][0-9]{2}[\/\-][0-9]{2}|[0-9]{1,2}[\/\-][0-9]{1,2}[\/\-][0-9]{4})/i);
+  if (dueMatch) fields.dueDate = normalizeIsoDate(dueMatch[1]);
+  const amtMatch = text2.match(/(?:GRAND\s*TOTAL|TOTAL\s*DUE|TOTAL\s*AMOUNT|NOMINAL|AMOUNT|TOTAL|JUMLAH)[:\s]*(?:IDR|RP\.?|SAR|USD|\$)?\s*([0-9][0-9.,]{2,})/i);
+  if (amtMatch) fields.amount = parseNumericAmount(amtMatch[1]);
+  const taxMatch = text2.match(/(?:VAT|PPN|TAX)[:\s]*(?:IDR|RP\.?|SAR|USD|\$)?\s*([0-9][0-9.,]+)/i);
+  if (taxMatch) fields.taxAmount = parseNumericAmount(taxMatch[1]);
+  const partyMatch = text2.match(/(?:VENDOR|SUPPLIER|BILL\s*TO|FROM|PAID\s*TO|PENERIMA|BENEFICIARY)[:\s]*([A-Za-z0-9][A-Za-z0-9 .,&\-]{2,70})/i);
+  if (partyMatch) fields.counterpartyName = partyMatch[1].trim();
+  if (/BANK\s*TRANSFER|TRANSFER|SWIFT|WIRE/i.test(text2)) fields.paymentMethod = "Bank Transfer";
+  else if (/REMITTANCE/i.test(text2)) fields.paymentMethod = "Remittance";
+  else if (/CASH|TUNAI/i.test(text2)) fields.paymentMethod = "Cash";
+  return fields;
+}
+function validateExtractedDocument(documentClass, fields, todayIso3 = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)) {
+  const issues = [];
+  if (documentClass === "INVOICE" || documentClass === "RECEIPT") {
+    if (!fields.referenceNumber || fields.referenceNumber.trim().length < 3) {
+      issues.push({
+        severity: "WARNING",
+        field: "referenceNumber",
+        code: "MISSING_REFERENCE",
+        message: `${documentClass} reference/number was not clearly detected \u2014 please verify manually.`
+      });
+    }
+    if (fields.amount == null || !Number.isFinite(fields.amount) || fields.amount <= 0) {
+      issues.push({
+        severity: "ERROR",
+        field: "amount",
+        code: "INVALID_AMOUNT",
+        message: "A positive amount is required before submitting for financial approval."
+      });
+    }
+    if (fields.documentDate && !/^\d{4}-\d{2}-\d{2}$/.test(fields.documentDate)) {
+      issues.push({
+        severity: "ERROR",
+        field: "documentDate",
+        code: "INVALID_DATE",
+        message: "Document date must follow YYYY-MM-DD format."
+      });
+    }
+    const ccy = String(fields.currency || "").toUpperCase();
+    if (!["IDR", "SAR", "USD"].includes(ccy)) {
+      issues.push({
+        severity: "ERROR",
+        field: "currency",
+        code: "UNSUPPORTED_CURRENCY",
+        message: `Currency "${ccy || "EMPTY"}" must be IDR, SAR, or USD.`
+      });
+    }
+    if (fields.documentDate && fields.dueDate && fields.dueDate < fields.documentDate) {
+      issues.push({
+        severity: "ERROR",
+        field: "dueDate",
+        code: "DUE_BEFORE_INVOICE",
+        message: "Due date cannot be earlier than the invoice date."
+      });
+    }
+  } else if (documentClass === "PASSPORT") {
+    if (!fields.passportNumber || fields.passportNumber.length < 6) {
+      issues.push({
+        severity: "ERROR",
+        field: "passportNumber",
+        code: "MISSING_PASSPORT_NUMBER",
+        message: "Valid passport number is required."
+      });
+    }
+    if (!fields.fullName || fields.fullName.trim().length < 2) {
+      issues.push({
+        severity: "WARNING",
+        field: "fullName",
+        code: "MISSING_NAME",
+        message: "Passport holder name should be verified."
+      });
+    }
+    if (fields.expiryDate) {
+      if (fields.expiryDate <= todayIso3) {
+        issues.push({
+          severity: "ERROR",
+          field: "expiryDate",
+          code: "PASSPORT_EXPIRED",
+          message: `Passport expired on ${fields.expiryDate}.`
+        });
+      } else {
+        const diffDays = Math.round(
+          (Date.parse(`${fields.expiryDate}T00:00:00Z`) - Date.parse(`${todayIso3}T00:00:00Z`)) / 864e5
+        );
+        if (diffDays < 180) {
+          issues.push({
+            severity: "WARNING",
+            field: "expiryDate",
+            code: "PASSPORT_EXPIRING_6M",
+            message: `Passport expires in ${diffDays} days (under 6-month travel validity rule).`
+          });
+        }
+      }
+    }
+  } else if (documentClass === "HHR_TICKET") {
+    if (!fields.ticketNumber && !fields.bookingReference) {
+      issues.push({
+        severity: "WARNING",
+        field: "ticketNumber",
+        code: "MISSING_TICKET_REF",
+        message: "Neither HHR ticket number nor booking reference was detected."
+      });
+    }
+  } else {
+    issues.push({
+      severity: "WARNING",
+      field: "documentClass",
+      code: "UNCLASSIFIED_DOCUMENT",
+      message: "Document class could not be determined automatically. Please select manually during review."
+    });
+  }
+  return issues;
+}
+function detectIntakeDuplicates(params) {
+  const matches = [];
+  const norm = (s) => String(s || "").trim().toUpperCase().replace(/\s+/g, "");
+  for (const prev of params.existingIntakes) {
+    if (prev.fileSha256 === params.fileSha256) {
+      matches.push({
+        matchType: "EXACT_FILE_HASH",
+        sourceTable: "ocr_document_intakes",
+        recordId: prev.id,
+        reference: prev.intakeCode,
+        detail: `Exact identical file was already uploaded (${prev.intakeCode}).`
+      });
+    }
+  }
+  const ref = norm(params.fields.referenceNumber);
+  if (ref.length >= 4) {
+    for (const bk of params.existingBookings || []) {
+      if (norm(bk.reference) === ref) {
+        matches.push({
+          matchType: "REFERENCE_NUMBER",
+          sourceTable: "bookings",
+          recordId: bk.id,
+          reference: bk.reference,
+          detail: `Matches existing booking reference ${bk.reference}.`
+        });
+      }
+    }
+    for (const pay of params.existingPayments || []) {
+      if (norm(pay.number) === ref) {
+        matches.push({
+          matchType: "REFERENCE_NUMBER",
+          sourceTable: "payments",
+          recordId: pay.id,
+          reference: pay.number,
+          detail: `Matches existing payment number ${pay.number}.`
+        });
+      }
+    }
+  }
+  const pp = norm(params.fields.passportNumber);
+  if (pp.length >= 6) {
+    for (const pax of params.existingPassengers || []) {
+      if (norm(pax.passportNumber) === pp) {
+        matches.push({
+          matchType: "PASSPORT_NUMBER",
+          sourceTable: "umrah_passengers",
+          recordId: pax.id,
+          reference: pax.passportNumber || pp,
+          detail: `Passport matches existing jamaah record: ${pax.fullName}.`
+        });
+      }
+    }
+  }
+  const tkt = norm(params.fields.ticketNumber);
+  if (tkt.length >= 6) {
+    for (const t of params.existingHhrTickets || []) {
+      if (norm(t.ticketNumber) === tkt) {
+        matches.push({
+          matchType: "TICKET_NUMBER",
+          sourceTable: "hhr_tickets",
+          recordId: t.id,
+          reference: t.ticketNumber || tkt,
+          detail: `HHR ticket number already exists in database.`
+        });
+      }
+    }
+  }
+  return matches;
+}
+var APPROVAL_TYPES;
+var init_approvals_ocr = __esm({
+  "src/lib/approvals-ocr.ts"() {
+    APPROVAL_TYPES = [
+      { key: "INVOICE_APPROVAL", label: "Invoice Approval", requiredRole: "finance", defaultEntityType: "BOOKING" },
+      { key: "PAYMENT_APPROVAL", label: "Payment Approval", requiredRole: "finance", defaultEntityType: "PAYMENT" },
+      { key: "REFUND_APPROVAL", label: "Refund Approval", requiredRole: "finance", defaultEntityType: "PAYMENT" },
+      { key: "VENDOR_SETTLEMENT_APPROVAL", label: "Vendor Settlement Approval", requiredRole: "finance", defaultEntityType: "REMITTANCE" },
+      { key: "JOURNAL_APPROVAL", label: "Journal Approval", requiredRole: "finance", defaultEntityType: "JOURNAL" },
+      { key: "MASTER_DATA_CHANGE_APPROVAL", label: "Master Data Change", requiredRole: "admin", defaultEntityType: "PARTY" }
+    ];
+  }
+});
+
+// src/lib/hhr-ocr-engine.ts
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+function pdfjsLib() {
+  if (!pdfjsPromise) {
+    const file = path.join(process.cwd(), "node_modules", "pdfjs-dist", "legacy", "build", "pdf.mjs");
+    pdfjsPromise = import(
+      /* @vite-ignore */
+      pathToFileURL(file).href
+    );
+  }
+  return pdfjsPromise;
+}
+function getWorker() {
+  if (!workerPromise) {
+    const { createWorker } = runtimeRequire("tesseract.js");
+    const langPath = path.join(process.cwd(), "node_modules", "@tesseract.js-data", "eng", "4.0.0_best_int");
+    workerPromise = createWorker(LANG, 1, {
+      langPath,
+      gzip: true,
+      cachePath: path.join(os.tmpdir(), "tamima-tesseract"),
+      cacheMethod: "none",
+      errorHandler: () => void 0,
+      logger: () => void 0
+    }).catch((error) => {
+      workerPromise = null;
+      throw error;
+    });
+  }
+  return workerPromise;
+}
+async function resetWorker() {
+  const current = workerPromise;
+  workerPromise = null;
+  if (current) await current.then((worker) => worker.terminate()).catch(() => void 0);
+}
+function scheduleIdleShutdown() {
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    void resetWorker();
+  }, 9e4);
+  idleTimer.unref?.();
+}
+function recognize(png) {
+  const job = queue.then(async () => {
+    const worker = await getWorker();
+    let timer;
+    try {
+      const result = await Promise.race([
+        worker.recognize(png, {}, { text: true, blocks: true }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new OcrProcessingError("OCR melebihi batas waktu untuk satu halaman.")), PAGE_TIMEOUT_MS);
+        })
+      ]);
+      return result.data;
+    } catch (error) {
+      if (error instanceof OcrProcessingError) await resetWorker();
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+      scheduleIdleShutdown();
+    }
+  });
+  queue = job.catch(() => void 0);
+  return job;
+}
+function detectKind(bytes) {
+  if (bytes.length >= 5 && bytes.subarray(0, 5).toString("latin1") === "%PDF-") return "pdf";
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "png";
+  if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpeg";
+  return null;
+}
+function whiteCanvas(width, height) {
+  const canvas = canvasLib().createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, width, height);
+  return { canvas, ctx };
+}
+function meanOf(lines) {
+  const confs = lines.flatMap((l) => l.words).map((w) => w.conf).filter((c) => c !== null);
+  return confs.length ? round1(confs.reduce((a, b) => a + b, 0) / confs.length) : null;
+}
+async function ocrCanvas(canvas, page, scale, started) {
+  const data = await recognize(canvas.toBuffer("image/png"));
+  const lines = [];
+  for (const block of data.blocks ?? []) {
+    for (const paragraph of block.paragraphs) {
+      for (const line of paragraph.lines) {
+        const words = line.words.filter((w) => w.text.trim()).map((w) => ({ text: w.text.trim(), conf: round1(w.confidence), x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 }));
+        if (!words.length) continue;
+        lines.push({ text: words.map((w) => w.text).join(" "), conf: round1(line.confidence), words, x0: line.bbox.x0, y0: line.bbox.y0, x1: line.bbox.x1, y1: line.bbox.y1 });
+      }
+    }
+  }
+  lines.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+  const rawText = (data.text ?? lines.map((l) => l.text).join("\n")).replace(/\0/g, "").replace(/\s+$/, "");
+  return { page, engine: "TESSERACT", lang: LANG, width: canvas.width, height: canvas.height, scale, lines, rawText, meanConfidence: meanOf(lines), durationMs: Date.now() - started };
+}
+function textLayerLines(items, pageHeight) {
+  const words = [];
+  for (const raw of items) {
+    const item = raw;
+    if (typeof item.str !== "string" || !Array.isArray(item.transform)) continue;
+    const cleanStr = item.str.replace(/\0/g, "").replace(/\s+/g, " ").trim();
+    if (!cleanStr) continue;
+    const h = Math.abs(item.height) || Math.abs(item.transform[3]) || 10;
+    const x0 = item.transform[4];
+    const y1 = pageHeight - item.transform[5];
+    words.push({ text: cleanStr, conf: null, x0, x1: x0 + (item.width || cleanStr.length * h * 0.5), y0: y1 - h, y1, h });
+  }
+  words.sort((a, b) => a.y1 - b.y1 || a.x0 - b.x0);
+  const rows = [];
+  for (const word of words) {
+    const row = rows.find((r) => Math.abs(r[0].y1 - word.y1) <= Math.max(2, Math.min(r[0].h, word.h) * 0.5));
+    if (row) row.push(word);
+    else rows.push([word]);
+  }
+  return rows.map((row) => {
+    row.sort((a, b) => a.x0 - b.x0);
+    const clean = row.map(({ h: _h, ...w }) => {
+      void _h;
+      return w;
+    });
+    return { text: clean.map((w) => w.text).join(" "), conf: null, words: clean, x0: Math.min(...clean.map((w) => w.x0)), y0: Math.min(...clean.map((w) => w.y0)), x1: Math.max(...clean.map((w) => w.x1)), y1: Math.max(...clean.map((w) => w.y1)) };
+  }).sort((a, b) => a.y1 - b.y1);
+}
+async function ocrFilePages(bytes, declaredMime, options = {}) {
+  const started = Date.now();
+  const deadline = started + (options.deadlineMs ?? DEFAULT_DEADLINE_MS);
+  const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
+  const kind = detectKind(bytes);
+  if (!kind) throw new OcrProcessingError("Isi file bukan PDF, JPG, atau PNG yang valid.");
+  const declared = declaredMime === "application/pdf" ? "pdf" : declaredMime === "image/png" ? "png" : declaredMime === "image/jpeg" ? "jpeg" : null;
+  if (declared !== kind) throw new OcrProcessingError("Isi file tidak sesuai dengan tipe yang dideklarasikan.");
+  const skip = options.skipPages ?? /* @__PURE__ */ new Set();
+  if (kind !== "pdf") {
+    if (skip.has(1) || options.onlyPages && !options.onlyPages.includes(1)) return { kind: "image", pagesTotal: 1, pages: [], remaining: [], cappedAt: null };
+    let image;
+    try {
+      image = await canvasLib().loadImage(bytes);
+    } catch {
+      throw new OcrProcessingError("Gambar tidak dapat dibaca atau rusak.");
+    }
+    if (!image.width || !image.height) throw new OcrProcessingError("Gambar tidak valid.");
+    if (image.width * image.height > MAX_IMAGE_PIXELS) throw new OcrProcessingError("Resolusi gambar terlalu besar (maks 40 megapiksel).");
+    const longSide = Math.max(image.width, image.height);
+    const scale = longSide < 1500 ? Math.min(3, 2e3 / longSide) : 1;
+    const { canvas, ctx } = whiteCanvas(Math.round(image.width * scale), Math.round(image.height * scale));
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const page = await ocrCanvas(canvas, 1, Math.round(scale * 1e3) / 1e3, Date.now());
+    return { kind: "image", pagesTotal: 1, pages: [page], remaining: [], cappedAt: null };
+  }
+  const pdfjs = await pdfjsLib();
+  const loading = pdfjs.getDocument({
+    data: new Uint8Array(bytes),
+    isEvalSupported: false,
+    useSystemFonts: false,
+    disableFontFace: true,
+    verbosity: 0,
+    standardFontDataUrl: `${path.join(process.cwd(), "node_modules", "pdfjs-dist", "standard_fonts")}${path.sep}`
+  });
+  let pdf;
+  try {
+    pdf = await loading.promise;
+  } catch {
+    await loading.destroy().catch(() => void 0);
+    throw new OcrProcessingError("PDF tidak dapat dibaca (rusak atau terkunci).");
+  }
+  try {
+    const pagesTotal = pdf.numPages;
+    const limit = Math.min(pagesTotal, maxPages);
+    const wanted = Array.from({ length: limit }, (_, i) => i + 1).filter((n2) => !skip.has(n2) && (!options.onlyPages || options.onlyPages.includes(n2)));
+    const pages = [];
+    const remaining = [];
+    for (const pageNumber of wanted) {
+      if (Date.now() >= deadline) {
+        remaining.push(pageNumber);
+        continue;
+      }
+      const pageStarted = Date.now();
+      const page = await pdf.getPage(pageNumber);
+      const base = page.getViewport({ scale: 1 });
+      if (options.mode !== "ocr" && !page.rotate) {
+        const content = await page.getTextContent();
+        const lines = textLayerLines(content.items, base.height);
+        const chars = lines.reduce((sum, line) => sum + line.text.replace(/\s/g, "").length, 0);
+        if (chars >= MIN_TEXT_LAYER_CHARS) {
+          page.cleanup();
+          const rawText = lines.map((l) => l.text).join("\n").replace(/\0/g, "");
+          pages.push({ page: pageNumber, engine: "TEXT_LAYER", lang: null, width: Math.round(base.width), height: Math.round(base.height), scale: 1, lines, rawText, meanConfidence: null, durationMs: Date.now() - pageStarted });
+          continue;
+        }
+      }
+      const scale = Math.min(4, Math.max(1.5, OCR_LONG_SIDE / Math.max(base.width, base.height)));
+      const viewport = page.getViewport({ scale });
+      const width = Math.ceil(viewport.width);
+      const height = Math.ceil(viewport.height);
+      if (width * height > MAX_IMAGE_PIXELS) throw new OcrProcessingError("Ukuran halaman PDF terlalu besar.");
+      const { canvas, ctx } = whiteCanvas(width, height);
+      await page.render({ canvasContext: ctx, canvas, viewport }).promise;
+      page.cleanup();
+      pages.push(await ocrCanvas(canvas, pageNumber, Math.round(scale * 1e3) / 1e3, pageStarted));
+    }
+    return { kind: "pdf", pagesTotal, pages, remaining, cappedAt: pagesTotal > maxPages ? maxPages : null };
+  } catch (error) {
+    if (error instanceof OcrProcessingError) throw error;
+    throw new OcrProcessingError("Dokumen gagal diproses. Pastikan file tidak rusak.");
+  } finally {
+    await loading.destroy().catch(() => void 0);
+  }
+}
+var OcrProcessingError, MAX_IMAGE_PIXELS, OCR_LONG_SIDE, DEFAULT_MAX_PAGES, DEFAULT_DEADLINE_MS, PAGE_TIMEOUT_MS, MIN_TEXT_LAYER_CHARS, LANG, runtimeRequire, canvasModule, canvasLib, pdfjsPromise, workerPromise, queue, idleTimer, round1;
+var init_hhr_ocr_engine = __esm({
+  "src/lib/hhr-ocr-engine.ts"() {
+    OcrProcessingError = class extends Error {
+    };
+    MAX_IMAGE_PIXELS = 4e7;
+    OCR_LONG_SIDE = 2480;
+    DEFAULT_MAX_PAGES = 20;
+    DEFAULT_DEADLINE_MS = 8e4;
+    PAGE_TIMEOUT_MS = 9e4;
+    MIN_TEXT_LAYER_CHARS = 40;
+    LANG = "eng";
+    runtimeRequire = createRequire(path.join(process.cwd(), "package.json"));
+    canvasModule = null;
+    canvasLib = () => canvasModule ??= runtimeRequire("@napi-rs/canvas");
+    pdfjsPromise = null;
+    workerPromise = null;
+    queue = Promise.resolve();
+    idleTimer = null;
+    round1 = (n2) => Math.round(n2 * 10) / 10;
+  }
+});
+
+// src/lib/hhr-qr-engine.ts
+import { createHash as createHash2 } from "node:crypto";
+import { createRequire as createRequire2 } from "node:module";
+import path2 from "node:path";
+import { pathToFileURL as pathToFileURL2 } from "node:url";
+import jsQR from "jsqr";
+function canvasLib2() {
+  if (!canvasModule2) canvasModule2 = runtimeRequire2("@napi-rs/canvas");
+  return canvasModule2;
+}
+function pdfjsLib2() {
+  if (!pdfjsPromise2) {
+    const file = path2.join(process.cwd(), "node_modules", "pdfjs-dist", "legacy", "build", "pdf.mjs");
+    pdfjsPromise2 = import(
+      /* @vite-ignore */
+      pathToFileURL2(file).href
+    );
+  }
+  return pdfjsPromise2;
+}
+async function openPdfDocument(bytes) {
+  const pdfjs = await pdfjsLib2();
+  const loading = pdfjs.getDocument({
+    data: new Uint8Array(bytes),
+    isEvalSupported: false,
+    useSystemFonts: false,
+    disableFontFace: true,
+    verbosity: 0,
+    standardFontDataUrl: `${path2.join(process.cwd(), "node_modules", "pdfjs-dist", "standard_fonts")}${path2.sep}`
+  });
+  try {
+    const pdf = await loading.promise;
+    return { pdfjs, loading, pdf };
+  } catch {
+    await loading.destroy().catch(() => void 0);
+    throw new QrProcessingError("PDF tidak dapat dibaca (rusak atau terkunci).");
+  }
+}
+function detectFileKind(bytes) {
+  if (bytes.length >= 5 && bytes.subarray(0, 5).toString("latin1") === "%PDF-") return "pdf";
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "png";
+  if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpeg";
+  return null;
+}
+function computeIntegerUpscaleFactor(width, height, targetMin = MIN_HD_QR_DIMENSION, maxDim = MAX_HD_QR_DIMENSION) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 1;
+  const maxSide = Math.max(width, height);
+  if (maxSide >= targetMin) return 1;
+  const maxAllowed = Math.max(1, Math.floor(maxDim / maxSide));
+  return Math.max(1, Math.min(Math.ceil(targetMin / maxSide), maxAllowed));
+}
+function integerNearestUpscaleRgba(rgba, width, height, factor) {
+  if (factor <= 1) return { rgba, width, height };
+  const outW = width * factor;
+  const outH = height * factor;
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  for (let y = 0; y < height; y += 1) {
+    const srcRow = y * width * 4;
+    const dstRowStart = y * factor * outW * 4;
+    for (let x = 0; x < width; x += 1) {
+      const si = srcRow + x * 4;
+      const r = rgba[si];
+      const g = rgba[si + 1];
+      const b = rgba[si + 2];
+      const a = rgba[si + 3];
+      const dstColStart = dstRowStart + x * factor * 4;
+      for (let dx = 0; dx < factor; dx += 1) {
+        const di = dstColStart + dx * 4;
+        out[di] = r;
+        out[di + 1] = g;
+        out[di + 2] = b;
+        out[di + 3] = a;
+      }
+    }
+    const rowSlice = out.subarray(dstRowStart, dstRowStart + outW * 4);
+    for (let dy = 1; dy < factor; dy += 1) {
+      out.set(rowSlice, dstRowStart + dy * outW * 4);
+    }
+  }
+  return { rgba: out, width: outW, height: outH };
+}
+function invertRgba(rgba) {
+  const out = new Uint8ClampedArray(rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    out[i] = 255 - rgba[i];
+    out[i + 1] = 255 - rgba[i + 1];
+    out[i + 2] = 255 - rgba[i + 2];
+    out[i + 3] = rgba[i + 3];
+  }
+  return out;
+}
+function ensureMinimumQuietZone(rgba, width, height, version) {
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      if (rgba[i + 3] < 64) continue;
+      const luma = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+      if (luma < 128) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) return { rgba, width, height, padded: false };
+  const span = Math.max(maxX - minX + 1, maxY - minY + 1);
+  const modules = 17 + 4 * Math.max(1, Math.min(40, version));
+  const modulePx = span / modules;
+  const required = Math.min(Math.max(4, Math.ceil(modulePx * 4)), Math.ceil(Math.max(width, height) * 0.15), 64);
+  const padLeft = Math.max(0, required - minX);
+  const padRight = Math.max(0, required - (width - 1 - maxX));
+  const padTop = Math.max(0, required - minY);
+  const padBottom = Math.max(0, required - (height - 1 - maxY));
+  if (padLeft === 0 && padRight === 0 && padTop === 0 && padBottom === 0) {
+    return { rgba, width, height, padded: false };
+  }
+  const outW = width + padLeft + padRight;
+  const outH = height + padTop + padBottom;
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  out.fill(255);
+  for (let y = 0; y < height; y += 1) {
+    const srcStart = y * width * 4;
+    const dstStart = ((y + padTop) * outW + padLeft) * 4;
+    out.set(rgba.subarray(srcStart, srcStart + width * 4), dstStart);
+  }
+  return { rgba: out, width: outW, height: outH, padded: true };
+}
+function encodeRgbaPng(rgba, width, height) {
+  const canvas = canvasLib2().createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  const imgData = ctx.createImageData(width, height);
+  imgData.data.set(rgba);
+  ctx.putImageData(imgData, 0, 0);
+  return canvas.toBuffer("image/png");
+}
+function decodePixels(data, width, height, inversion, offset = { x: 0, y: 0 }, scale = 1) {
+  let result;
+  try {
+    result = jsQR(data, width, height, { inversionAttempts: inversion });
+  } catch {
+    return null;
+  }
+  if (!result) return null;
+  if (!result.binaryData || result.binaryData.length === 0) return null;
+  const l = result.location;
+  const corners = [l.topLeftCorner, l.topRightCorner, l.bottomRightCorner, l.bottomLeftCorner].map((p) => ({ x: p.x / scale + offset.x, y: p.y / scale + offset.y }));
+  return { data: result.data, bytes: Buffer.from(result.binaryData), corners, version: result.version };
+}
+function newWhiteCanvas(width, height) {
+  const canvas = canvasLib2().createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, width, height);
+  return { canvas, ctx };
+}
+function copyCanvas(source) {
+  const { canvas, ctx } = newWhiteCanvas(source.width, source.height);
+  ctx.drawImage(source, 0, 0);
+  return { canvas, ctx };
+}
+function decodeFull(canvas, factor, inversion) {
+  if (factor === 1) {
+    const ctx2 = canvas.getContext("2d");
+    return decodePixels(ctx2.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height, inversion);
+  }
+  const width = Math.max(32, Math.round(canvas.width * factor));
+  const height = Math.max(32, Math.round(canvas.height * factor));
+  const { ctx } = newWhiteCanvas(width, height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(canvas, 0, 0, width, height);
+  return decodePixels(ctx.getImageData(0, 0, width, height).data, width, height, inversion, { x: 0, y: 0 }, width / canvas.width);
+}
+function decodeTiles(canvas, grid, inversion) {
+  const ctx = canvas.getContext("2d");
+  const stepX = Math.ceil(canvas.width / grid);
+  const stepY = Math.ceil(canvas.height / grid);
+  const overlapX = Math.round(stepX * 0.25);
+  const overlapY = Math.round(stepY * 0.25);
+  for (let row = 0; row < grid; row += 1) {
+    for (let col = 0; col < grid; col += 1) {
+      const x = Math.max(0, col * stepX - overlapX);
+      const y = Math.max(0, row * stepY - overlapY);
+      const width = Math.min(canvas.width, (col + 1) * stepX + overlapX) - x;
+      const height = Math.min(canvas.height, (row + 1) * stepY + overlapY) - y;
+      if (width < 48 || height < 48) continue;
+      const found = decodePixels(ctx.getImageData(x, y, width, height).data, width, height, inversion, { x, y });
+      if (found) return found;
+    }
+  }
+  return null;
+}
+function decodeOtsu(canvas, inversion) {
+  if (canvas.width * canvas.height > 8e6) return null;
+  const ctx = canvas.getContext("2d");
+  const src = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  const total = canvas.width * canvas.height;
+  const hist = new Uint32Array(256);
+  const gray = new Uint8Array(total);
+  for (let i = 0, p = 0; p < total; i += 4, p += 1) {
+    const l = Math.round(0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2]);
+    gray[p] = l;
+    hist[l] += 1;
+  }
+  let sum = 0;
+  for (let t = 0; t < 256; t += 1) sum += t * hist[t];
+  let sumB = 0;
+  let wB = 0;
+  let maxVar = -1;
+  let threshold = 128;
+  for (let t = 0; t < 256; t += 1) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > maxVar) {
+      maxVar = between;
+      threshold = t;
+    }
+  }
+  const bin = new Uint8ClampedArray(src.length);
+  for (let i = 0, p = 0; p < total; i += 4, p += 1) {
+    const v = gray[p] <= threshold ? 0 : 255;
+    bin[i] = v;
+    bin[i + 1] = v;
+    bin[i + 2] = v;
+    bin[i + 3] = 255;
+  }
+  return decodePixels(bin, canvas.width, canvas.height, inversion);
+}
+function findOneQr(work, pageHasQr, deadline) {
+  const attempts = [
+    () => decodeFull(work, 1, "dontInvert"),
+    () => decodeFull(work, 0.5, "dontInvert"),
+    () => decodeTiles(work, 2, "dontInvert")
+  ];
+  if (!pageHasQr) {
+    if (work.width * work.height <= 25e5) {
+      attempts.push(() => decodeFull(work, 1.5, "dontInvert"));
+    }
+    attempts.push(
+      () => decodeFull(work, 0.35, "dontInvert"),
+      () => decodeOtsu(work, "dontInvert"),
+      () => decodeFull(work, 1, "attemptBoth"),
+      () => decodeFull(work, 0.5, "attemptBoth"),
+      () => decodeTiles(work, 2, "attemptBoth"),
+      () => decodeTiles(work, 3, "dontInvert")
+    );
+  }
+  for (const attempt of attempts) {
+    if (Date.now() >= deadline) break;
+    const found = attempt();
+    if (found) return found;
+  }
+  return null;
+}
+function boundsOf(corners, version, padModules, width, height) {
+  const xs = corners.map((p) => p.x);
+  const ys = corners.map((p) => p.y);
+  const side = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y);
+  const modules = 17 + 4 * Math.max(1, version);
+  const modulePx = side / modules;
+  const pad = Math.ceil(modulePx * padModules);
+  const x = Math.max(0, Math.floor(Math.min(...xs)) - pad);
+  const y = Math.max(0, Math.floor(Math.min(...ys)) - pad);
+  const x2 = Math.min(width, Math.ceil(Math.max(...xs)) + pad);
+  const y2 = Math.min(height, Math.ceil(Math.max(...ys)) + pad);
+  return { x, y, width: Math.max(1, x2 - x), height: Math.max(1, y2 - y) };
+}
+function cropPng(original, box, version) {
+  const source = original.getContext("2d").getImageData(box.x, box.y, box.width, box.height);
+  const touchesEdge = box.x === 0 || box.y === 0 || box.x + box.width >= original.width || box.y + box.height >= original.height;
+  if (touchesEdge) {
+    const padded = ensureMinimumQuietZone(source.data, box.width, box.height, version);
+    if (padded.padded) {
+      return { image: encodeRgbaPng(padded.rgba, padded.width, padded.height), width: padded.width, height: padded.height };
+    }
+  }
+  const target = canvasLib2().createCanvas(box.width, box.height);
+  target.getContext("2d").putImageData(source, 0, 0);
+  return { image: target.toBuffer("image/png"), width: box.width, height: box.height };
+}
+async function verifyCrop(png, expected) {
+  try {
+    const image = await canvasLib2().loadImage(png);
+    const { canvas, ctx } = newWhiteCanvas(image.width, image.height);
+    ctx.drawImage(image, 0, 0);
+    const first = image.width > 640 || image.height > 640 ? decodeFull(canvas, 0.5, "dontInvert") ?? decodeFull(canvas, 1, "dontInvert") : decodeFull(canvas, 1, "dontInvert") ?? decodeFull(canvas, 0.5, "dontInvert");
+    const found = first ?? decodeFull(canvas, 1, "attemptBoth") ?? decodeFull(canvas, 0.5, "attemptBoth");
+    return !!found && found.bytes.equals(expected);
+  } catch {
+    return false;
+  }
+}
+function pdfImageObjToRgba(obj) {
+  const width = obj.width ?? 0;
+  const height = obj.height ?? 0;
+  if (width <= 0 || height <= 0) return null;
+  if (obj.bitmap) {
+    const { ctx } = newWhiteCanvas(width, height);
+    ctx.drawImage(obj.bitmap, 0, 0);
+    return ctx.getImageData(0, 0, width, height).data;
+  }
+  const data = obj.data;
+  if (!data) return null;
+  if (obj.kind === 1) {
+    const stride = Math.ceil(width / 8);
+    if (data.length < stride * height) return null;
+    const out = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y += 1) {
+      const rowOff = y * stride;
+      for (let x = 0; x < width; x += 1) {
+        const bit = data[rowOff + (x >> 3)] >> 7 - (x & 7) & 1;
+        const v = bit ? 255 : 0;
+        const o = (y * width + x) * 4;
+        out[o] = v;
+        out[o + 1] = v;
+        out[o + 2] = v;
+        out[o + 3] = 255;
+      }
+    }
+    return out;
+  }
+  if (obj.kind === 2 && data.length >= width * height * 3) {
+    const out = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0, j = 0; i < width * height; i += 1, j += 3) {
+      const o = i * 4;
+      out[o] = data[j];
+      out[o + 1] = data[j + 1];
+      out[o + 2] = data[j + 2];
+      out[o + 3] = 255;
+    }
+    return out;
+  }
+  if (data.length === width * height * 4) {
+    const out = new Uint8ClampedArray(data.length);
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3] / 255;
+      const inv = 1 - a;
+      out[i] = Math.round(data[i] * a + 255 * inv);
+      out[i + 1] = Math.round(data[i + 1] * a + 255 * inv);
+      out[i + 2] = Math.round(data[i + 2] * a + 255 * inv);
+      out[i + 3] = 255;
+    }
+    return out;
+  }
+  if (data.length === width * height) {
+    const out = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < data.length; i += 1) {
+      const o = i * 4;
+      const v = data[i];
+      out[o] = v;
+      out[o + 1] = v;
+      out[o + 2] = v;
+      out[o + 3] = 255;
+    }
+    return out;
+  }
+  return null;
+}
+async function extractPdfPageNativeQrObjects(page, ops, alreadyRendered) {
+  const imageOps = new Set(
+    [ops?.paintImageXObject, ops?.paintImageMaskXObject, ops?.paintImageXObjectRepeat].filter(
+      (n2) => typeof n2 === "number"
+    )
+  );
+  if (!imageOps.size) return [];
+  const opList = await page.getOperatorList();
+  const names = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < opList.fnArray.length; i += 1) {
+    if (!imageOps.has(opList.fnArray[i])) continue;
+    const name = opList.argsArray[i]?.[0];
+    if (typeof name === "string" && name && !seen.has(name)) {
+      seen.add(name);
+      names.push(name);
+    }
+  }
+  if (!names.length) return [];
+  if (!alreadyRendered && names.some((name) => !page.objs.has(name))) {
+    const vp = page.getViewport({ scale: 0.25 });
+    const { canvas, ctx } = newWhiteCanvas(Math.max(1, Math.ceil(vp.width)), Math.max(1, Math.ceil(vp.height)));
+    await page.render({ canvasContext: ctx, canvas, viewport: vp }).promise;
+  }
+  const matches = [];
+  for (const name of names) {
+    if (!page.objs.has(name)) continue;
+    let obj;
+    try {
+      obj = page.objs.get(name);
+    } catch {
+      continue;
+    }
+    const width = obj?.width ?? 0;
+    const height = obj?.height ?? 0;
+    if (width < 21 || height < 21 || width > 1600 || height > 1600) continue;
+    let rgba = pdfImageObjToRgba(obj);
+    if (!rgba) continue;
+    let found = decodePixels(rgba, width, height, "dontInvert");
+    if (!found && Math.max(width, height) < 200) {
+      const up = integerNearestUpscaleRgba(rgba, width, height, 4);
+      found = decodePixels(up.rgba, up.width, up.height, "dontInvert");
+    }
+    if (!found) {
+      found = decodePixels(rgba, width, height, "attemptBoth");
+      if (!found && Math.max(width, height) < 200) {
+        const up = integerNearestUpscaleRgba(rgba, width, height, 4);
+        found = decodePixels(up.rgba, up.width, up.height, "attemptBoth");
+      }
+      if (found) {
+        rgba = invertRgba(rgba);
+      }
+    }
+    if (found) {
+      matches.push({ rgba, width, height, found });
+    }
+  }
+  return matches;
+}
+async function renderPdfRegionHighDpi(page, box, sourceRenderScale, targetMin) {
+  if (!Number.isFinite(sourceRenderScale) || sourceRenderScale <= 0) return null;
+  const maxBoxSide = Math.max(box.width, box.height);
+  if (maxBoxSide <= 0) return null;
+  const desiredRatio = Math.max(1, targetMin / maxBoxSide);
+  const maxScaleByCap = 20 / sourceRenderScale;
+  const maxScaleByDim = MAX_HD_QR_DIMENSION / maxBoxSide;
+  const ratio = Math.min(desiredRatio, maxScaleByCap, maxScaleByDim);
+  if (ratio <= 1.05) return null;
+  const hdScale = sourceRenderScale * ratio;
+  const destX = Math.floor(box.x * ratio);
+  const destY = Math.floor(box.y * ratio);
+  const destW = Math.min(MAX_HD_QR_DIMENSION, Math.max(1, Math.ceil(box.width * ratio)));
+  const destH = Math.min(MAX_HD_QR_DIMENSION, Math.max(1, Math.ceil(box.height * ratio)));
+  if (destW * destH > MAX_HD_QR_DIMENSION * MAX_HD_QR_DIMENSION) return null;
+  const viewport = page.getViewport({ scale: hdScale });
+  const { canvas, ctx } = newWhiteCanvas(destW, destH);
+  await page.render({
+    canvasContext: ctx,
+    canvas,
+    viewport,
+    transform: [1, 0, 0, 1, -destX, -destY]
+  }).promise;
+  return { png: canvas.toBuffer("image/png"), width: destW, height: destH };
+}
+async function buildHdQrPng(params) {
+  const targetMin = Math.max(256, Math.min(MAX_HD_QR_DIMENSION, params.targetMinDim ?? MIN_HD_QR_DIMENSION));
+  const storedImg = await canvasLib2().loadImage(params.storedPng);
+  const origW = storedImg.width;
+  const origH = storedImg.height;
+  const expected = params.expectedPayloadBytes;
+  const checkPayload = async (png) => {
+    if (!expected || expected.length === 0) return true;
+    return verifyCrop(png, expected);
+  };
+  if (params.sourcePdfBytes && detectFileKind(params.sourcePdfBytes) === "pdf" && params.sourcePage && Number.isInteger(params.sourcePage) && params.sourcePage >= 1) {
+    let loading = null;
+    try {
+      const opened = await openPdfDocument(params.sourcePdfBytes);
+      loading = opened.loading;
+      if (params.sourcePage <= opened.pdf.numPages) {
+        const page = await opened.pdf.getPage(params.sourcePage);
+        try {
+          if (expected && expected.length > 0) {
+            const nativeCandidates = await extractPdfPageNativeQrObjects(page, opened.pdfjs.OPS, false);
+            const matched = nativeCandidates.find((c) => c.found.bytes.equals(expected));
+            if (matched) {
+              const qz2 = ensureMinimumQuietZone(matched.rgba, matched.width, matched.height, matched.found.version);
+              const factor2 = computeIntegerUpscaleFactor(qz2.width, qz2.height, targetMin, MAX_HD_QR_DIMENSION);
+              const up = integerNearestUpscaleRgba(qz2.rgba, qz2.width, qz2.height, factor2);
+              const hdPng = encodeRgbaPng(up.rgba, up.width, up.height);
+              if (await checkPayload(hdPng)) {
+                return {
+                  image: hdPng,
+                  width: up.width,
+                  height: up.height,
+                  originalWidth: matched.width,
+                  originalHeight: matched.height,
+                  scaleFactor: factor2,
+                  source: "pdf-xobject-native",
+                  verified: true
+                };
+              }
+            }
+          }
+          if (Math.max(origW, origH) < targetMin && params.meta?.box && params.meta?.renderScale) {
+            const rendered = await renderPdfRegionHighDpi(page, params.meta.box, params.meta.renderScale, targetMin);
+            if (rendered && await checkPayload(rendered.png)) {
+              return {
+                image: rendered.png,
+                width: rendered.width,
+                height: rendered.height,
+                originalWidth: origW,
+                originalHeight: origH,
+                scaleFactor: Math.round(rendered.width / Math.max(1, origW) * 100) / 100,
+                source: "pdf-high-dpi",
+                verified: true
+              };
+            }
+          }
+        } finally {
+          page.cleanup();
+        }
+      }
+    } catch {
+    } finally {
+      if (loading) await loading.destroy().catch(() => void 0);
+    }
+  }
+  const { canvas, ctx } = newWhiteCanvas(origW, origH);
+  ctx.drawImage(storedImg, 0, 0);
+  const rawRgba = ctx.getImageData(0, 0, origW, origH).data;
+  const decoded = decodeFull(canvas, 1, "dontInvert") ?? decodeFull(canvas, 1, "attemptBoth");
+  const version = decoded?.version ?? 7;
+  const qz = ensureMinimumQuietZone(rawRgba, origW, origH, version);
+  const factor = computeIntegerUpscaleFactor(qz.width, qz.height, targetMin, MAX_HD_QR_DIMENSION);
+  if (factor > 1 || qz.padded) {
+    const up = integerNearestUpscaleRgba(qz.rgba, qz.width, qz.height, factor);
+    const hdPng = encodeRgbaPng(up.rgba, up.width, up.height);
+    if (await checkPayload(hdPng)) {
+      return {
+        image: hdPng,
+        width: up.width,
+        height: up.height,
+        originalWidth: origW,
+        originalHeight: origH,
+        scaleFactor: factor,
+        source: "integer-upscale",
+        verified: true
+      };
+    }
+  }
+  return {
+    image: params.storedPng,
+    width: origW,
+    height: origH,
+    originalWidth: origW,
+    originalHeight: origH,
+    scaleFactor: 1,
+    source: "original",
+    verified: !!decoded && (!expected || decoded.bytes.equals(expected))
+  };
+}
+async function scanCanvas(original, page, renderScale, maxQr, deadline, nativePdfQrs = []) {
+  const work = copyCanvas(original);
+  const results = [];
+  let index2 = 0;
+  while (index2 < maxQr && Date.now() < deadline) {
+    const found = findOneQr(work.canvas, index2 > 0, deadline);
+    if (!found) break;
+    index2 += 1;
+    let box = boundsOf(found.corners, found.version, 5, original.width, original.height);
+    let cropped = cropPng(original, box, found.version);
+    let verified = await verifyCrop(cropped.image, found.bytes);
+    for (const pad of [8, 12]) {
+      if (verified) break;
+      box = boundsOf(found.corners, found.version, pad, original.width, original.height);
+      cropped = cropPng(original, box, found.version);
+      verified = await verifyCrop(cropped.image, found.bytes);
+    }
+    if (nativePdfQrs.length > 0) {
+      const nativeMatch = nativePdfQrs.find((n2) => n2.found.bytes.equals(found.bytes));
+      if (nativeMatch) {
+        const qz = ensureMinimumQuietZone(nativeMatch.rgba, nativeMatch.width, nativeMatch.height, nativeMatch.found.version);
+        const nativePng = encodeRgbaPng(qz.rgba, qz.width, qz.height);
+        if (await verifyCrop(nativePng, found.bytes)) {
+          cropped = { image: nativePng, width: qz.width, height: qz.height };
+          verified = true;
+        }
+      }
+    }
+    results.push({
+      page,
+      index: index2,
+      status: "DECODED",
+      payload: found.data,
+      payloadBytes: found.bytes,
+      image: cropped.image,
+      imageWidth: cropped.width,
+      imageHeight: cropped.height,
+      box,
+      pageWidth: original.width,
+      pageHeight: original.height,
+      renderScale,
+      verified,
+      version: found.version
+    });
+    const mask = boundsOf(found.corners, found.version, 6, work.canvas.width, work.canvas.height);
+    work.ctx.fillStyle = "#ffffff";
+    work.ctx.fillRect(mask.x, mask.y, mask.width, mask.height);
+  }
+  if (!results.length) results.push({ page, index: 0, status: "QR_NOT_FOUND", pageWidth: original.width, pageHeight: original.height, renderScale });
+  return results;
+}
+async function scanFileForQr(bytes, declaredMime, options = {}) {
+  const started = Date.now();
+  const deadline = started + (options.deadlineMs ?? DEFAULT_DEADLINE_MS2);
+  const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES2;
+  const maxQr = options.maxQrPerPage ?? DEFAULT_MAX_QR_PER_PAGE;
+  const kind = detectFileKind(bytes);
+  if (!kind) throw new QrProcessingError("Isi file bukan PDF, JPG, atau PNG yang valid.");
+  const declaredKind = declaredMime === "application/pdf" ? "pdf" : declaredMime === "image/png" ? "png" : declaredMime === "image/jpeg" ? "jpeg" : null;
+  if (declaredKind !== kind) throw new QrProcessingError("Isi file tidak sesuai dengan tipe yang dideklarasikan.");
+  if (kind !== "pdf") {
+    let image;
+    try {
+      image = await canvasLib2().loadImage(bytes);
+    } catch {
+      throw new QrProcessingError("Gambar tidak dapat dibaca atau rusak.");
+    }
+    if (!image.width || !image.height) throw new QrProcessingError("Gambar tidak valid.");
+    if (image.width * image.height > MAX_IMAGE_PIXELS2) throw new QrProcessingError("Resolusi gambar terlalu besar (maks 40 megapiksel).");
+    const { canvas, ctx } = newWhiteCanvas(image.width, image.height);
+    ctx.drawImage(image, 0, 0);
+    const findings = await scanCanvas(canvas, 1, 1, maxQr, deadline);
+    return { kind: "image", pagesTotal: 1, pagesProcessed: 1, truncated: false, findings, durationMs: Date.now() - started };
+  }
+  const { pdfjs, loading, pdf } = await openPdfDocument(bytes);
+  try {
+    const pagesTotal = pdf.numPages;
+    const limit = Math.min(pagesTotal, maxPages);
+    const findings = [];
+    let processed = 0;
+    for (let pageNumber = 1; pageNumber <= limit; pageNumber += 1) {
+      if (Date.now() >= deadline) break;
+      const page = await pdf.getPage(pageNumber);
+      const base = page.getViewport({ scale: 1 });
+      const scale = Math.min(4, Math.max(1.5, PDF_TARGET_LONG_SIDE / Math.max(base.width, base.height)));
+      const viewport = page.getViewport({ scale });
+      const width = Math.ceil(viewport.width);
+      const height = Math.ceil(viewport.height);
+      if (width * height > MAX_IMAGE_PIXELS2) throw new QrProcessingError("Ukuran halaman PDF terlalu besar.");
+      const { canvas, ctx } = newWhiteCanvas(width, height);
+      await page.render({ canvasContext: ctx, canvas, viewport }).promise;
+      let nativePdfQrs = [];
+      try {
+        nativePdfQrs = await extractPdfPageNativeQrObjects(page, pdfjs.OPS, true);
+      } catch {
+        nativePdfQrs = [];
+      }
+      page.cleanup();
+      findings.push(...await scanCanvas(canvas, pageNumber, Math.round(scale * 1e3) / 1e3, maxQr, deadline, nativePdfQrs));
+      processed += 1;
+    }
+    return { kind: "pdf", pagesTotal, pagesProcessed: processed, truncated: processed < pagesTotal, findings, durationMs: Date.now() - started };
+  } catch (error) {
+    if (error instanceof QrProcessingError) throw error;
+    throw new QrProcessingError("PDF gagal diproses. Pastikan file tidak rusak.");
+  } finally {
+    await loading.destroy().catch(() => void 0);
+  }
+}
+var QrProcessingError, MIN_HD_QR_DIMENSION, MAX_HD_QR_DIMENSION, MAX_IMAGE_PIXELS2, PDF_TARGET_LONG_SIDE, DEFAULT_MAX_PAGES2, DEFAULT_DEADLINE_MS2, DEFAULT_MAX_QR_PER_PAGE, runtimeRequire2, canvasModule2, pdfjsPromise2, sha256;
+var init_hhr_qr_engine = __esm({
+  "src/lib/hhr-qr-engine.ts"() {
+    QrProcessingError = class extends Error {
+    };
+    MIN_HD_QR_DIMENSION = 1024;
+    MAX_HD_QR_DIMENSION = 2048;
+    MAX_IMAGE_PIXELS2 = 4e7;
+    PDF_TARGET_LONG_SIDE = 2800;
+    DEFAULT_MAX_PAGES2 = 20;
+    DEFAULT_DEADLINE_MS2 = 6e4;
+    DEFAULT_MAX_QR_PER_PAGE = 8;
+    runtimeRequire2 = createRequire2(path2.join(process.cwd(), "package.json"));
+    canvasModule2 = null;
+    pdfjsPromise2 = null;
+    sha256 = (bytes) => createHash2("sha256").update(bytes).digest("hex");
+  }
+});
+
+// src/lib/admin-settings.ts
+function clampNum(raw, min, max, fallback, roundInt = false) {
+  const n2 = Number(raw);
+  if (!Number.isFinite(n2)) return fallback;
+  const bounded = Math.min(max, Math.max(min, n2));
+  return roundInt ? Math.round(bounded) : Math.round(bounded * 100) / 100;
+}
+function cleanPrefix(raw, fallback) {
+  const s = String(raw ?? fallback).trim().toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 12);
+  return s || fallback;
+}
+function isValidTimeHHmm(raw) {
+  return typeof raw === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw.trim());
+}
+function validateAndNormalizeFinance(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "Finance settings must be a valid object." };
+  }
+  const b = raw;
+  const allowedCurrencies = ["IDR", "SAR", "USD"];
+  const rawCurrencies = Array.isArray(b.enabledCurrencies) ? b.enabledCurrencies : DEFAULT_FINANCE_SETTINGS.enabledCurrencies;
+  const currencies = Array.from(
+    new Set(
+      rawCurrencies.map((c) => String(c).trim().toUpperCase()).filter((c) => allowedCurrencies.includes(c))
+    )
+  );
+  if (!currencies.includes("IDR")) currencies.unshift("IDR");
+  const month = Number(b.fiscalYearStartMonth ?? DEFAULT_FINANCE_SETTINGS.fiscalYearStartMonth);
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    return { error: "Fiscal year start month must be an integer between 1 and 12." };
+  }
+  const tax = Number(b.defaultTaxRatePct ?? DEFAULT_FINANCE_SETTINGS.defaultTaxRatePct);
+  if (!Number.isFinite(tax) || tax < 0 || tax > 100) {
+    return { error: "Default tax rate must be between 0% and 100%." };
+  }
+  const approvalThreshold = Number(b.autoRequireApprovalAboveIdr ?? DEFAULT_FINANCE_SETTINGS.autoRequireApprovalAboveIdr);
+  if (!Number.isFinite(approvalThreshold) || approvalThreshold < 0) {
+    return { error: "Approval threshold (IDR) must be a non-negative number." };
+  }
+  return {
+    value: {
+      baseCurrency: "IDR",
+      enabledCurrencies: currencies,
+      fiscalYearStartMonth: month,
+      defaultTaxRatePct: Math.round(tax * 100) / 100,
+      defaultClientPaymentTermsDays: clampNum(b.defaultClientPaymentTermsDays, 0, 365, 14, true),
+      defaultVendorPaymentTermsDays: clampNum(b.defaultVendorPaymentTermsDays, 0, 365, 14, true),
+      fxVarianceWarningPct: clampNum(b.fxVarianceWarningPct, 0, 50, 5, false),
+      enforceDoubleEntryLock: b.enforceDoubleEntryLock !== false,
+      autoRequireApprovalAboveIdr: Math.round(approvalThreshold),
+      defaultBankName: String(b.defaultBankName ?? DEFAULT_FINANCE_SETTINGS.defaultBankName).trim().slice(0, 120) || "Bank Mandiri"
+    }
+  };
+}
+function validateAndNormalizeTransactions(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "Transaction settings must be a valid object." };
+  }
+  const b = raw;
+  const feePolicy = String(b.defaultVendorFeeBearer ?? DEFAULT_TRANSACTION_SETTINGS.defaultVendorFeeBearer).toUpperCase();
+  if (!["COMPANY", "VENDOR", "CLIENT_AUTHORIZED"].includes(feePolicy)) {
+    return { error: "Invalid defaultVendorFeeBearer policy." };
+  }
+  const status = String(b.defaultBookingStatus ?? DEFAULT_TRANSACTION_SETTINGS.defaultBookingStatus).trim().slice(0, 32);
+  if (!["Draft", "Confirmed", "Pending"].includes(status)) {
+    return { error: "defaultBookingStatus must be Draft, Pending, or Confirmed." };
+  }
+  return {
+    value: {
+      bookingPrefix: cleanPrefix(b.bookingPrefix, "BK"),
+      invoicePrefix: cleanPrefix(b.invoicePrefix, "INV"),
+      receiptPrefix: cleanPrefix(b.receiptPrefix, "RCP"),
+      voucherPrefix: cleanPrefix(b.voucherPrefix, "VCH"),
+      journalPrefix: cleanPrefix(b.journalPrefix, "JRN"),
+      defaultBookingStatus: status,
+      allowPartialPayments: b.allowPartialPayments !== false,
+      requireRefundOriginalRef: b.requireRefundOriginalRef !== false,
+      preventDuplicatePaymentAllocation: b.preventDuplicatePaymentAllocation !== false,
+      requireApprovalForRefunds: b.requireApprovalForRefunds !== false,
+      requireApprovalForVendorSettlements: b.requireApprovalForVendorSettlements !== false,
+      requireApprovalForManualJournals: b.requireApprovalForManualJournals !== false,
+      defaultVendorFeeBearer: feePolicy
+    }
+  };
+}
+function validateAndNormalizeDisplay(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "Display settings must be a valid object." };
+  }
+  const b = raw;
+  const language = String(b.language ?? DEFAULT_DISPLAY_SETTINGS.language).toLowerCase();
+  if (language !== "id" && language !== "en") return { error: "Language must be 'id' or 'en'." };
+  const dateFormat = String(b.dateFormat ?? DEFAULT_DISPLAY_SETTINGS.dateFormat);
+  if (!["DD/MM/YYYY", "YYYY-MM-DD", "DD MMM YYYY"].includes(dateFormat)) {
+    return { error: "Unsupported date format." };
+  }
+  const numberLocale = String(b.numberLocale ?? DEFAULT_DISPLAY_SETTINGS.numberLocale);
+  if (numberLocale !== "id-ID" && numberLocale !== "en-US") {
+    return { error: "Unsupported number locale." };
+  }
+  const timezone = String(b.timezone ?? DEFAULT_DISPLAY_SETTINGS.timezone);
+  if (!["Asia/Jakarta", "Asia/Makassar", "Asia/Jayapura", "Asia/Riyadh", "UTC"].includes(timezone)) {
+    return { error: "Unsupported timezone." };
+  }
+  const dashboardMode = String(b.defaultDashboardMode ?? DEFAULT_DISPLAY_SETTINGS.defaultDashboardMode).toLowerCase();
+  if (dashboardMode !== "analytics" && dashboardMode !== "classic") {
+    return { error: "defaultDashboardMode must be 'analytics' or 'classic'." };
+  }
+  return {
+    value: {
+      language,
+      dateFormat,
+      numberLocale,
+      timezone,
+      defaultDashboardMode: dashboardMode,
+      compactTables: Boolean(b.compactTables),
+      sidebarCollapsedByDefault: Boolean(b.sidebarCollapsedByDefault),
+      showCurrencyDecimals: Boolean(b.showCurrencyDecimals)
+    }
+  };
+}
+function validateAndNormalizeNotifications(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "Notification settings must be a valid object." };
+  }
+  const b = raw;
+  const tone = String(b.whatsappDefaultTone ?? DEFAULT_NOTIFICATION_SETTINGS.whatsappDefaultTone).toLowerCase();
+  if (!["formal", "friendly", "urgent"].includes(tone)) {
+    return { error: "WhatsApp default tone must be formal, friendly, or urgent." };
+  }
+  const qStart = String(b.quietHoursStart ?? DEFAULT_NOTIFICATION_SETTINGS.quietHoursStart).trim();
+  const qEnd = String(b.quietHoursEnd ?? DEFAULT_NOTIFICATION_SETTINGS.quietHoursEnd).trim();
+  if (!isValidTimeHHmm(qStart) || !isValidTimeHHmm(qEnd)) {
+    return { error: "Quiet hours must follow HH:mm (24-hour) format." };
+  }
+  return {
+    value: {
+      emailDigestEnabled: Boolean(b.emailDigestEnabled),
+      notifyPendingApprovals: b.notifyPendingApprovals !== false,
+      notifyOverdueReceivables: b.notifyOverdueReceivables !== false,
+      notifyDocumentExpiryDays: clampNum(b.notifyDocumentExpiryDays, 7, 180, 30, true),
+      notifyLowOcrConfidencePct: clampNum(b.notifyLowOcrConfidencePct, 40, 95, 75, true),
+      whatsappDefaultTone: tone,
+      quietHoursEnabled: Boolean(b.quietHoursEnabled),
+      quietHoursStart: qStart,
+      quietHoursEnd: qEnd
+    }
+  };
+}
+function validateAndNormalizeSecurity(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "Security settings must be a valid object." };
+  }
+  const b = raw;
+  const idle = Number(b.sessionIdleTimeoutMinutes ?? DEFAULT_SECURITY_SETTINGS.sessionIdleTimeoutMinutes);
+  if (!Number.isFinite(idle) || idle < 15 || idle > 1440) {
+    return { error: "Session idle timeout must be between 15 and 1440 minutes." };
+  }
+  const maxMb = Number(b.maxUploadSizeMb ?? DEFAULT_SECURITY_SETTINGS.maxUploadSizeMb);
+  if (!Number.isFinite(maxMb) || maxMb < 1 || maxMb > 20) {
+    return { error: "Max upload size must be between 1 and 20 MB." };
+  }
+  const retention = Number(b.auditRetentionDays ?? DEFAULT_SECURITY_SETTINGS.auditRetentionDays);
+  if (!Number.isFinite(retention) || retention < 90 || retention > 3650) {
+    return { error: "Audit retention must be between 90 and 3650 days." };
+  }
+  return {
+    value: {
+      sessionIdleTimeoutMinutes: Math.round(idle),
+      // Non-disableable security invariants
+      requireVerifiedEmail: true,
+      enforceViewerReadOnly: true,
+      enforceMagicByteUploadCheck: true,
+      maxUploadSizeMb: Math.round(maxMb),
+      requireRejectionNote: b.requireRejectionNote !== false,
+      auditRetentionDays: Math.round(retention),
+      allowReadOnlyAiAssistant: b.allowReadOnlyAiAssistant !== false
+    }
+  };
+}
+function validateAndNormalizeSystem(raw, envLabel = "production") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "System settings must be a valid object." };
+  }
+  const b = raw;
+  const delimiter = String(b.csvDelimiter ?? DEFAULT_SYSTEM_SETTINGS.csvDelimiter);
+  if (delimiter !== "," && delimiter !== ";") {
+    return { error: "CSV delimiter must be ',' or ';'." };
+  }
+  return {
+    value: {
+      environmentLabel: envLabel,
+      maintenanceNotice: String(b.maintenanceNotice ?? "").trim().slice(0, 280),
+      autoOfflineSnapshot: b.autoOfflineSnapshot !== false,
+      csvDelimiter: delimiter,
+      backupReminderDays: clampNum(b.backupReminderDays, 1, 90, 14, true),
+      preserveDocumentTemplates: true
+    }
+  };
+}
+function validateAndNormalizeAccessMatrix(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "Access matrix must be a valid object." };
+  }
+  const input = raw;
+  const permKeys = [
+    "dashboard",
+    "crmRead",
+    "crmWrite",
+    "operationsRead",
+    "operationsWrite",
+    "financeRead",
+    "financeWrite",
+    "approvalsDecide",
+    "reportsExport",
+    "settingsManage",
+    "usersManage"
+  ];
+  const sanitizeRole = (role) => {
+    const base = { ...DEFAULT_ACCESS_MATRIX[role] };
+    const provided = input[role];
+    if (provided && typeof provided === "object") {
+      for (const k of permKeys) {
+        if (typeof provided[k] === "boolean") {
+          base[k] = provided[k];
+        }
+      }
+    }
+    if (role === "admin") {
+      for (const k of permKeys) base[k] = true;
+    }
+    if (role === "viewer") {
+      base.crmWrite = false;
+      base.operationsWrite = false;
+      base.financeWrite = false;
+      base.approvalsDecide = false;
+      base.settingsManage = false;
+      base.usersManage = false;
+    }
+    if (role === "staff") {
+      base.settingsManage = false;
+      base.usersManage = false;
+      base.approvalsDecide = false;
+    }
+    return base;
+  };
+  return {
+    value: {
+      admin: sanitizeRole("admin"),
+      finance: sanitizeRole("finance"),
+      staff: sanitizeRole("staff"),
+      viewer: sanitizeRole("viewer")
+    }
+  };
+}
+function validateAndNormalizeEntitlements(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "Entitlements payload must be a valid object." };
+  }
+  const b = raw;
+  const tier = String(b.planTier ?? DEFAULT_FEATURE_ENTITLEMENTS.planTier).trim().toUpperCase();
+  if (!["STANDARD", "PROFESSIONAL", "ENTERPRISE"].includes(tier)) {
+    return { error: "planTier must be STANDARD, PROFESSIONAL, or ENTERPRISE." };
+  }
+  const rawFeatures = b.features && typeof b.features === "object" ? b.features : {};
+  const features = { ...DEFAULT_FEATURE_ENTITLEMENTS.features };
+  for (const item of FEATURE_CATALOG) {
+    const val = rawFeatures[item.key];
+    if (typeof val === "boolean") {
+      features[item.key] = val;
+    }
+  }
+  return {
+    value: {
+      planTier: tier,
+      billingMode: "INTERNAL_MANAGED",
+      externalBillingConnected: false,
+      updatedReason: String(b.updatedReason ?? "").trim().slice(0, 240) || "Updated by administrator.",
+      features
+    }
+  };
+}
+function validateSettingsSection(section, raw, envLabel = "production") {
+  switch (section) {
+    case "finance":
+      return validateAndNormalizeFinance(raw);
+    case "transactions":
+      return validateAndNormalizeTransactions(raw);
+    case "display":
+      return validateAndNormalizeDisplay(raw);
+    case "notifications":
+      return validateAndNormalizeNotifications(raw);
+    case "security":
+      return validateAndNormalizeSecurity(raw);
+    case "system":
+      return validateAndNormalizeSystem(raw, envLabel);
+  }
+}
+function isFeatureEntitled(entitlements, key) {
+  if (!entitlements || !entitlements.features) return true;
+  if (entitlements.features[key] === void 0) return true;
+  return entitlements.features[key] === true;
+}
+function diffSettingsObjects(before, after) {
+  const keys = Array.from(/* @__PURE__ */ new Set([...Object.keys(before || {}), ...Object.keys(after || {})]));
+  const changes = [];
+  for (const k of keys) {
+    const bVal = before?.[k];
+    const aVal = after?.[k];
+    if (JSON.stringify(bVal) !== JSON.stringify(aVal)) {
+      const redactIfHuge = (v) => typeof v === "string" && v.length > 200 ? `[string:${v.length}chars]` : v;
+      changes.push({ field: k, before: redactIfHuge(bVal), after: redactIfHuge(aVal) });
+    }
+  }
+  return changes;
+}
+var FEATURE_CATALOG, DEFAULT_FINANCE_SETTINGS, DEFAULT_TRANSACTION_SETTINGS, DEFAULT_DISPLAY_SETTINGS, DEFAULT_NOTIFICATION_SETTINGS, DEFAULT_SECURITY_SETTINGS, DEFAULT_SYSTEM_SETTINGS, DEFAULT_ACCESS_MATRIX, DEFAULT_FEATURE_ENTITLEMENTS, APP_SETTINGS_KEY_MAP, ACCESS_MATRIX_KEY, ENTITLEMENTS_KEY;
+var init_admin_settings = __esm({
+  "src/lib/admin-settings.ts"() {
+    FEATURE_CATALOG = [
+      {
+        key: "managementAnalytics",
+        label: "Management Reports & Analytics",
+        description: "Executive profitability, aging, FX, and remittance analytics dashboards and exports.",
+        category: "Finance"
+      },
+      {
+        key: "approvalsWorkflow",
+        label: "Centralized Approval Workflows",
+        description: "Six role-based approval queues with immutable audit trail for financial and master changes.",
+        category: "Governance"
+      },
+      {
+        key: "aiOcrIntake",
+        label: "OCR & QR Intake Desk",
+        description: "Tesseract/PDF text-layer OCR, QR decoding, classification, duplicate checks, and human review.",
+        category: "AI & OCR"
+      },
+      {
+        key: "aiFinanceAssistant",
+        label: "Finance Analysis Assistant (Read-Only)",
+        description: "Server-side Gemini read-only Q&A grounded on live PostgreSQL & GL snapshots.",
+        category: "AI & OCR"
+      },
+      {
+        key: "umrahOperations",
+        label: "Umrah Operations Suite",
+        description: "Groups, jamaah manifest, room planner, bus capacity, airport/hotel desk, and shirkas.",
+        category: "Operations"
+      },
+      {
+        key: "ziaratTravelDocs",
+        label: "Ziarat, Visa & Travel Documents",
+        description: "Ziarat catalog, visa applications, versioned documents, expiry alerts, and PDF vouchers.",
+        category: "Operations"
+      },
+      {
+        key: "multiCurrencyFx",
+        label: "Multi-Currency & FX Revaluation",
+        description: "Independent IDR, SAR, and USD contract/actual FX rates with realized/unrealized revaluation.",
+        category: "Finance"
+      },
+      {
+        key: "bankReconciliation",
+        label: "Bank Reconciliation & Statements",
+        description: "Bank statement import, auto-matching, fee booking, and finalization workflows.",
+        category: "Finance"
+      }
+    ];
+    DEFAULT_FINANCE_SETTINGS = {
+      baseCurrency: "IDR",
+      enabledCurrencies: ["IDR", "SAR", "USD"],
+      fiscalYearStartMonth: 1,
+      defaultTaxRatePct: 0,
+      defaultClientPaymentTermsDays: 14,
+      defaultVendorPaymentTermsDays: 14,
+      fxVarianceWarningPct: 5,
+      enforceDoubleEntryLock: true,
+      autoRequireApprovalAboveIdr: 25e6,
+      defaultBankName: "Bank Mandiri"
+    };
+    DEFAULT_TRANSACTION_SETTINGS = {
+      bookingPrefix: "BK",
+      invoicePrefix: "INV",
+      receiptPrefix: "RCP",
+      voucherPrefix: "VCH",
+      journalPrefix: "JRN",
+      defaultBookingStatus: "Confirmed",
+      allowPartialPayments: true,
+      requireRefundOriginalRef: true,
+      preventDuplicatePaymentAllocation: true,
+      requireApprovalForRefunds: true,
+      requireApprovalForVendorSettlements: true,
+      requireApprovalForManualJournals: true,
+      defaultVendorFeeBearer: "COMPANY"
+    };
+    DEFAULT_DISPLAY_SETTINGS = {
+      language: "id",
+      dateFormat: "DD/MM/YYYY",
+      numberLocale: "id-ID",
+      timezone: "Asia/Jakarta",
+      defaultDashboardMode: "analytics",
+      compactTables: false,
+      sidebarCollapsedByDefault: false,
+      showCurrencyDecimals: false
+    };
+    DEFAULT_NOTIFICATION_SETTINGS = {
+      emailDigestEnabled: false,
+      notifyPendingApprovals: true,
+      notifyOverdueReceivables: true,
+      notifyDocumentExpiryDays: 30,
+      notifyLowOcrConfidencePct: 75,
+      whatsappDefaultTone: "formal",
+      quietHoursEnabled: false,
+      quietHoursStart: "21:00",
+      quietHoursEnd: "07:00"
+    };
+    DEFAULT_SECURITY_SETTINGS = {
+      sessionIdleTimeoutMinutes: 120,
+      requireVerifiedEmail: true,
+      enforceViewerReadOnly: true,
+      enforceMagicByteUploadCheck: true,
+      maxUploadSizeMb: 8,
+      requireRejectionNote: true,
+      auditRetentionDays: 365,
+      allowReadOnlyAiAssistant: true
+    };
+    DEFAULT_SYSTEM_SETTINGS = {
+      environmentLabel: "production",
+      maintenanceNotice: "",
+      autoOfflineSnapshot: true,
+      csvDelimiter: ",",
+      backupReminderDays: 14,
+      preserveDocumentTemplates: true
+    };
+    DEFAULT_ACCESS_MATRIX = {
+      admin: {
+        dashboard: true,
+        crmRead: true,
+        crmWrite: true,
+        operationsRead: true,
+        operationsWrite: true,
+        financeRead: true,
+        financeWrite: true,
+        approvalsDecide: true,
+        reportsExport: true,
+        settingsManage: true,
+        usersManage: true
+      },
+      finance: {
+        dashboard: true,
+        crmRead: true,
+        crmWrite: true,
+        operationsRead: true,
+        operationsWrite: false,
+        financeRead: true,
+        financeWrite: true,
+        approvalsDecide: true,
+        reportsExport: true,
+        settingsManage: false,
+        usersManage: false
+      },
+      staff: {
+        dashboard: true,
+        crmRead: true,
+        crmWrite: true,
+        operationsRead: true,
+        operationsWrite: true,
+        financeRead: false,
+        financeWrite: false,
+        approvalsDecide: false,
+        reportsExport: false,
+        settingsManage: false,
+        usersManage: false
+      },
+      viewer: {
+        dashboard: true,
+        crmRead: true,
+        crmWrite: false,
+        operationsRead: true,
+        operationsWrite: false,
+        financeRead: false,
+        financeWrite: false,
+        approvalsDecide: false,
+        reportsExport: true,
+        settingsManage: false,
+        usersManage: false
+      }
+    };
+    DEFAULT_FEATURE_ENTITLEMENTS = {
+      planTier: "ENTERPRISE",
+      billingMode: "INTERNAL_MANAGED",
+      externalBillingConnected: false,
+      updatedReason: "Default internal configuration (all existing modules enabled).",
+      features: {
+        managementAnalytics: true,
+        approvalsWorkflow: true,
+        aiOcrIntake: true,
+        aiFinanceAssistant: true,
+        umrahOperations: true,
+        ziaratTravelDocs: true,
+        multiCurrencyFx: true,
+        bankReconciliation: true
+      }
+    };
+    APP_SETTINGS_KEY_MAP = {
+      finance: "settings.finance",
+      transactions: "settings.transactions",
+      display: "settings.display",
+      notifications: "settings.notifications",
+      security: "settings.security",
+      system: "settings.system"
+    };
+    ACCESS_MATRIX_KEY = "settings.accessMatrix";
+    ENTITLEMENTS_KEY = "settings.entitlements";
+  }
+});
+
+// src/server/admin-settings-routes.ts
+import { Router as Router6 } from "express";
+import { and as and5, asc as asc10, desc as desc10, eq as eq9, inArray as inArray6 } from "drizzle-orm";
+function safeJsonParse(raw, fallback) {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+async function loadExtendedAdminSettings() {
+  const keys = [
+    ...Object.values(APP_SETTINGS_KEY_MAP),
+    ACCESS_MATRIX_KEY,
+    ENTITLEMENTS_KEY
+  ];
+  const rows = await db.select({ key: appSettings.key, value: appSettings.value }).from(appSettings).where(inArray6(appSettings.key, keys));
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const fin = validateAndNormalizeFinance(
+    safeJsonParse(map.get(APP_SETTINGS_KEY_MAP.finance), DEFAULT_FINANCE_SETTINGS)
+  ).value ?? DEFAULT_FINANCE_SETTINGS;
+  const tx = validateAndNormalizeTransactions(
+    safeJsonParse(map.get(APP_SETTINGS_KEY_MAP.transactions), DEFAULT_TRANSACTION_SETTINGS)
+  ).value ?? DEFAULT_TRANSACTION_SETTINGS;
+  const disp = validateAndNormalizeDisplay(
+    safeJsonParse(map.get(APP_SETTINGS_KEY_MAP.display), DEFAULT_DISPLAY_SETTINGS)
+  ).value ?? DEFAULT_DISPLAY_SETTINGS;
+  const notif = validateAndNormalizeNotifications(
+    safeJsonParse(map.get(APP_SETTINGS_KEY_MAP.notifications), DEFAULT_NOTIFICATION_SETTINGS)
+  ).value ?? DEFAULT_NOTIFICATION_SETTINGS;
+  const sec = validateAndNormalizeSecurity(
+    safeJsonParse(map.get(APP_SETTINGS_KEY_MAP.security), DEFAULT_SECURITY_SETTINGS)
+  ).value ?? DEFAULT_SECURITY_SETTINGS;
+  const sys = validateAndNormalizeSystem(
+    safeJsonParse(map.get(APP_SETTINGS_KEY_MAP.system), DEFAULT_SYSTEM_SETTINGS),
+    ENV_LABEL
+  ).value ?? { ...DEFAULT_SYSTEM_SETTINGS, environmentLabel: ENV_LABEL };
+  const accessMatrix = validateAndNormalizeAccessMatrix(
+    safeJsonParse(map.get(ACCESS_MATRIX_KEY), DEFAULT_ACCESS_MATRIX)
+  ).value ?? DEFAULT_ACCESS_MATRIX;
+  const entitlements = validateAndNormalizeEntitlements(
+    safeJsonParse(map.get(ENTITLEMENTS_KEY), DEFAULT_FEATURE_ENTITLEMENTS)
+  ).value ?? DEFAULT_FEATURE_ENTITLEMENTS;
+  return {
+    finance: fin,
+    transactions: tx,
+    display: disp,
+    notifications: notif,
+    security: sec,
+    system: sys,
+    accessMatrix,
+    entitlements
+  };
+}
+function requireFeatureEntitlement(featureKey) {
+  return async (req, res, next) => {
+    try {
+      const bundle = await loadExtendedAdminSettings();
+      if (!isFeatureEntitled(bundle.entitlements, featureKey)) {
+        const actor = getVerifiedActor(req);
+        logSecurityEvent({
+          level: "warn",
+          event: "feature_entitlement_blocked",
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 403,
+          detail: { featureKey, planTier: bundle.entitlements.planTier }
+        });
+        return res.status(403).json({
+          error: `Feature "${featureKey}" is currently locked by workspace entitlements. Existing business records remain readable.`,
+          code: "FEATURE_LOCKED",
+          featureKey
+        });
+      }
+      if (featureKey === "aiFinanceAssistant" && !bundle.security.allowReadOnlyAiAssistant) {
+        return res.status(403).json({
+          error: "Read-only AI Finance Assistant is disabled by Security Settings.",
+          code: "SECURITY_POLICY_DISABLED"
+        });
+      }
+      return next();
+    } catch (err) {
+      console.error("Feature entitlement check error:", err);
+      return res.status(500).json({ error: "Unable to verify feature entitlement." });
+    }
+  };
+}
+var adminSettingsRouter, ENV_LABEL, ALLOWED_SECTIONS;
+var init_admin_settings_routes = __esm({
+  "src/server/admin-settings-routes.ts"() {
+    init_db();
+    init_schema();
+    init_users();
+    init_admin_settings();
+    init_auth();
+    init_security_log();
+    adminSettingsRouter = Router6();
+    ENV_LABEL = String(process.env.NODE_ENV || "development").toLowerCase();
+    adminSettingsRouter.get("/", async (_req, res) => {
+      try {
+        const bundle = await loadExtendedAdminSettings();
+        return res.json({
+          settings: bundle,
+          featureCatalog: FEATURE_CATALOG
+        });
+      } catch (err) {
+        console.error("Load admin settings error:", err);
+        return res.status(500).json({ error: "Unable to load extended settings." });
+      }
+    });
+    ALLOWED_SECTIONS = /* @__PURE__ */ new Set([
+      "finance",
+      "transactions",
+      "display",
+      "notifications",
+      "security",
+      "system"
+    ]);
+    adminSettingsRouter.patch("/:section", async (req, res) => {
+      try {
+        const section = String(req.params.section || "").trim().toLowerCase();
+        if (!ALLOWED_SECTIONS.has(section)) {
+          return res.status(400).json({ error: `Unknown settings section "${section}".` });
+        }
+        const actor = getVerifiedActor(req);
+        const isAdminOnly = section === "security" || section === "system";
+        if (isAdminOnly && actor.role !== "admin") {
+          return res.status(403).json({
+            error: `Forbidden: Only admin users may update ${section} settings.`
+          });
+        }
+        if (!isAdminOnly && actor.role !== "admin" && actor.role !== "finance") {
+          return res.status(403).json({
+            error: `Forbidden: Role "${actor.role}" cannot modify workspace settings.`
+          });
+        }
+        const validated = validateSettingsSection(section, req.body, ENV_LABEL);
+        if (validated.error || !validated.value) {
+          return res.status(400).json({ error: validated.error || "Invalid settings payload." });
+        }
+        const storageKey = APP_SETTINGS_KEY_MAP[section];
+        const [existingRow] = await db.select({ value: appSettings.value }).from(appSettings).where(eq9(appSettings.key, storageKey)).limit(1);
+        const beforeObj = safeJsonParse(existingRow?.value, {});
+        const afterObj = validated.value;
+        const changes = diffSettingsObjects(beforeObj, afterObj);
+        const serialized = JSON.stringify(afterObj);
+        await db.transaction(async (tx) => {
+          await tx.insert(appSettings).values({ key: storageKey, value: serialized }).onConflictDoUpdate({ target: appSettings.key, set: { value: serialized } });
+          await tx.insert(accountingAuditLogs).values({
+            entityType: "SYSTEM_SETTINGS",
+            entityId: null,
+            action: `SETTINGS_UPDATED_${section.toUpperCase()}`,
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            beforeJson: JSON.stringify(beforeObj),
+            afterJson: serialized,
+            reason: `Changed fields: ${changes.map((c) => c.field).join(", ") || "none"}`
+          });
+        });
+        logSecurityEvent({
+          level: isAdminOnly ? "warn" : "info",
+          event: "admin_settings_updated",
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 200,
+          targetType: "settings_section",
+          targetId: section,
+          detail: { changedFields: changes.map((c) => c.field).join(",") || "none" }
+        });
+        const updated = await loadExtendedAdminSettings();
+        return res.json({ settings: updated, changes });
+      } catch (err) {
+        console.error("Update admin settings section error:", err);
+        return res.status(500).json({ error: "Unable to save settings section." });
+      }
+    });
+    adminSettingsRouter.get("/access-matrix", requireRole("admin", "finance"), async (_req, res) => {
+      try {
+        const bundle = await loadExtendedAdminSettings();
+        return res.json({ accessMatrix: bundle.accessMatrix });
+      } catch (err) {
+        console.error("Get access matrix error:", err);
+        return res.status(500).json({ error: "Unable to load access matrix." });
+      }
+    });
+    adminSettingsRouter.put("/access-matrix", requireRole("admin"), async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const validated = validateAndNormalizeAccessMatrix(req.body?.accessMatrix ?? req.body);
+        if (validated.error || !validated.value) {
+          return res.status(400).json({ error: validated.error || "Invalid access matrix." });
+        }
+        const [existingRow] = await db.select({ value: appSettings.value }).from(appSettings).where(eq9(appSettings.key, ACCESS_MATRIX_KEY)).limit(1);
+        const before = safeJsonParse(existingRow?.value, DEFAULT_ACCESS_MATRIX);
+        const serialized = JSON.stringify(validated.value);
+        await db.transaction(async (tx) => {
+          await tx.insert(appSettings).values({ key: ACCESS_MATRIX_KEY, value: serialized }).onConflictDoUpdate({ target: appSettings.key, set: { value: serialized } });
+          await tx.insert(accountingAuditLogs).values({
+            entityType: "ACCESS_MATRIX",
+            entityId: null,
+            action: "ACCESS_MATRIX_UPDATED",
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            beforeJson: JSON.stringify(before),
+            afterJson: serialized,
+            reason: "Role permission matrix updated by administrator."
+          });
+        });
+        logSecurityEvent({
+          level: "warn",
+          event: "access_matrix_updated",
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 200
+        });
+        return res.json({ accessMatrix: validated.value });
+      } catch (err) {
+        console.error("Update access matrix error:", err);
+        return res.status(500).json({ error: "Unable to update access matrix." });
+      }
+    });
+    adminSettingsRouter.get("/entitlements", async (_req, res) => {
+      try {
+        const bundle = await loadExtendedAdminSettings();
+        return res.json({
+          entitlements: bundle.entitlements,
+          featureCatalog: FEATURE_CATALOG
+        });
+      } catch (err) {
+        console.error("Get entitlements error:", err);
+        return res.status(500).json({ error: "Unable to load feature entitlements." });
+      }
+    });
+    adminSettingsRouter.put("/entitlements", requireRole("admin"), async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const validated = validateAndNormalizeEntitlements(req.body);
+        if (validated.error || !validated.value) {
+          return res.status(400).json({ error: validated.error || "Invalid entitlements payload." });
+        }
+        const [existingRow] = await db.select({ value: appSettings.value }).from(appSettings).where(eq9(appSettings.key, ENTITLEMENTS_KEY)).limit(1);
+        const before = safeJsonParse(existingRow?.value, DEFAULT_FEATURE_ENTITLEMENTS);
+        const serialized = JSON.stringify(validated.value);
+        await db.transaction(async (tx) => {
+          await tx.insert(appSettings).values({ key: ENTITLEMENTS_KEY, value: serialized }).onConflictDoUpdate({ target: appSettings.key, set: { value: serialized } });
+          await tx.insert(accountingAuditLogs).values({
+            entityType: "FEATURE_ENTITLEMENTS",
+            entityId: null,
+            action: "ENTITLEMENTS_UPDATED",
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            beforeJson: JSON.stringify(before),
+            afterJson: serialized,
+            reason: validated.value.updatedReason
+          });
+        });
+        logSecurityEvent({
+          level: "warn",
+          event: "feature_entitlements_updated",
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 200,
+          detail: {
+            planTier: validated.value.planTier,
+            lockedFeatures: Object.entries(validated.value.features).filter(([, enabled]) => !enabled).map(([k]) => k).join(",") || "none"
+          }
+        });
+        return res.json({ entitlements: validated.value });
+      } catch (err) {
+        console.error("Update entitlements error:", err);
+        return res.status(500).json({ error: "Unable to update feature entitlements." });
+      }
+    });
+    adminSettingsRouter.get("/users", requireRole("admin"), async (_req, res) => {
+      try {
+        const rows = await db.select({
+          id: users.id,
+          uid: users.uid,
+          email: users.email,
+          displayName: users.displayName,
+          role: users.role,
+          active: users.active,
+          createdAt: users.createdAt
+        }).from(users).orderBy(asc10(users.id));
+        return res.json({
+          users: rows.map((u) => ({
+            ...u,
+            isProtectedOwner: isBootstrappedAdminEmail(u.email)
+          }))
+        });
+      } catch (err) {
+        console.error("List users error:", err);
+        return res.status(500).json({ error: "Unable to load users directory." });
+      }
+    });
+    adminSettingsRouter.patch("/users/:id", requireRole("admin"), async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ error: "Invalid user ID." });
+        }
+        const b = req.body || {};
+        const hasRole = b.role !== void 0;
+        const hasActive = b.active !== void 0;
+        const hasName = b.displayName !== void 0;
+        if (!hasRole && !hasActive && !hasName) {
+          return res.status(400).json({ error: "Provide role, active, or displayName to update." });
+        }
+        let nextRole;
+        if (hasRole) {
+          const r = String(b.role).trim().toLowerCase();
+          if (!APP_USER_ROLES.includes(r)) {
+            return res.status(400).json({ error: `Role must be one of: ${APP_USER_ROLES.join(", ")}.` });
+          }
+          nextRole = r;
+        }
+        let nextActive;
+        if (hasActive) {
+          if (typeof b.active !== "boolean") {
+            return res.status(400).json({ error: "active must be a boolean." });
+          }
+          nextActive = b.active;
+        }
+        const nextName = hasName ? String(b.displayName ?? "").trim().slice(0, 140) || null : void 0;
+        const result = await db.transaction(async (tx) => {
+          const [target] = await tx.select().from(users).where(eq9(users.id, id)).limit(1);
+          if (!target) return { status: 404, error: "User not found." };
+          const currentRole = normalizeAppUserRole(target.role);
+          const finalRole = nextRole ?? currentRole;
+          const finalActive = nextActive ?? Boolean(target.active);
+          const finalName = nextName !== void 0 ? nextName : target.displayName;
+          if (target.uid === actor.uid && (finalRole !== "admin" || !finalActive)) {
+            return { status: 400, error: "You cannot demote or deactivate your own admin account." };
+          }
+          if (isBootstrappedAdminEmail(target.email) && (finalRole !== "admin" || !finalActive)) {
+            return { status: 400, error: "The primary owner admin account cannot be demoted or deactivated." };
+          }
+          if (currentRole === "admin" && target.active && (finalRole !== "admin" || !finalActive)) {
+            const activeAdmins = await tx.select({ id: users.id }).from(users).where(and5(eq9(users.role, "admin"), eq9(users.active, true)));
+            if (activeAdmins.length <= 1) {
+              return { status: 400, error: "Cannot demote or deactivate the last active admin." };
+            }
+          }
+          const [updated] = await tx.update(users).set({ role: finalRole, active: finalActive, displayName: finalName }).where(eq9(users.id, target.id)).returning({
+            id: users.id,
+            uid: users.uid,
+            email: users.email,
+            displayName: users.displayName,
+            role: users.role,
+            active: users.active,
+            createdAt: users.createdAt
+          });
+          await tx.insert(accountingAuditLogs).values({
+            entityType: "USER_ROLE",
+            entityId: target.id,
+            action: "USER_ACCESS_UPDATED",
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            beforeJson: JSON.stringify({ role: currentRole, active: Boolean(target.active), displayName: target.displayName }),
+            afterJson: JSON.stringify({ role: finalRole, active: finalActive, displayName: finalName }),
+            reason: `Updated access for ${target.email}`
+          });
+          return { status: 200, updated };
+        });
+        if (result.status !== 200) {
+          return res.status(result.status).json({ error: result.error });
+        }
+        logSecurityEvent({
+          level: "warn",
+          event: "admin_user_access_updated",
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 200,
+          targetType: "user",
+          targetId: result.updated.id,
+          detail: { targetEmail: result.updated.email, role: result.updated.role, active: result.updated.active }
+        });
+        return res.json({
+          user: {
+            ...result.updated,
+            isProtectedOwner: isBootstrappedAdminEmail(result.updated.email)
+          }
+        });
+      } catch (err) {
+        console.error("Update user access error:", err);
+        return res.status(500).json({ error: "Unable to update user access." });
+      }
+    });
+    adminSettingsRouter.get("/audit-log", requireRole("admin"), async (_req, res) => {
+      try {
+        const rows = await db.select().from(accountingAuditLogs).where(
+          inArray6(accountingAuditLogs.entityType, [
+            "SYSTEM_SETTINGS",
+            "ACCESS_MATRIX",
+            "FEATURE_ENTITLEMENTS",
+            "USER_ROLE",
+            "APPROVAL_REQUEST"
+          ])
+        ).orderBy(desc10(accountingAuditLogs.createdAt), desc10(accountingAuditLogs.id)).limit(120);
+        return res.json({ logs: rows });
+      } catch (err) {
+        console.error("Load config audit log error:", err);
+        return res.status(500).json({ error: "Unable to load audit log." });
+      }
+    });
+  }
+});
+
+// src/server/approvals-ocr-routes.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { Router as Router7 } from "express";
+import { desc as desc11, eq as eq10 } from "drizzle-orm";
+import { GoogleGenAI } from "@google/genai";
+function makeCode(prefix) {
+  const year = (/* @__PURE__ */ new Date()).getUTCFullYear();
+  return `${prefix}-${year}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+}
+function safeParseJson(raw, fallback) {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+function mapIntakeSummary(row) {
+  return {
+    id: row.id,
+    intakeCode: row.intakeCode,
+    fileSha256: row.fileSha256,
+    originalFileName: row.originalFileName,
+    mimeType: row.mimeType,
+    fileSizeBytes: row.fileSizeBytes,
+    pgDocumentId: row.pgDocumentId,
+    linkedBookingId: row.linkedBookingId,
+    documentClass: row.documentClass,
+    classificationConfidence: Number(row.classificationConfidence || 0),
+    ocrEngine: row.ocrEngine,
+    meanConfidence: row.meanConfidence != null ? Number(row.meanConfidence) : null,
+    rawText: row.rawText,
+    qrPayloads: safeParseJson(row.qrPayloadsJson, []),
+    extractedFields: safeParseJson(row.extractedFieldsJson, {}),
+    correctedFields: row.correctedFieldsJson ? safeParseJson(row.correctedFieldsJson, {}) : null,
+    validationIssues: safeParseJson(row.validationIssuesJson, []),
+    duplicateMatches: safeParseJson(row.duplicateMatchJson, []),
+    reviewStatus: row.reviewStatus,
+    reviewedByEmail: row.reviewedByEmail,
+    reviewedAt: row.reviewedAt,
+    approvalRequestId: row.approvalRequestId,
+    uploadedByEmail: row.uploadedByEmail,
+    createdAt: row.createdAt
+  };
+}
+function mapApprovalRow(row) {
+  return {
+    id: row.id,
+    requestCode: row.requestCode,
+    requestType: row.requestType,
+    entityType: row.entityType,
+    entityId: row.entityId,
+    referenceLabel: row.referenceLabel,
+    amountIdr: Number(row.amountIdr || 0),
+    currency: row.currency,
+    title: row.title,
+    summary: row.summary,
+    payload: safeParseJson(row.payloadJson, {}),
+    sourceOrigin: row.sourceOrigin,
+    ocrIntakeId: row.ocrIntakeId,
+    requiredRole: row.requiredRole,
+    status: row.status,
+    requestedByUid: row.requestedByUid,
+    requestedByEmail: row.requestedByEmail,
+    requestedAt: row.requestedAt,
+    reviewedByUid: row.reviewedByUid,
+    reviewedByEmail: row.reviewedByEmail,
+    reviewedAt: row.reviewedAt,
+    decisionNote: row.decisionNote,
+    auditTrail: safeParseJson(row.auditTrailJson, []),
+    createdAt: row.createdAt
+  };
+}
+var approvalsOcrRouter, MAX_UPLOAD_BYTES, ALLOWED_UPLOAD_MIMES, APPROVAL_TYPE_MAP;
+var init_approvals_ocr_routes = __esm({
+  "src/server/approvals-ocr-routes.ts"() {
+    init_db();
+    init_schema();
+    init_approvals_ocr();
+    init_hhr_ocr_engine();
+    init_hhr_qr_engine();
+    init_upload_validation();
+    init_management_reports();
+    init_auth();
+    init_security_log();
+    init_admin_settings_routes();
+    approvalsOcrRouter = Router7();
+    MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+    ALLOWED_UPLOAD_MIMES = /* @__PURE__ */ new Set(["application/pdf", "image/png", "image/jpeg"]);
+    APPROVAL_TYPE_MAP = new Map(APPROVAL_TYPES.map((t) => [t.key, t]));
+    approvalsOcrRouter.get("/", async (req, res) => {
+      try {
+        const statusFilter = String(req.query.status || "ALL").trim().toUpperCase();
+        const typeFilter = String(req.query.type || "ALL").trim().toUpperCase();
+        const rows = await db.select().from(approvalRequests).orderBy(desc11(approvalRequests.createdAt), desc11(approvalRequests.id)).limit(300);
+        const filtered = rows.filter((r) => {
+          if (statusFilter !== "ALL" && r.status.toUpperCase() !== statusFilter) return false;
+          if (typeFilter !== "ALL" && r.requestType.toUpperCase() !== typeFilter) return false;
+          return true;
+        });
+        return res.json({
+          approvalTypes: APPROVAL_TYPES,
+          summary: {
+            total: rows.length,
+            pending: rows.filter((r) => r.status === "PENDING").length,
+            approved: rows.filter((r) => r.status === "APPROVED").length,
+            rejected: rows.filter((r) => r.status === "REJECTED").length
+          },
+          requests: filtered.map(mapApprovalRow)
+        });
+      } catch (err) {
+        console.error("List approval requests error:", err);
+        return res.status(500).json({ error: "Unable to load approval queue." });
+      }
+    });
+    approvalsOcrRouter.post("/", requireFeatureEntitlement("approvalsWorkflow"), async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const body = req.body || {};
+        const requestType = String(body.requestType || "").trim().toUpperCase();
+        const meta = APPROVAL_TYPE_MAP.get(requestType);
+        if (!meta) {
+          return res.status(400).json({ error: "Invalid approval requestType." });
+        }
+        const sourceOrigin = String(body.sourceOrigin || "MANUAL").trim().toUpperCase();
+        try {
+          assertHumanAuthorizedForFinancialPosting({ sourceOrigin });
+        } catch (e) {
+          return res.status(403).json({
+            error: e instanceof Error ? e.message : "AI cannot independently authorize requests.",
+            code: "AI_AUTOPOST_FORBIDDEN"
+          });
+        }
+        const title = String(body.title || "").trim().slice(0, 220);
+        if (!title) {
+          return res.status(400).json({ error: "Approval title is required." });
+        }
+        const amountIdr = Number(body.amountIdr ?? 0);
+        if (!Number.isFinite(amountIdr) || amountIdr < 0) {
+          return res.status(400).json({ error: "amountIdr must be a non-negative number." });
+        }
+        const entityId = body.entityId != null && Number.isInteger(Number(body.entityId)) && Number(body.entityId) > 0 ? Number(body.entityId) : null;
+        const currency = String(body.currency || "IDR").trim().toUpperCase().slice(0, 10);
+        const safeCurrency = ["IDR", "SAR", "USD"].includes(currency) ? currency : "IDR";
+        const requestCode = makeCode("APR");
+        const auditTrailJson = appendApprovalAuditEntry("[]", {
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: "CREATED",
+          note: String(body.summary || title).slice(0, 240)
+        });
+        const [created] = await db.insert(approvalRequests).values({
+          requestCode,
+          requestType,
+          entityType: String(body.entityType || meta.defaultEntityType).toUpperCase().slice(0, 32),
+          entityId,
+          referenceLabel: body.referenceLabel ? String(body.referenceLabel).slice(0, 120) : null,
+          amountIdr: amountIdr.toFixed(2),
+          currency: safeCurrency,
+          title,
+          summary: String(body.summary || "").slice(0, 1e3),
+          payloadJson: JSON.stringify(body.payload && typeof body.payload === "object" ? body.payload : {}),
+          sourceOrigin: sourceOrigin === "SYSTEM" ? "SYSTEM" : sourceOrigin === "OCR_REVIEWED" ? "OCR_REVIEWED" : "MANUAL",
+          ocrIntakeId: body.ocrIntakeId != null && Number.isInteger(Number(body.ocrIntakeId)) ? Number(body.ocrIntakeId) : null,
+          requiredRole: meta.requiredRole,
+          status: "PENDING",
+          requestedByUid: actor.uid,
+          requestedByEmail: actor.email,
+          auditTrailJson
+        }).returning();
+        return res.status(201).json({ request: mapApprovalRow(created) });
+      } catch (err) {
+        console.error("Create approval request error:", err);
+        return res.status(500).json({ error: "Unable to create approval request." });
+      }
+    });
+    approvalsOcrRouter.post("/:id/decision", requireRole("admin", "finance"), async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ error: "Invalid approval request ID." });
+        }
+        const body = req.body || {};
+        const action = String(body.action || "").trim().toUpperCase();
+        if (action !== "APPROVE" && action !== "REJECT" && action !== "CANCEL") {
+          return res.status(400).json({ error: "Action must be APPROVE, REJECT, or CANCEL." });
+        }
+        const decisionNote = String(body.decisionNote || "").trim().slice(0, 800);
+        if (action === "REJECT" && !decisionNote) {
+          return res.status(400).json({
+            error: "A rejection reason (decisionNote) is required.",
+            code: "DECISION_NOTE_REQUIRED"
+          });
+        }
+        const result = await db.transaction(async (tx) => {
+          const [existing] = await tx.select().from(approvalRequests).where(eq10(approvalRequests.id, id)).limit(1);
+          if (!existing) {
+            return { status: 404, error: "Approval request not found." };
+          }
+          if (!canRoleDecideApproval(actor.role, existing.requiredRole)) {
+            return {
+              status: 403,
+              code: "FORBIDDEN_APPROVAL_ROLE",
+              error: `Role "${actor.role}" cannot decide this request (requires "${existing.requiredRole}" or admin).`
+            };
+          }
+          const nextStatus = canTransitionApprovalStatus(existing.status, action);
+          if (!nextStatus) {
+            return {
+              status: 409,
+              code: "INVALID_APPROVAL_TRANSITION",
+              error: `Cannot ${action} request in status ${existing.status}.`
+            };
+          }
+          let trail = appendApprovalAuditEntry(existing.auditTrailJson, {
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            actorRole: actor.role,
+            action: action === "APPROVE" ? "APPROVED" : action === "REJECT" ? "REJECTED" : "CANCELLED",
+            note: decisionNote || `${action} by ${actor.email || actor.uid}`
+          });
+          let effectApplied = null;
+          if (action === "APPROVE" && existing.entityId != null) {
+            if ((existing.requestType === "PAYMENT_APPROVAL" || existing.requestType === "REFUND_APPROVAL") && existing.entityType === "PAYMENT") {
+              const [pay] = await tx.select().from(payments).where(eq10(payments.id, existing.entityId)).limit(1);
+              if (pay && pay.approvalStatus !== "APPROVED") {
+                await tx.update(payments).set({
+                  approvalStatus: "APPROVED",
+                  approvedByUid: actor.uid,
+                  approvedAt: /* @__PURE__ */ new Date()
+                }).where(eq10(payments.id, pay.id));
+                effectApplied = `Payment ${pay.number} marked APPROVED.`;
+              }
+            } else if (existing.requestType === "JOURNAL_APPROVAL" && existing.entityType === "JOURNAL") {
+              const [j] = await tx.select().from(journalEntries).where(eq10(journalEntries.id, existing.entityId)).limit(1);
+              if (j && j.status === "DRAFT") {
+                const lines = await tx.select().from(journalLines).where(eq10(journalLines.journalEntryId, j.id));
+                const dr = lines.reduce((s, l) => s + Number(l.idrDebit || 0), 0);
+                const cr = lines.reduce((s, l) => s + Number(l.idrCredit || 0), 0);
+                if (lines.length < 2 || Math.abs(dr - cr) >= 0.01) {
+                  return {
+                    status: 400,
+                    code: "UNBALANCED_JOURNAL",
+                    error: `Journal ${j.journalNumber} is not balanced (Debit ${dr} != Credit ${cr}).`
+                  };
+                }
+                await tx.update(journalEntries).set({ status: "APPROVED", approvedByUid: actor.uid, approvedAt: /* @__PURE__ */ new Date() }).where(eq10(journalEntries.id, j.id));
+                effectApplied = `Journal ${j.journalNumber} approved (ready for GL posting).`;
+              }
+            } else if (existing.requestType === "VENDOR_SETTLEMENT_APPROVAL" && existing.entityType === "REMITTANCE") {
+              const [rem] = await tx.select().from(remittanceTransfers).where(eq10(remittanceTransfers.id, existing.entityId)).limit(1);
+              if (rem) {
+                effectApplied = `Vendor remittance transfer #${rem.id} authorized for settlement.`;
+              }
+            } else if (existing.requestType === "MASTER_DATA_CHANGE_APPROVAL" && existing.entityType === "PARTY") {
+              const payload = safeParseJson(existing.payloadJson, {});
+              const allowedUpdates = {};
+              if (typeof payload.paymentTerms === "number" && payload.paymentTerms >= 0 && payload.paymentTerms <= 365) {
+                allowedUpdates.paymentTerms = Math.round(payload.paymentTerms);
+              }
+              if (typeof payload.status === "string" && ["Active", "Inactive", "Blocked"].includes(payload.status)) {
+                allowedUpdates.status = payload.status;
+              }
+              if (typeof payload.preferredCurrency === "string" && ["IDR", "SAR", "USD"].includes(payload.preferredCurrency)) {
+                allowedUpdates.preferredCurrency = payload.preferredCurrency;
+              }
+              if (Object.keys(allowedUpdates).length > 0) {
+                await tx.update(parties).set(allowedUpdates).where(eq10(parties.id, existing.entityId));
+                effectApplied = `Party #${existing.entityId} master data updated (${Object.keys(allowedUpdates).join(", ")}).`;
+              }
+            }
+            if (effectApplied) {
+              trail = appendApprovalAuditEntry(trail, {
+                actorUid: actor.uid,
+                actorEmail: actor.email,
+                actorRole: actor.role,
+                action: "POSTED_EFFECT",
+                note: effectApplied
+              });
+            }
+          } else if (action === "REJECT" && existing.entityId != null && existing.requestType === "PAYMENT_APPROVAL" && existing.entityType === "PAYMENT") {
+            await tx.update(payments).set({ approvalStatus: "REJECTED" }).where(eq10(payments.id, existing.entityId));
+          }
+          const [updated] = await tx.update(approvalRequests).set({
+            status: nextStatus,
+            reviewedByUid: actor.uid,
+            reviewedByEmail: actor.email,
+            reviewedAt: /* @__PURE__ */ new Date(),
+            decisionNote: decisionNote || null,
+            auditTrailJson: trail,
+            updatedAt: /* @__PURE__ */ new Date()
+          }).where(eq10(approvalRequests.id, id)).returning();
+          await tx.insert(accountingAuditLogs).values({
+            entityType: "APPROVAL_REQUEST",
+            entityId: id,
+            action: `APPROVAL_${nextStatus}`,
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            beforeJson: JSON.stringify({ status: existing.status }),
+            afterJson: JSON.stringify({ status: nextStatus, effectApplied }),
+            reason: decisionNote || `${existing.requestCode} ${nextStatus}`
+          });
+          return { status: 200, updated, effectApplied };
+        });
+        if (result.status !== 200) {
+          return res.status(result.status).json({ error: result.error, code: result.code });
+        }
+        logSecurityEvent({
+          level: "info",
+          event: "approval_decision_recorded",
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 200,
+          detail: {
+            approvalId: id,
+            requestCode: result.updated.requestCode,
+            decision: result.updated.status
+          }
+        });
+        return res.json({
+          request: mapApprovalRow(result.updated),
+          effectApplied: result.effectApplied
+        });
+      } catch (err) {
+        console.error("Approval decision error:", err);
+        return res.status(500).json({ error: "Unable to record approval decision." });
+      }
+    });
+    approvalsOcrRouter.get("/ocr/intakes", async (_req, res) => {
+      try {
+        const rows = await db.select().from(ocrDocumentIntakes).orderBy(desc11(ocrDocumentIntakes.createdAt), desc11(ocrDocumentIntakes.id)).limit(100);
+        return res.json({ intakes: rows.map(mapIntakeSummary) });
+      } catch (err) {
+        console.error("List OCR intakes error:", err);
+        return res.status(500).json({ error: "Unable to load OCR document queue." });
+      }
+    });
+    approvalsOcrRouter.get("/ocr/intakes/:id/original", async (req, res) => {
+      try {
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ error: "Invalid intake ID." });
+        }
+        const [row] = await db.select().from(ocrDocumentIntakes).where(eq10(ocrDocumentIntakes.id, id)).limit(1);
+        if (!row) return res.status(404).json({ error: "OCR intake not found." });
+        const bytes = Buffer.from(row.originalDataBase64, "base64");
+        const safeName = row.originalFileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+        res.setHeader("Content-Type", row.mimeType);
+        res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("X-Document-SHA256", row.fileSha256);
+        res.setHeader("Cache-Control", "private, no-store");
+        return res.send(bytes);
+      } catch (err) {
+        console.error("Download original OCR doc error:", err);
+        return res.status(500).json({ error: "Unable to retrieve original uploaded document." });
+      }
+    });
+    approvalsOcrRouter.post("/ocr/scan", requireFeatureEntitlement("aiOcrIntake"), async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const body = req.body || {};
+        const fileName = String(body.fileName || "document").trim().slice(0, 255);
+        const mimeType = String(body.mimeType || "").trim().toLowerCase();
+        const rawBase64 = String(body.fileDataBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
+        const hintClass = String(body.documentClassHint || "").trim().toUpperCase();
+        const linkedBookingId = body.linkedBookingId != null && Number.isInteger(Number(body.linkedBookingId)) ? Number(body.linkedBookingId) : null;
+        if (!ALLOWED_UPLOAD_MIMES.has(mimeType)) {
+          return res.status(400).json({ error: "Unsupported file type. Upload PDF, PNG, or JPEG." });
+        }
+        if (!rawBase64) {
+          return res.status(400).json({ error: "Uploaded file payload is empty." });
+        }
+        const bytes = Buffer.from(rawBase64, "base64");
+        if (bytes.length === 0 || bytes.length > MAX_UPLOAD_BYTES) {
+          return res.status(400).json({ error: "File must be between 1 byte and 8 MB." });
+        }
+        if (!matchesMimeMagicBytes(bytes, mimeType)) {
+          return res.status(400).json({ error: "File content does not match declared MIME type." });
+        }
+        const fileSha256 = sha256(bytes);
+        let rawText = "";
+        let meanConfidence = null;
+        let ocrEngineLabel = "TESSERACT";
+        try {
+          const ocrRes = await ocrFilePages(bytes, mimeType, { mode: "auto", maxPages: 6 });
+          rawText = ocrRes.pages.map((p) => p.rawText).join("\n").slice(0, 4e4);
+          const engines = Array.from(new Set(ocrRes.pages.map((p) => p.engine)));
+          ocrEngineLabel = engines.length ? engines.join("+") : "TESSERACT";
+          const confs = ocrRes.pages.map((p) => p.meanConfidence).filter((c) => typeof c === "number" && Number.isFinite(c));
+          if (confs.length) {
+            meanConfidence = Math.round(confs.reduce((a, b) => a + b, 0) / confs.length * 100) / 100;
+          } else if (engines.includes("TEXT_LAYER")) {
+            meanConfidence = 98;
+          }
+        } catch (ocrErr) {
+          console.warn("OCR extraction warning (continuing with QR scan):", ocrErr);
+          rawText = "";
+        }
+        let qrPayloads = [];
+        try {
+          const qrRes = await scanFileForQr(bytes, mimeType, { maxPages: 6, maxQrPerPage: 6 });
+          qrPayloads = qrRes.findings.filter((f) => f.status === "DECODED").map((f) => f.payload).filter((s) => typeof s === "string" && s.trim().length > 0);
+          if (qrPayloads.length > 0) {
+            ocrEngineLabel = rawText ? `${ocrEngineLabel}+QR` : "QR_ONLY";
+          }
+        } catch {
+        }
+        const classified = ["INVOICE", "RECEIPT", "PASSPORT", "HHR_TICKET"].includes(hintClass) ? { documentClass: hintClass, confidence: 100 } : classifyDocumentText(rawText, fileName, qrPayloads);
+        const extractedFields = extractFieldsFromOcr(classified.documentClass, rawText, qrPayloads);
+        const validationIssues = validateExtractedDocument(classified.documentClass, extractedFields);
+        const [existingIntakes, existingBookings, existingPayments, existingPassengers, existingTickets] = await Promise.all([
+          db.select({
+            id: ocrDocumentIntakes.id,
+            intakeCode: ocrDocumentIntakes.intakeCode,
+            fileSha256: ocrDocumentIntakes.fileSha256,
+            extractedFieldsJson: ocrDocumentIntakes.extractedFieldsJson
+          }).from(ocrDocumentIntakes).limit(300),
+          db.select({ id: bookings.id, reference: bookings.reference }).from(bookings).limit(500),
+          db.select({ id: payments.id, number: payments.number }).from(payments).limit(500),
+          db.select({
+            id: umrahPassengers.id,
+            fullName: umrahPassengers.fullName,
+            passportNumber: umrahPassengers.passportNumber
+          }).from(umrahPassengers).limit(500),
+          db.select({ id: hhrTickets.id, ticketNumber: hhrTickets.ticketNumber }).from(hhrTickets).limit(500)
+        ]);
+        const duplicateMatches = detectIntakeDuplicates({
+          fileSha256,
+          fields: extractedFields,
+          existingIntakes: existingIntakes.map((r) => {
+            const f = safeParseJson(r.extractedFieldsJson, {});
+            return {
+              id: r.id,
+              intakeCode: r.intakeCode,
+              fileSha256: r.fileSha256,
+              referenceNumber: f.referenceNumber,
+              passportNumber: f.passportNumber,
+              ticketNumber: f.ticketNumber
+            };
+          }),
+          existingBookings,
+          existingPayments,
+          existingPassengers,
+          existingHhrTickets: existingTickets
+        });
+        const intakeCode = makeCode("OCR");
+        const [created] = await db.insert(ocrDocumentIntakes).values({
+          intakeCode,
+          fileSha256,
+          originalFileName: fileName,
+          mimeType,
+          fileSizeBytes: bytes.length,
+          originalDataBase64: bytes.toString("base64"),
+          linkedBookingId,
+          documentClass: classified.documentClass,
+          classificationConfidence: classified.confidence.toFixed(2),
+          ocrEngine: ocrEngineLabel.slice(0, 48),
+          meanConfidence: meanConfidence != null ? meanConfidence.toFixed(2) : null,
+          rawText,
+          qrPayloadsJson: JSON.stringify(qrPayloads),
+          extractedFieldsJson: JSON.stringify(extractedFields),
+          validationIssuesJson: JSON.stringify(validationIssues),
+          duplicateMatchJson: JSON.stringify(duplicateMatches),
+          // CRITICAL: Always enters NEEDS_REVIEW — never auto-posts!
+          reviewStatus: "NEEDS_REVIEW",
+          uploadedByUid: actor.uid,
+          uploadedByEmail: actor.email
+        }).returning();
+        return res.status(201).json({ intake: mapIntakeSummary(created) });
+      } catch (err) {
+        console.error("OCR scan error:", err);
+        return res.status(500).json({ error: "Unable to scan and process document." });
+      }
+    });
+    approvalsOcrRouter.patch("/ocr/intakes/:id/review", async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ error: "Invalid intake ID." });
+        }
+        const body = req.body || {};
+        const [existing] = await db.select().from(ocrDocumentIntakes).where(eq10(ocrDocumentIntakes.id, id)).limit(1);
+        if (!existing) return res.status(404).json({ error: "OCR intake not found." });
+        const nextClass = ["INVOICE", "RECEIPT", "PASSPORT", "HHR_TICKET", "UNKNOWN"].includes(
+          String(body.documentClass || "").toUpperCase()
+        ) ? String(body.documentClass).toUpperCase() : existing.documentClass;
+        const correctedFields = body.correctedFields && typeof body.correctedFields === "object" ? body.correctedFields : safeParseJson(existing.extractedFieldsJson, {});
+        const validationIssues = validateExtractedDocument(nextClass, correctedFields);
+        const markVerified = body.markVerified !== false;
+        const hasErrors = validationIssues.some((i) => i.severity === "ERROR");
+        if (markVerified && hasErrors) {
+          return res.status(400).json({
+            error: "Resolve all validation errors before marking this document as human-verified.",
+            code: "VALIDATION_ERRORS_PRESENT",
+            validationIssues
+          });
+        }
+        const [updated] = await db.update(ocrDocumentIntakes).set({
+          documentClass: nextClass,
+          correctedFieldsJson: JSON.stringify(correctedFields),
+          validationIssuesJson: JSON.stringify(validationIssues),
+          reviewStatus: markVerified ? "HUMAN_VERIFIED" : "NEEDS_REVIEW",
+          reviewedByUid: actor.uid,
+          reviewedByEmail: actor.email,
+          reviewedAt: /* @__PURE__ */ new Date(),
+          updatedAt: /* @__PURE__ */ new Date()
+        }).where(eq10(ocrDocumentIntakes.id, id)).returning();
+        return res.json({ intake: mapIntakeSummary(updated) });
+      } catch (err) {
+        console.error("OCR review update error:", err);
+        return res.status(500).json({ error: "Unable to save human review corrections." });
+      }
+    });
+    approvalsOcrRouter.post("/ocr/intakes/:id/submit-approval", async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ error: "Invalid intake ID." });
+        }
+        const body = req.body || {};
+        const result = await db.transaction(async (tx) => {
+          const [intake] = await tx.select().from(ocrDocumentIntakes).where(eq10(ocrDocumentIntakes.id, id)).limit(1);
+          if (!intake) return { status: 404, error: "OCR intake not found." };
+          try {
+            assertHumanAuthorizedForFinancialPosting({
+              sourceOrigin: "OCR_REVIEWED",
+              ocrReviewStatus: intake.reviewStatus
+            });
+          } catch (e) {
+            return {
+              status: 409,
+              code: "OCR_REVIEW_REQUIRED",
+              error: e instanceof Error ? e.message : "Human verification required before approval submission."
+            };
+          }
+          if (intake.approvalRequestId != null) {
+            return {
+              status: 409,
+              code: "ALREADY_SUBMITTED",
+              error: "This OCR document has already been submitted for approval."
+            };
+          }
+          const fields = safeParseJson(
+            intake.correctedFieldsJson || intake.extractedFieldsJson,
+            {}
+          );
+          const reqType = intake.documentClass === "RECEIPT" ? "PAYMENT_APPROVAL" : intake.documentClass === "INVOICE" ? "INVOICE_APPROVAL" : String(body.requestType || "INVOICE_APPROVAL").toUpperCase();
+          const meta = APPROVAL_TYPE_MAP.get(reqType) || APPROVAL_TYPES[0];
+          const requestCode = makeCode("APR");
+          const amountIdr = Number(fields.amount ?? 0) || 0;
+          const currency = ["IDR", "SAR", "USD"].includes(String(fields.currency || "").toUpperCase()) ? String(fields.currency).toUpperCase() : "IDR";
+          const [approval] = await tx.insert(approvalRequests).values({
+            requestCode,
+            requestType: meta.key,
+            entityType: "OCR_DOCUMENT",
+            entityId: intake.id,
+            referenceLabel: fields.referenceNumber || intake.intakeCode,
+            amountIdr: amountIdr.toFixed(2),
+            currency,
+            title: `${meta.label}: ${fields.referenceNumber || intake.originalFileName}`.slice(0, 220),
+            summary: `Human-verified ${intake.documentClass} (${intake.intakeCode}) from ${intake.originalFileName}. SHA-256: ${intake.fileSha256.slice(0, 12)}...`,
+            payloadJson: JSON.stringify({ intakeCode: intake.intakeCode, fields, fileSha256: intake.fileSha256 }),
+            sourceOrigin: "OCR_REVIEWED",
+            ocrIntakeId: intake.id,
+            requiredRole: meta.requiredRole,
+            status: "PENDING",
+            requestedByUid: actor.uid,
+            requestedByEmail: actor.email,
+            auditTrailJson: appendApprovalAuditEntry("[]", {
+              actorUid: actor.uid,
+              actorEmail: actor.email,
+              actorRole: actor.role,
+              action: "CREATED",
+              note: `Submitted after human review of ${intake.intakeCode}`
+            })
+          }).returning();
+          const [updatedIntake] = await tx.update(ocrDocumentIntakes).set({
+            reviewStatus: "SUBMITTED_FOR_APPROVAL",
+            approvalRequestId: approval.id,
+            updatedAt: /* @__PURE__ */ new Date()
+          }).where(eq10(ocrDocumentIntakes.id, intake.id)).returning();
+          return { status: 201, approval, updatedIntake };
+        });
+        if (result.status !== 201) {
+          return res.status(result.status).json({ error: result.error, code: result.code });
+        }
+        return res.status(201).json({
+          approval: mapApprovalRow(result.approval),
+          intake: mapIntakeSummary(result.updatedIntake)
+        });
+      } catch (err) {
+        console.error("Submit OCR for approval error:", err);
+        return res.status(500).json({ error: "Unable to submit verified OCR document for approval." });
+      }
+    });
+    approvalsOcrRouter.post("/ai/analyze", requireRole("admin", "finance"), requireFeatureEntitlement("aiFinanceAssistant"), async (req, res) => {
+      try {
+        const prompt = String(req.body?.question || "").trim().slice(0, 1200);
+        if (!prompt) {
+          return res.status(400).json({ error: "Please enter a finance analysis question." });
+        }
+        const apiKey = process.env.GEMINI_API_KEY;
+        if (!apiKey) {
+          return res.status(503).json({
+            error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to enable the Finance Analysis Assistant.",
+            code: "AI_KEY_MISSING"
+          });
+        }
+        const today2 = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+        const yearStart = `${today2.slice(0, 4)}-01-01`;
+        const [allParties, allAccounts, allBookings, allPayments, allJournals, allLines, pendingApprovals] = await Promise.all([
+          db.select({ id: parties.id, name: parties.name, code: parties.code, kind: parties.kind, paymentTerms: parties.paymentTerms }).from(parties),
+          db.select().from(accounts),
+          db.select().from(bookings),
+          db.select().from(payments),
+          db.select().from(journalEntries),
+          db.select().from(journalLines),
+          db.select({ id: approvalRequests.id, status: approvalRequests.status }).from(approvalRequests)
+        ]);
+        const bundle = buildManagementReportsBundle(
+          {
+            parties: allParties,
+            accounts: allAccounts,
+            bookings: allBookings,
+            payments: allPayments,
+            journals: allJournals,
+            journalLines: allLines
+          },
+          { fromDate: yearStart, toDate: today2, currency: "ALL", audience: "INTERNAL" }
+        );
+        const contextSnapshot = {
+          period: { from: yearStart, to: today2 },
+          kpis: bundle.kpis,
+          topServices: bundle.serviceBreakdown.slice(0, 8),
+          arAgingBuckets: bundle.arAging.buckets,
+          apAgingBuckets: bundle.apAging?.buckets ?? null,
+          glReconciliationErrors: bundle.glCrossCheck?.reconciliation.errorCount ?? 0,
+          glReconciliationWarnings: bundle.glCrossCheck?.reconciliation.warningCount ?? 0,
+          pendingApprovalsCount: pendingApprovals.filter((a) => a.status === "PENDING").length
+        };
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+        });
+        const interaction = await ai.interactions.create({
+          model: "gemini-helium",
+          store: false,
+          system_instruction: "You are the read-only TAMIMA Finance Analysis Assistant. Answer strictly using the provided verified PostgreSQL/GL snapshot. You MUST respond concisely in plain business language (Indonesian or English matching the user question). Never fabricate numbers. Never claim to have approved, rejected, or posted any payment or journal \u2014 remind the user that human finance/admin approval is required for any financial action.",
+          input: `Live Financial Snapshot (IDR Base):
+${JSON.stringify(contextSnapshot)}
+
+User Question: ${prompt}`
+        });
+        return res.json({
+          answer: interaction.output_text || "No analysis text was returned.",
+          snapshotPeriod: contextSnapshot.period,
+          readOnlyAdvisory: true
+        });
+      } catch (err) {
+        console.error("Finance Analysis Assistant error:", err);
+        return res.status(502).json({
+          error: "Unable to complete finance analysis request from Gemini API."
+        });
+      }
+    });
   }
 });
 
 // src/lib/hhr.ts
-import { createHash as createHash2 } from "node:crypto";
-import { and as and4, asc as asc10, desc as desc10, eq as eq10, inArray as inArray5, or, sql as sql9 } from "drizzle-orm";
+import { createHash as createHash3 } from "node:crypto";
+import { and as and6, asc as asc11, desc as desc12, eq as eq11, inArray as inArray7, or, sql as sql9 } from "drizzle-orm";
 function normalizeBookingCode(raw) {
   const code = String(raw ?? "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
   if (!code) throw new Error("Booking code is required.");
@@ -17908,7 +21757,7 @@ function readDataUrl(fileData, allowed, label) {
   return { mimeType, bytes };
 }
 function checksumOf(bytes) {
-  return createHash2("sha256").update(bytes).digest("hex");
+  return createHash3("sha256").update(bytes).digest("hex");
 }
 function isUniqueViolation(error) {
   if (typeof error !== "object" || error === null) return false;
@@ -17916,13 +21765,13 @@ function isUniqueViolation(error) {
   return candidate.code === "23505" || candidate.cause?.code === "23505";
 }
 async function loadTree(id, executor = db) {
-  const [booking] = await executor.select().from(hhrBookings).where(eq10(hhrBookings.id, id));
+  const [booking] = await executor.select().from(hhrBookings).where(eq11(hhrBookings.id, id));
   if (!booking) throw new Error("HHR booking not found.");
-  const client = booking.clientId ? (await executor.select({ id: parties.id, name: parties.name, code: parties.code }).from(parties).where(eq10(parties.id, booking.clientId)))[0] ?? null : null;
-  const vendor = booking.vendorId ? (await executor.select({ id: parties.id, name: parties.name, code: parties.code }).from(parties).where(eq10(parties.id, booking.vendorId)))[0] ?? null : null;
-  const passengers = await executor.select().from(hhrPassengers).where(eq10(hhrPassengers.hhrBookingId, id)).orderBy(hhrPassengers.id);
-  const tickets = await executor.select().from(hhrTickets).where(eq10(hhrTickets.hhrBookingId, id)).orderBy(hhrTickets.id);
-  const documents2 = await executor.select().from(hhrSourceDocuments).where(eq10(hhrSourceDocuments.hhrBookingId, id)).orderBy(desc10(hhrSourceDocuments.id));
+  const client = booking.clientId ? (await executor.select({ id: parties.id, name: parties.name, code: parties.code }).from(parties).where(eq11(parties.id, booking.clientId)))[0] ?? null : null;
+  const vendor = booking.vendorId ? (await executor.select({ id: parties.id, name: parties.name, code: parties.code }).from(parties).where(eq11(parties.id, booking.vendorId)))[0] ?? null : null;
+  const passengers = await executor.select().from(hhrPassengers).where(eq11(hhrPassengers.hhrBookingId, id)).orderBy(hhrPassengers.id);
+  const tickets = await executor.select().from(hhrTickets).where(eq11(hhrTickets.hhrBookingId, id)).orderBy(hhrTickets.id);
+  const documents2 = await executor.select().from(hhrSourceDocuments).where(eq11(hhrSourceDocuments.hhrBookingId, id)).orderBy(desc12(hhrSourceDocuments.id));
   const ticketIds = tickets.map((t) => t.id);
   const ticketSources = ticketIds.length ? await executor.select({
     ticketId: hhrReconciliations.ticketId,
@@ -17931,8 +21780,8 @@ async function loadTree(id, executor = db) {
     page: hhrReconciliations.page,
     primaryQrAssetId: hhrReconciliations.originalQrAssetId,
     qrAssetIds: hhrReconciliations.qrAssetIds
-  }).from(hhrReconciliations).where(and4(eq10(hhrReconciliations.hhrBookingId, id), inArray5(hhrReconciliations.ticketId, ticketIds))).orderBy(asc10(hhrReconciliations.page)) : [];
-  const qrAssets = await executor.select().from(hhrQrAssets).where(or(eq10(hhrQrAssets.hhrBookingId, id), ticketIds.length ? inArray5(hhrQrAssets.hhrTicketId, ticketIds) : void 0)).orderBy(desc10(hhrQrAssets.id));
+  }).from(hhrReconciliations).where(and6(eq11(hhrReconciliations.hhrBookingId, id), inArray7(hhrReconciliations.ticketId, ticketIds))).orderBy(asc11(hhrReconciliations.page)) : [];
+  const qrAssets = await executor.select().from(hhrQrAssets).where(or(eq11(hhrQrAssets.hhrBookingId, id), ticketIds.length ? inArray7(hhrQrAssets.hhrTicketId, ticketIds) : void 0)).orderBy(desc12(hhrQrAssets.id));
   return { booking, client, vendor, passengers, tickets, ticketSources, documents: documents2, qrAssets };
 }
 async function createHhrBooking(input) {
@@ -17944,12 +21793,12 @@ async function createHhrBooking(input) {
   if (!CURRENCIES.includes(currency)) throw new Error("Unsupported currency.");
   const status = assertStatus(input.status, HHR_BOOKING_STATUSES, "DRAFT", "HHR booking status");
   const departureDate = assertDate(input.departureDate, "Departure date");
-  const [existing] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq10(hhrBookings.bookingCode, bookingCode));
+  const [existing] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq11(hhrBookings.bookingCode, bookingCode));
   if (existing) throw new Error(`Booking code ${bookingCode} already exists.`);
   for (const [id, label] of [[input.bookingId, "Booking"], [input.clientId, "Client"], [input.vendorId, "Vendor"]]) {
     if (!id) continue;
     const table = label === "Booking" ? bookings : parties;
-    const [row] = await db.select({ id: table.id }).from(table).where(eq10(table.id, id));
+    const [row] = await db.select({ id: table.id }).from(table).where(eq11(table.id, id));
     if (!row) throw new Error(`${label} not found.`);
   }
   if (input.clientId && input.vendorId && input.clientId === input.vendorId) throw new Error("Client and vendor must differ.");
@@ -18015,7 +21864,7 @@ async function createHhrBooking(input) {
       if (!originalTicketNumber || originalTicketNumber.length > 240) throw new Error("Original ticket number is required and must be 240 characters or fewer.");
       const sourceDocumentId = ticket.sourceDocumentId ? Number(ticket.sourceDocumentId) : null;
       if (sourceDocumentId) {
-        const [sourceDoc] = await tx.select({ id: hhrSourceDocuments.id, hhrBookingId: hhrSourceDocuments.hhrBookingId }).from(hhrSourceDocuments).where(eq10(hhrSourceDocuments.id, sourceDocumentId));
+        const [sourceDoc] = await tx.select({ id: hhrSourceDocuments.id, hhrBookingId: hhrSourceDocuments.hhrBookingId }).from(hhrSourceDocuments).where(eq11(hhrSourceDocuments.id, sourceDocumentId));
         if (!sourceDoc || sourceDoc.hhrBookingId !== booking.id) throw new Error("Ticket source document must belong to the same HHR booking.");
       }
       const fareCurrency = String(ticket.fareCurrency ?? booking.currency).toUpperCase();
@@ -18052,13 +21901,13 @@ async function createHhrBooking(input) {
 }
 async function getHhrBookingTreeByCode(bookingCode) {
   const code = normalizeBookingCode(bookingCode);
-  const [booking] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq10(hhrBookings.bookingCode, code));
+  const [booking] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq11(hhrBookings.bookingCode, code));
   if (!booking) throw new Error(`HHR booking ${code} not found.`);
   return loadTree(booking.id);
 }
 async function addHhrSourceDocument(hhrBookingId, input) {
   const id = Number(hhrBookingId);
-  const [booking] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq10(hhrBookings.id, id));
+  const [booking] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq11(hhrBookings.id, id));
   if (!booking) throw new Error("HHR booking not found.");
   const documentType = assertStatus(input.documentType, HHR_DOCUMENT_TYPES, "OTHER", "document type");
   const source = assertStatus(input.source, HHR_SOURCES, "IMPORT", "document source");
@@ -18103,13 +21952,13 @@ async function updateHhrSourceDocumentProcessing(id, patch) {
   const pageCount = patch.pageCount === void 0 ? void 0 : patch.pageCount === null ? null : Math.floor(Number(patch.pageCount));
   if (pageCount !== void 0 && pageCount !== null && (!Number.isInteger(pageCount) || pageCount < 1 || pageCount > 1e4)) throw new Error("Page count must be 1\u201310000 or null.");
   return db.transaction(async (tx) => {
-    const [current] = await tx.select().from(hhrSourceDocuments).where(eq10(hhrSourceDocuments.id, docId)).for("update");
+    const [current] = await tx.select().from(hhrSourceDocuments).where(eq11(hhrSourceDocuments.id, docId)).for("update");
     if (!current) throw new Error("HHR source document not found.");
     const status = requested === "PROCESSING_ERROR" || PROCESSING_RANK[requested] < PROCESSING_RANK[current.processingStatus] ? current.processingStatus : requested;
     const [updated] = await tx.update(hhrSourceDocuments).set({
       processingStatus: status,
       ...pageCount !== void 0 ? { pageCount: pageCount ?? current.pageCount } : {}
-    }).where(eq10(hhrSourceDocuments.id, docId)).returning();
+    }).where(eq11(hhrSourceDocuments.id, docId)).returning();
     return updated;
   });
 }
@@ -18144,7 +21993,7 @@ var init_hhr = __esm({
 });
 
 // src/lib/hhr-manage.ts
-import { asc as asc11, sql as sql10 } from "drizzle-orm";
+import { asc as asc12, sql as sql10 } from "drizzle-orm";
 function parseJson(value, fallback) {
   try {
     return value ? JSON.parse(value) : fallback;
@@ -18154,9 +22003,9 @@ function parseJson(value, fallback) {
 }
 async function getHhrManageData() {
   const [bookingRows, passengerRows, ticketRows, reconRows, ocrRows, qrRows, docRows, linkedRows, preRows] = await Promise.all([
-    db.select().from(hhrBookings).orderBy(asc11(hhrBookings.id)),
-    db.select().from(hhrPassengers).orderBy(asc11(hhrPassengers.id)),
-    db.select().from(hhrTickets).orderBy(asc11(hhrTickets.id)),
+    db.select().from(hhrBookings).orderBy(asc12(hhrBookings.id)),
+    db.select().from(hhrPassengers).orderBy(asc12(hhrPassengers.id)),
+    db.select().from(hhrTickets).orderBy(asc12(hhrTickets.id)),
     db.select({
       id: hhrReconciliations.id,
       ticketId: hhrReconciliations.ticketId,
@@ -18172,7 +22021,7 @@ async function getHhrManageData() {
       createdTicket: hhrReconciliations.createdTicket,
       baseIssuesJson: hhrReconciliations.baseIssuesJson,
       dupIssuesJson: hhrReconciliations.dupIssuesJson
-    }).from(hhrReconciliations).orderBy(asc11(hhrReconciliations.id)),
+    }).from(hhrReconciliations).orderBy(asc12(hhrReconciliations.id)),
     db.select({ id: hhrOcrResults.id, engine: hhrOcrResults.engine, meanConfidence: hhrOcrResults.meanConfidence, fieldsFound: hhrOcrResults.fieldsFound, rawTextLength: sql10`char_length(${hhrOcrResults.rawText})`, pagesTotal: hhrOcrResults.pagesTotal, normalizedJson: hhrOcrResults.normalizedJson }).from(hhrOcrResults),
     db.select({ id: hhrQrAssets.id, sourceDocumentId: hhrQrAssets.sourceDocumentId, page: hhrQrAssets.qrPage, index: hhrQrAssets.qrIndex, status: hhrQrAssets.qrDecodeStatus, rawPayload: hhrQrAssets.qrRawPayload, payloadB64: hhrQrAssets.qrPayloadB64, payloadChecksum: hhrQrAssets.qrPayloadChecksum, imageChecksum: hhrQrAssets.qrImageChecksum, imageSize: hhrQrAssets.qrImageSize }).from(hhrQrAssets),
     db.select({ id: hhrSourceDocuments.id, hhrBookingId: hhrSourceDocuments.hhrBookingId, fileName: hhrSourceDocuments.fileName }).from(hhrSourceDocuments),
@@ -18374,687 +22223,8 @@ var init_hhr_manage = __esm({
   }
 });
 
-// src/lib/hhr-qr-engine.ts
-import { createHash as createHash3 } from "node:crypto";
-import { createRequire } from "node:module";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
-import jsQR from "jsqr";
-function canvasLib() {
-  if (!canvasModule) canvasModule = runtimeRequire("@napi-rs/canvas");
-  return canvasModule;
-}
-function pdfjsLib() {
-  if (!pdfjsPromise) {
-    const file = path.join(process.cwd(), "node_modules", "pdfjs-dist", "legacy", "build", "pdf.mjs");
-    pdfjsPromise = import(
-      /* @vite-ignore */
-      pathToFileURL(file).href
-    );
-  }
-  return pdfjsPromise;
-}
-async function openPdfDocument(bytes) {
-  const pdfjs = await pdfjsLib();
-  const loading = pdfjs.getDocument({
-    data: new Uint8Array(bytes),
-    isEvalSupported: false,
-    useSystemFonts: false,
-    disableFontFace: true,
-    verbosity: 0,
-    standardFontDataUrl: `${path.join(process.cwd(), "node_modules", "pdfjs-dist", "standard_fonts")}${path.sep}`
-  });
-  try {
-    const pdf = await loading.promise;
-    return { pdfjs, loading, pdf };
-  } catch {
-    await loading.destroy().catch(() => void 0);
-    throw new QrProcessingError("PDF tidak dapat dibaca (rusak atau terkunci).");
-  }
-}
-function detectFileKind(bytes) {
-  if (bytes.length >= 5 && bytes.subarray(0, 5).toString("latin1") === "%PDF-") return "pdf";
-  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "png";
-  if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpeg";
-  return null;
-}
-function computeIntegerUpscaleFactor(width, height, targetMin = MIN_HD_QR_DIMENSION, maxDim = MAX_HD_QR_DIMENSION) {
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 1;
-  const maxSide = Math.max(width, height);
-  if (maxSide >= targetMin) return 1;
-  const maxAllowed = Math.max(1, Math.floor(maxDim / maxSide));
-  return Math.max(1, Math.min(Math.ceil(targetMin / maxSide), maxAllowed));
-}
-function integerNearestUpscaleRgba(rgba, width, height, factor) {
-  if (factor <= 1) return { rgba, width, height };
-  const outW = width * factor;
-  const outH = height * factor;
-  const out = new Uint8ClampedArray(outW * outH * 4);
-  for (let y = 0; y < height; y += 1) {
-    const srcRow = y * width * 4;
-    const dstRowStart = y * factor * outW * 4;
-    for (let x = 0; x < width; x += 1) {
-      const si = srcRow + x * 4;
-      const r = rgba[si];
-      const g = rgba[si + 1];
-      const b = rgba[si + 2];
-      const a = rgba[si + 3];
-      const dstColStart = dstRowStart + x * factor * 4;
-      for (let dx = 0; dx < factor; dx += 1) {
-        const di = dstColStart + dx * 4;
-        out[di] = r;
-        out[di + 1] = g;
-        out[di + 2] = b;
-        out[di + 3] = a;
-      }
-    }
-    const rowSlice = out.subarray(dstRowStart, dstRowStart + outW * 4);
-    for (let dy = 1; dy < factor; dy += 1) {
-      out.set(rowSlice, dstRowStart + dy * outW * 4);
-    }
-  }
-  return { rgba: out, width: outW, height: outH };
-}
-function invertRgba(rgba) {
-  const out = new Uint8ClampedArray(rgba.length);
-  for (let i = 0; i < rgba.length; i += 4) {
-    out[i] = 255 - rgba[i];
-    out[i + 1] = 255 - rgba[i + 1];
-    out[i + 2] = 255 - rgba[i + 2];
-    out[i + 3] = rgba[i + 3];
-  }
-  return out;
-}
-function ensureMinimumQuietZone(rgba, width, height, version) {
-  let minX = width;
-  let maxX = -1;
-  let minY = height;
-  let maxY = -1;
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const i = (y * width + x) * 4;
-      if (rgba[i + 3] < 64) continue;
-      const luma = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
-      if (luma < 128) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-  if (maxX < minX || maxY < minY) return { rgba, width, height, padded: false };
-  const span = Math.max(maxX - minX + 1, maxY - minY + 1);
-  const modules = 17 + 4 * Math.max(1, Math.min(40, version));
-  const modulePx = span / modules;
-  const required = Math.min(Math.max(4, Math.ceil(modulePx * 4)), Math.ceil(Math.max(width, height) * 0.15), 64);
-  const padLeft = Math.max(0, required - minX);
-  const padRight = Math.max(0, required - (width - 1 - maxX));
-  const padTop = Math.max(0, required - minY);
-  const padBottom = Math.max(0, required - (height - 1 - maxY));
-  if (padLeft === 0 && padRight === 0 && padTop === 0 && padBottom === 0) {
-    return { rgba, width, height, padded: false };
-  }
-  const outW = width + padLeft + padRight;
-  const outH = height + padTop + padBottom;
-  const out = new Uint8ClampedArray(outW * outH * 4);
-  out.fill(255);
-  for (let y = 0; y < height; y += 1) {
-    const srcStart = y * width * 4;
-    const dstStart = ((y + padTop) * outW + padLeft) * 4;
-    out.set(rgba.subarray(srcStart, srcStart + width * 4), dstStart);
-  }
-  return { rgba: out, width: outW, height: outH, padded: true };
-}
-function encodeRgbaPng(rgba, width, height) {
-  const canvas = canvasLib().createCanvas(width, height);
-  const ctx = canvas.getContext("2d");
-  const imgData = ctx.createImageData(width, height);
-  imgData.data.set(rgba);
-  ctx.putImageData(imgData, 0, 0);
-  return canvas.toBuffer("image/png");
-}
-function decodePixels(data, width, height, inversion, offset = { x: 0, y: 0 }, scale = 1) {
-  let result;
-  try {
-    result = jsQR(data, width, height, { inversionAttempts: inversion });
-  } catch {
-    return null;
-  }
-  if (!result) return null;
-  if (!result.binaryData || result.binaryData.length === 0) return null;
-  const l = result.location;
-  const corners = [l.topLeftCorner, l.topRightCorner, l.bottomRightCorner, l.bottomLeftCorner].map((p) => ({ x: p.x / scale + offset.x, y: p.y / scale + offset.y }));
-  return { data: result.data, bytes: Buffer.from(result.binaryData), corners, version: result.version };
-}
-function newWhiteCanvas(width, height) {
-  const canvas = canvasLib().createCanvas(width, height);
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, width, height);
-  return { canvas, ctx };
-}
-function copyCanvas(source) {
-  const { canvas, ctx } = newWhiteCanvas(source.width, source.height);
-  ctx.drawImage(source, 0, 0);
-  return { canvas, ctx };
-}
-function decodeFull(canvas, factor, inversion) {
-  if (factor === 1) {
-    const ctx2 = canvas.getContext("2d");
-    return decodePixels(ctx2.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height, inversion);
-  }
-  const width = Math.max(32, Math.round(canvas.width * factor));
-  const height = Math.max(32, Math.round(canvas.height * factor));
-  const { ctx } = newWhiteCanvas(width, height);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(canvas, 0, 0, width, height);
-  return decodePixels(ctx.getImageData(0, 0, width, height).data, width, height, inversion, { x: 0, y: 0 }, width / canvas.width);
-}
-function decodeTiles(canvas, grid, inversion) {
-  const ctx = canvas.getContext("2d");
-  const stepX = Math.ceil(canvas.width / grid);
-  const stepY = Math.ceil(canvas.height / grid);
-  const overlapX = Math.round(stepX * 0.25);
-  const overlapY = Math.round(stepY * 0.25);
-  for (let row = 0; row < grid; row += 1) {
-    for (let col = 0; col < grid; col += 1) {
-      const x = Math.max(0, col * stepX - overlapX);
-      const y = Math.max(0, row * stepY - overlapY);
-      const width = Math.min(canvas.width, (col + 1) * stepX + overlapX) - x;
-      const height = Math.min(canvas.height, (row + 1) * stepY + overlapY) - y;
-      if (width < 48 || height < 48) continue;
-      const found = decodePixels(ctx.getImageData(x, y, width, height).data, width, height, inversion, { x, y });
-      if (found) return found;
-    }
-  }
-  return null;
-}
-function decodeOtsu(canvas, inversion) {
-  if (canvas.width * canvas.height > 8e6) return null;
-  const ctx = canvas.getContext("2d");
-  const src = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-  const total = canvas.width * canvas.height;
-  const hist = new Uint32Array(256);
-  const gray = new Uint8Array(total);
-  for (let i = 0, p = 0; p < total; i += 4, p += 1) {
-    const l = Math.round(0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2]);
-    gray[p] = l;
-    hist[l] += 1;
-  }
-  let sum = 0;
-  for (let t = 0; t < 256; t += 1) sum += t * hist[t];
-  let sumB = 0;
-  let wB = 0;
-  let maxVar = -1;
-  let threshold = 128;
-  for (let t = 0; t < 256; t += 1) {
-    wB += hist[t];
-    if (wB === 0) continue;
-    const wF = total - wB;
-    if (wF === 0) break;
-    sumB += t * hist[t];
-    const mB = sumB / wB;
-    const mF = (sum - sumB) / wF;
-    const between = wB * wF * (mB - mF) * (mB - mF);
-    if (between > maxVar) {
-      maxVar = between;
-      threshold = t;
-    }
-  }
-  const bin = new Uint8ClampedArray(src.length);
-  for (let i = 0, p = 0; p < total; i += 4, p += 1) {
-    const v = gray[p] <= threshold ? 0 : 255;
-    bin[i] = v;
-    bin[i + 1] = v;
-    bin[i + 2] = v;
-    bin[i + 3] = 255;
-  }
-  return decodePixels(bin, canvas.width, canvas.height, inversion);
-}
-function findOneQr(work, pageHasQr, deadline) {
-  const attempts = [
-    () => decodeFull(work, 1, "dontInvert"),
-    () => decodeFull(work, 0.5, "dontInvert"),
-    () => decodeTiles(work, 2, "dontInvert")
-  ];
-  if (!pageHasQr) {
-    if (work.width * work.height <= 25e5) {
-      attempts.push(() => decodeFull(work, 1.5, "dontInvert"));
-    }
-    attempts.push(
-      () => decodeFull(work, 0.35, "dontInvert"),
-      () => decodeOtsu(work, "dontInvert"),
-      () => decodeFull(work, 1, "attemptBoth"),
-      () => decodeFull(work, 0.5, "attemptBoth"),
-      () => decodeTiles(work, 2, "attemptBoth"),
-      () => decodeTiles(work, 3, "dontInvert")
-    );
-  }
-  for (const attempt of attempts) {
-    if (Date.now() >= deadline) break;
-    const found = attempt();
-    if (found) return found;
-  }
-  return null;
-}
-function boundsOf(corners, version, padModules, width, height) {
-  const xs = corners.map((p) => p.x);
-  const ys = corners.map((p) => p.y);
-  const side = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y);
-  const modules = 17 + 4 * Math.max(1, version);
-  const modulePx = side / modules;
-  const pad = Math.ceil(modulePx * padModules);
-  const x = Math.max(0, Math.floor(Math.min(...xs)) - pad);
-  const y = Math.max(0, Math.floor(Math.min(...ys)) - pad);
-  const x2 = Math.min(width, Math.ceil(Math.max(...xs)) + pad);
-  const y2 = Math.min(height, Math.ceil(Math.max(...ys)) + pad);
-  return { x, y, width: Math.max(1, x2 - x), height: Math.max(1, y2 - y) };
-}
-function cropPng(original, box, version) {
-  const source = original.getContext("2d").getImageData(box.x, box.y, box.width, box.height);
-  const touchesEdge = box.x === 0 || box.y === 0 || box.x + box.width >= original.width || box.y + box.height >= original.height;
-  if (touchesEdge) {
-    const padded = ensureMinimumQuietZone(source.data, box.width, box.height, version);
-    if (padded.padded) {
-      return { image: encodeRgbaPng(padded.rgba, padded.width, padded.height), width: padded.width, height: padded.height };
-    }
-  }
-  const target = canvasLib().createCanvas(box.width, box.height);
-  target.getContext("2d").putImageData(source, 0, 0);
-  return { image: target.toBuffer("image/png"), width: box.width, height: box.height };
-}
-async function verifyCrop(png, expected) {
-  try {
-    const image = await canvasLib().loadImage(png);
-    const { canvas, ctx } = newWhiteCanvas(image.width, image.height);
-    ctx.drawImage(image, 0, 0);
-    const first = image.width > 640 || image.height > 640 ? decodeFull(canvas, 0.5, "dontInvert") ?? decodeFull(canvas, 1, "dontInvert") : decodeFull(canvas, 1, "dontInvert") ?? decodeFull(canvas, 0.5, "dontInvert");
-    const found = first ?? decodeFull(canvas, 1, "attemptBoth") ?? decodeFull(canvas, 0.5, "attemptBoth");
-    return !!found && found.bytes.equals(expected);
-  } catch {
-    return false;
-  }
-}
-function pdfImageObjToRgba(obj) {
-  const width = obj.width ?? 0;
-  const height = obj.height ?? 0;
-  if (width <= 0 || height <= 0) return null;
-  if (obj.bitmap) {
-    const { ctx } = newWhiteCanvas(width, height);
-    ctx.drawImage(obj.bitmap, 0, 0);
-    return ctx.getImageData(0, 0, width, height).data;
-  }
-  const data = obj.data;
-  if (!data) return null;
-  if (obj.kind === 1) {
-    const stride = Math.ceil(width / 8);
-    if (data.length < stride * height) return null;
-    const out = new Uint8ClampedArray(width * height * 4);
-    for (let y = 0; y < height; y += 1) {
-      const rowOff = y * stride;
-      for (let x = 0; x < width; x += 1) {
-        const bit = data[rowOff + (x >> 3)] >> 7 - (x & 7) & 1;
-        const v = bit ? 255 : 0;
-        const o = (y * width + x) * 4;
-        out[o] = v;
-        out[o + 1] = v;
-        out[o + 2] = v;
-        out[o + 3] = 255;
-      }
-    }
-    return out;
-  }
-  if (obj.kind === 2 && data.length >= width * height * 3) {
-    const out = new Uint8ClampedArray(width * height * 4);
-    for (let i = 0, j = 0; i < width * height; i += 1, j += 3) {
-      const o = i * 4;
-      out[o] = data[j];
-      out[o + 1] = data[j + 1];
-      out[o + 2] = data[j + 2];
-      out[o + 3] = 255;
-    }
-    return out;
-  }
-  if (data.length === width * height * 4) {
-    const out = new Uint8ClampedArray(data.length);
-    for (let i = 0; i < data.length; i += 4) {
-      const a = data[i + 3] / 255;
-      const inv = 1 - a;
-      out[i] = Math.round(data[i] * a + 255 * inv);
-      out[i + 1] = Math.round(data[i + 1] * a + 255 * inv);
-      out[i + 2] = Math.round(data[i + 2] * a + 255 * inv);
-      out[i + 3] = 255;
-    }
-    return out;
-  }
-  if (data.length === width * height) {
-    const out = new Uint8ClampedArray(width * height * 4);
-    for (let i = 0; i < data.length; i += 1) {
-      const o = i * 4;
-      const v = data[i];
-      out[o] = v;
-      out[o + 1] = v;
-      out[o + 2] = v;
-      out[o + 3] = 255;
-    }
-    return out;
-  }
-  return null;
-}
-async function extractPdfPageNativeQrObjects(page, ops, alreadyRendered) {
-  const imageOps = new Set(
-    [ops?.paintImageXObject, ops?.paintImageMaskXObject, ops?.paintImageXObjectRepeat].filter(
-      (n2) => typeof n2 === "number"
-    )
-  );
-  if (!imageOps.size) return [];
-  const opList = await page.getOperatorList();
-  const names = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (let i = 0; i < opList.fnArray.length; i += 1) {
-    if (!imageOps.has(opList.fnArray[i])) continue;
-    const name = opList.argsArray[i]?.[0];
-    if (typeof name === "string" && name && !seen.has(name)) {
-      seen.add(name);
-      names.push(name);
-    }
-  }
-  if (!names.length) return [];
-  if (!alreadyRendered && names.some((name) => !page.objs.has(name))) {
-    const vp = page.getViewport({ scale: 0.25 });
-    const { canvas, ctx } = newWhiteCanvas(Math.max(1, Math.ceil(vp.width)), Math.max(1, Math.ceil(vp.height)));
-    await page.render({ canvasContext: ctx, canvas, viewport: vp }).promise;
-  }
-  const matches = [];
-  for (const name of names) {
-    if (!page.objs.has(name)) continue;
-    let obj;
-    try {
-      obj = page.objs.get(name);
-    } catch {
-      continue;
-    }
-    const width = obj?.width ?? 0;
-    const height = obj?.height ?? 0;
-    if (width < 21 || height < 21 || width > 1600 || height > 1600) continue;
-    let rgba = pdfImageObjToRgba(obj);
-    if (!rgba) continue;
-    let found = decodePixels(rgba, width, height, "dontInvert");
-    if (!found && Math.max(width, height) < 200) {
-      const up = integerNearestUpscaleRgba(rgba, width, height, 4);
-      found = decodePixels(up.rgba, up.width, up.height, "dontInvert");
-    }
-    if (!found) {
-      found = decodePixels(rgba, width, height, "attemptBoth");
-      if (!found && Math.max(width, height) < 200) {
-        const up = integerNearestUpscaleRgba(rgba, width, height, 4);
-        found = decodePixels(up.rgba, up.width, up.height, "attemptBoth");
-      }
-      if (found) {
-        rgba = invertRgba(rgba);
-      }
-    }
-    if (found) {
-      matches.push({ rgba, width, height, found });
-    }
-  }
-  return matches;
-}
-async function renderPdfRegionHighDpi(page, box, sourceRenderScale, targetMin) {
-  if (!Number.isFinite(sourceRenderScale) || sourceRenderScale <= 0) return null;
-  const maxBoxSide = Math.max(box.width, box.height);
-  if (maxBoxSide <= 0) return null;
-  const desiredRatio = Math.max(1, targetMin / maxBoxSide);
-  const maxScaleByCap = 20 / sourceRenderScale;
-  const maxScaleByDim = MAX_HD_QR_DIMENSION / maxBoxSide;
-  const ratio = Math.min(desiredRatio, maxScaleByCap, maxScaleByDim);
-  if (ratio <= 1.05) return null;
-  const hdScale = sourceRenderScale * ratio;
-  const destX = Math.floor(box.x * ratio);
-  const destY = Math.floor(box.y * ratio);
-  const destW = Math.min(MAX_HD_QR_DIMENSION, Math.max(1, Math.ceil(box.width * ratio)));
-  const destH = Math.min(MAX_HD_QR_DIMENSION, Math.max(1, Math.ceil(box.height * ratio)));
-  if (destW * destH > MAX_HD_QR_DIMENSION * MAX_HD_QR_DIMENSION) return null;
-  const viewport = page.getViewport({ scale: hdScale });
-  const { canvas, ctx } = newWhiteCanvas(destW, destH);
-  await page.render({
-    canvasContext: ctx,
-    canvas,
-    viewport,
-    transform: [1, 0, 0, 1, -destX, -destY]
-  }).promise;
-  return { png: canvas.toBuffer("image/png"), width: destW, height: destH };
-}
-async function buildHdQrPng(params) {
-  const targetMin = Math.max(256, Math.min(MAX_HD_QR_DIMENSION, params.targetMinDim ?? MIN_HD_QR_DIMENSION));
-  const storedImg = await canvasLib().loadImage(params.storedPng);
-  const origW = storedImg.width;
-  const origH = storedImg.height;
-  const expected = params.expectedPayloadBytes;
-  const checkPayload = async (png) => {
-    if (!expected || expected.length === 0) return true;
-    return verifyCrop(png, expected);
-  };
-  if (params.sourcePdfBytes && detectFileKind(params.sourcePdfBytes) === "pdf" && params.sourcePage && Number.isInteger(params.sourcePage) && params.sourcePage >= 1) {
-    let loading = null;
-    try {
-      const opened = await openPdfDocument(params.sourcePdfBytes);
-      loading = opened.loading;
-      if (params.sourcePage <= opened.pdf.numPages) {
-        const page = await opened.pdf.getPage(params.sourcePage);
-        try {
-          if (expected && expected.length > 0) {
-            const nativeCandidates = await extractPdfPageNativeQrObjects(page, opened.pdfjs.OPS, false);
-            const matched = nativeCandidates.find((c) => c.found.bytes.equals(expected));
-            if (matched) {
-              const qz2 = ensureMinimumQuietZone(matched.rgba, matched.width, matched.height, matched.found.version);
-              const factor2 = computeIntegerUpscaleFactor(qz2.width, qz2.height, targetMin, MAX_HD_QR_DIMENSION);
-              const up = integerNearestUpscaleRgba(qz2.rgba, qz2.width, qz2.height, factor2);
-              const hdPng = encodeRgbaPng(up.rgba, up.width, up.height);
-              if (await checkPayload(hdPng)) {
-                return {
-                  image: hdPng,
-                  width: up.width,
-                  height: up.height,
-                  originalWidth: matched.width,
-                  originalHeight: matched.height,
-                  scaleFactor: factor2,
-                  source: "pdf-xobject-native",
-                  verified: true
-                };
-              }
-            }
-          }
-          if (Math.max(origW, origH) < targetMin && params.meta?.box && params.meta?.renderScale) {
-            const rendered = await renderPdfRegionHighDpi(page, params.meta.box, params.meta.renderScale, targetMin);
-            if (rendered && await checkPayload(rendered.png)) {
-              return {
-                image: rendered.png,
-                width: rendered.width,
-                height: rendered.height,
-                originalWidth: origW,
-                originalHeight: origH,
-                scaleFactor: Math.round(rendered.width / Math.max(1, origW) * 100) / 100,
-                source: "pdf-high-dpi",
-                verified: true
-              };
-            }
-          }
-        } finally {
-          page.cleanup();
-        }
-      }
-    } catch {
-    } finally {
-      if (loading) await loading.destroy().catch(() => void 0);
-    }
-  }
-  const { canvas, ctx } = newWhiteCanvas(origW, origH);
-  ctx.drawImage(storedImg, 0, 0);
-  const rawRgba = ctx.getImageData(0, 0, origW, origH).data;
-  const decoded = decodeFull(canvas, 1, "dontInvert") ?? decodeFull(canvas, 1, "attemptBoth");
-  const version = decoded?.version ?? 7;
-  const qz = ensureMinimumQuietZone(rawRgba, origW, origH, version);
-  const factor = computeIntegerUpscaleFactor(qz.width, qz.height, targetMin, MAX_HD_QR_DIMENSION);
-  if (factor > 1 || qz.padded) {
-    const up = integerNearestUpscaleRgba(qz.rgba, qz.width, qz.height, factor);
-    const hdPng = encodeRgbaPng(up.rgba, up.width, up.height);
-    if (await checkPayload(hdPng)) {
-      return {
-        image: hdPng,
-        width: up.width,
-        height: up.height,
-        originalWidth: origW,
-        originalHeight: origH,
-        scaleFactor: factor,
-        source: "integer-upscale",
-        verified: true
-      };
-    }
-  }
-  return {
-    image: params.storedPng,
-    width: origW,
-    height: origH,
-    originalWidth: origW,
-    originalHeight: origH,
-    scaleFactor: 1,
-    source: "original",
-    verified: !!decoded && (!expected || decoded.bytes.equals(expected))
-  };
-}
-async function scanCanvas(original, page, renderScale, maxQr, deadline, nativePdfQrs = []) {
-  const work = copyCanvas(original);
-  const results = [];
-  let index2 = 0;
-  while (index2 < maxQr && Date.now() < deadline) {
-    const found = findOneQr(work.canvas, index2 > 0, deadline);
-    if (!found) break;
-    index2 += 1;
-    let box = boundsOf(found.corners, found.version, 5, original.width, original.height);
-    let cropped = cropPng(original, box, found.version);
-    let verified = await verifyCrop(cropped.image, found.bytes);
-    for (const pad of [8, 12]) {
-      if (verified) break;
-      box = boundsOf(found.corners, found.version, pad, original.width, original.height);
-      cropped = cropPng(original, box, found.version);
-      verified = await verifyCrop(cropped.image, found.bytes);
-    }
-    if (nativePdfQrs.length > 0) {
-      const nativeMatch = nativePdfQrs.find((n2) => n2.found.bytes.equals(found.bytes));
-      if (nativeMatch) {
-        const qz = ensureMinimumQuietZone(nativeMatch.rgba, nativeMatch.width, nativeMatch.height, nativeMatch.found.version);
-        const nativePng = encodeRgbaPng(qz.rgba, qz.width, qz.height);
-        if (await verifyCrop(nativePng, found.bytes)) {
-          cropped = { image: nativePng, width: qz.width, height: qz.height };
-          verified = true;
-        }
-      }
-    }
-    results.push({
-      page,
-      index: index2,
-      status: "DECODED",
-      payload: found.data,
-      payloadBytes: found.bytes,
-      image: cropped.image,
-      imageWidth: cropped.width,
-      imageHeight: cropped.height,
-      box,
-      pageWidth: original.width,
-      pageHeight: original.height,
-      renderScale,
-      verified,
-      version: found.version
-    });
-    const mask = boundsOf(found.corners, found.version, 6, work.canvas.width, work.canvas.height);
-    work.ctx.fillStyle = "#ffffff";
-    work.ctx.fillRect(mask.x, mask.y, mask.width, mask.height);
-  }
-  if (!results.length) results.push({ page, index: 0, status: "QR_NOT_FOUND", pageWidth: original.width, pageHeight: original.height, renderScale });
-  return results;
-}
-async function scanFileForQr(bytes, declaredMime, options = {}) {
-  const started = Date.now();
-  const deadline = started + (options.deadlineMs ?? DEFAULT_DEADLINE_MS);
-  const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
-  const maxQr = options.maxQrPerPage ?? DEFAULT_MAX_QR_PER_PAGE;
-  const kind = detectFileKind(bytes);
-  if (!kind) throw new QrProcessingError("Isi file bukan PDF, JPG, atau PNG yang valid.");
-  const declaredKind = declaredMime === "application/pdf" ? "pdf" : declaredMime === "image/png" ? "png" : declaredMime === "image/jpeg" ? "jpeg" : null;
-  if (declaredKind !== kind) throw new QrProcessingError("Isi file tidak sesuai dengan tipe yang dideklarasikan.");
-  if (kind !== "pdf") {
-    let image;
-    try {
-      image = await canvasLib().loadImage(bytes);
-    } catch {
-      throw new QrProcessingError("Gambar tidak dapat dibaca atau rusak.");
-    }
-    if (!image.width || !image.height) throw new QrProcessingError("Gambar tidak valid.");
-    if (image.width * image.height > MAX_IMAGE_PIXELS) throw new QrProcessingError("Resolusi gambar terlalu besar (maks 40 megapiksel).");
-    const { canvas, ctx } = newWhiteCanvas(image.width, image.height);
-    ctx.drawImage(image, 0, 0);
-    const findings = await scanCanvas(canvas, 1, 1, maxQr, deadline);
-    return { kind: "image", pagesTotal: 1, pagesProcessed: 1, truncated: false, findings, durationMs: Date.now() - started };
-  }
-  const { pdfjs, loading, pdf } = await openPdfDocument(bytes);
-  try {
-    const pagesTotal = pdf.numPages;
-    const limit = Math.min(pagesTotal, maxPages);
-    const findings = [];
-    let processed = 0;
-    for (let pageNumber = 1; pageNumber <= limit; pageNumber += 1) {
-      if (Date.now() >= deadline) break;
-      const page = await pdf.getPage(pageNumber);
-      const base = page.getViewport({ scale: 1 });
-      const scale = Math.min(4, Math.max(1.5, PDF_TARGET_LONG_SIDE / Math.max(base.width, base.height)));
-      const viewport = page.getViewport({ scale });
-      const width = Math.ceil(viewport.width);
-      const height = Math.ceil(viewport.height);
-      if (width * height > MAX_IMAGE_PIXELS) throw new QrProcessingError("Ukuran halaman PDF terlalu besar.");
-      const { canvas, ctx } = newWhiteCanvas(width, height);
-      await page.render({ canvasContext: ctx, canvas, viewport }).promise;
-      let nativePdfQrs = [];
-      try {
-        nativePdfQrs = await extractPdfPageNativeQrObjects(page, pdfjs.OPS, true);
-      } catch {
-        nativePdfQrs = [];
-      }
-      page.cleanup();
-      findings.push(...await scanCanvas(canvas, pageNumber, Math.round(scale * 1e3) / 1e3, maxQr, deadline, nativePdfQrs));
-      processed += 1;
-    }
-    return { kind: "pdf", pagesTotal, pagesProcessed: processed, truncated: processed < pagesTotal, findings, durationMs: Date.now() - started };
-  } catch (error) {
-    if (error instanceof QrProcessingError) throw error;
-    throw new QrProcessingError("PDF gagal diproses. Pastikan file tidak rusak.");
-  } finally {
-    await loading.destroy().catch(() => void 0);
-  }
-}
-var QrProcessingError, MIN_HD_QR_DIMENSION, MAX_HD_QR_DIMENSION, MAX_IMAGE_PIXELS, PDF_TARGET_LONG_SIDE, DEFAULT_MAX_PAGES, DEFAULT_DEADLINE_MS, DEFAULT_MAX_QR_PER_PAGE, runtimeRequire, canvasModule, pdfjsPromise, sha256;
-var init_hhr_qr_engine = __esm({
-  "src/lib/hhr-qr-engine.ts"() {
-    QrProcessingError = class extends Error {
-    };
-    MIN_HD_QR_DIMENSION = 1024;
-    MAX_HD_QR_DIMENSION = 2048;
-    MAX_IMAGE_PIXELS = 4e7;
-    PDF_TARGET_LONG_SIDE = 2800;
-    DEFAULT_MAX_PAGES = 20;
-    DEFAULT_DEADLINE_MS = 6e4;
-    DEFAULT_MAX_QR_PER_PAGE = 8;
-    runtimeRequire = createRequire(path.join(process.cwd(), "package.json"));
-    canvasModule = null;
-    pdfjsPromise = null;
-    sha256 = (bytes) => createHash3("sha256").update(bytes).digest("hex");
-  }
-});
-
 // src/lib/hhr-qr.ts
-import { and as and5, asc as asc12, eq as eq12, sql as sql11 } from "drizzle-orm";
+import { and as and7, asc as asc13, eq as eq13, sql as sql11 } from "drizzle-orm";
 async function ensureHhrQrImmutabilityGuard() {
   return Promise.resolve();
 }
@@ -19130,7 +22300,7 @@ async function loadViews(sourceDocumentId) {
     imageChecksum: hhrQrAssets.qrImageChecksum,
     bbox: hhrQrAssets.qrBbox,
     createdAt: hhrQrAssets.createdAt
-  }).from(hhrQrAssets).where(eq12(hhrQrAssets.sourceDocumentId, sourceDocumentId)).orderBy(asc12(hhrQrAssets.qrPage), asc12(hhrQrAssets.qrIndex));
+  }).from(hhrQrAssets).where(eq13(hhrQrAssets.sourceDocumentId, sourceDocumentId)).orderBy(asc13(hhrQrAssets.qrPage), asc13(hhrQrAssets.qrIndex));
   let docMeta = {};
   const views = rows.map((row) => {
     const meta = parseMeta(row.bbox);
@@ -19159,7 +22329,7 @@ async function loadViews(sourceDocumentId) {
 }
 async function buildExtraction(doc, alreadyExtracted) {
   const { views, meta } = await loadViews(doc.id);
-  const [booking] = await db.select({ bookingCode: hhrBookings.bookingCode }).from(hhrBookings).where(eq12(hhrBookings.id, doc.hhrBookingId));
+  const [booking] = await db.select({ bookingCode: hhrBookings.bookingCode }).from(hhrBookings).where(eq13(hhrBookings.id, doc.hhrBookingId));
   const decoded = views.filter((v) => v.status === "DECODED");
   return {
     sourceDocumentId: doc.id,
@@ -19186,18 +22356,18 @@ async function loadSourceDocument(id) {
     mimeType: hhrSourceDocuments.mimeType,
     fileData: hhrSourceDocuments.fileData,
     checksum: hhrSourceDocuments.checksum
-  }).from(hhrSourceDocuments).where(eq12(hhrSourceDocuments.id, id));
+  }).from(hhrSourceDocuments).where(eq13(hhrSourceDocuments.id, id));
   if (!doc) throw new HhrQrNotFoundError("Source document not found.");
   return doc;
 }
 async function getHhrQrExtraction(sourceDocumentId) {
   const doc = await loadSourceDocument(Number(sourceDocumentId));
-  const [any] = await db.select({ id: hhrQrAssets.id }).from(hhrQrAssets).where(eq12(hhrQrAssets.sourceDocumentId, doc.id)).limit(1);
+  const [any] = await db.select({ id: hhrQrAssets.id }).from(hhrQrAssets).where(eq13(hhrQrAssets.sourceDocumentId, doc.id)).limit(1);
   return any ? buildExtraction(doc, true) : null;
 }
 async function extractQrForSourceDocument(sourceDocumentId) {
   const doc = await loadSourceDocument(Number(sourceDocumentId));
-  const [existing] = await db.select({ id: hhrQrAssets.id }).from(hhrQrAssets).where(eq12(hhrQrAssets.sourceDocumentId, doc.id)).limit(1);
+  const [existing] = await db.select({ id: hhrQrAssets.id }).from(hhrQrAssets).where(eq13(hhrQrAssets.sourceDocumentId, doc.id)).limit(1);
   if (existing) return buildExtraction(doc, true);
   if (!doc.fileData || !doc.mimeType) throw new QrProcessingError("Dokumen sumber tidak memiliki file tersimpan.");
   const parsed = dataUrlBytes(doc.fileData);
@@ -19209,7 +22379,7 @@ async function extractQrForSourceDocument(sourceDocumentId) {
   await ensureHhrQrImmutabilityGuard();
   const created = await db.transaction(async (tx) => {
     await tx.execute(sql11`SELECT pg_advisory_xact_lock(7312, ${doc.id}::int)`);
-    const [again] = await tx.select({ id: hhrQrAssets.id }).from(hhrQrAssets).where(eq12(hhrQrAssets.sourceDocumentId, doc.id)).limit(1);
+    const [again] = await tx.select({ id: hhrQrAssets.id }).from(hhrQrAssets).where(eq13(hhrQrAssets.sourceDocumentId, doc.id)).limit(1);
     if (again) return false;
     await tx.insert(hhrQrAssets).values(rows);
     return true;
@@ -19219,7 +22389,7 @@ async function extractQrForSourceDocument(sourceDocumentId) {
 async function readHhrQrOriginalImage(assetId) {
   const id = Number(assetId);
   if (!Number.isInteger(id) || id <= 0) return null;
-  const [row] = await db.select({ image: hhrQrAssets.qrOriginalImage, mime: hhrQrAssets.qrImageMime, checksum: hhrQrAssets.qrImageChecksum }).from(hhrQrAssets).where(and5(eq12(hhrQrAssets.id, id), eq12(hhrQrAssets.qrDecodeStatus, "DECODED")));
+  const [row] = await db.select({ image: hhrQrAssets.qrOriginalImage, mime: hhrQrAssets.qrImageMime, checksum: hhrQrAssets.qrImageChecksum }).from(hhrQrAssets).where(and7(eq13(hhrQrAssets.id, id), eq13(hhrQrAssets.qrDecodeStatus, "DECODED")));
   if (!row?.image || !row.mime || !row.checksum) return null;
   const parsed = dataUrlBytes(row.image);
   if (!parsed || parsed.mimeType !== row.mime.toLowerCase()) return null;
@@ -19244,7 +22414,7 @@ async function readHhrQrHdImage(assetId) {
     checksum: hhrQrAssets.qrImageChecksum,
     payloadB64: hhrQrAssets.qrPayloadB64,
     bbox: hhrQrAssets.qrBbox
-  }).from(hhrQrAssets).where(and5(eq12(hhrQrAssets.id, id), eq12(hhrQrAssets.qrDecodeStatus, "DECODED")));
+  }).from(hhrQrAssets).where(and7(eq13(hhrQrAssets.id, id), eq13(hhrQrAssets.qrDecodeStatus, "DECODED")));
   if (!row?.image || !row.mime || !row.checksum) return null;
   const parsed = dataUrlBytes(row.image);
   if (!parsed || parsed.mimeType !== row.mime.toLowerCase()) return null;
@@ -19262,7 +22432,7 @@ async function readHhrQrHdImage(assetId) {
         mimeType: hhrSourceDocuments.mimeType,
         fileData: hhrSourceDocuments.fileData,
         checksum: hhrSourceDocuments.checksum
-      }).from(hhrSourceDocuments).where(eq12(hhrSourceDocuments.id, row.sourceDocumentId));
+      }).from(hhrSourceDocuments).where(eq13(hhrSourceDocuments.id, row.sourceDocumentId));
       if (doc?.mimeType === "application/pdf" && doc.fileData) {
         const parsedDoc = dataUrlBytes(doc.fileData);
         if (parsedDoc && (!doc.checksum || sha256(parsedDoc.bytes) === doc.checksum)) {
@@ -19563,245 +22733,6 @@ var init_hhr_ticket_model = __esm({
       { re: /\byanbu\b|\bynb\b/i, code: "YNB", name: "Yanbu", subLabel: "Yanbu Airport" },
       { re: /\bamman\b|\bamm\b/i, code: "AMM", name: "Amman", subLabel: "Queen Alia Airport" }
     ];
-  }
-});
-
-// src/lib/hhr-ocr-engine.ts
-import os from "node:os";
-import path2 from "node:path";
-import { createRequire as createRequire2 } from "node:module";
-import { pathToFileURL as pathToFileURL2 } from "node:url";
-function pdfjsLib2() {
-  if (!pdfjsPromise2) {
-    const file = path2.join(process.cwd(), "node_modules", "pdfjs-dist", "legacy", "build", "pdf.mjs");
-    pdfjsPromise2 = import(
-      /* @vite-ignore */
-      pathToFileURL2(file).href
-    );
-  }
-  return pdfjsPromise2;
-}
-function getWorker() {
-  if (!workerPromise) {
-    const { createWorker } = runtimeRequire2("tesseract.js");
-    const langPath = path2.join(process.cwd(), "node_modules", "@tesseract.js-data", "eng", "4.0.0_best_int");
-    workerPromise = createWorker(LANG, 1, {
-      langPath,
-      gzip: true,
-      cachePath: path2.join(os.tmpdir(), "tamima-tesseract"),
-      cacheMethod: "none",
-      errorHandler: () => void 0,
-      logger: () => void 0
-    }).catch((error) => {
-      workerPromise = null;
-      throw error;
-    });
-  }
-  return workerPromise;
-}
-async function resetWorker() {
-  const current = workerPromise;
-  workerPromise = null;
-  if (current) await current.then((worker) => worker.terminate()).catch(() => void 0);
-}
-function scheduleIdleShutdown() {
-  if (idleTimer) clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => {
-    void resetWorker();
-  }, 9e4);
-  idleTimer.unref?.();
-}
-function recognize(png) {
-  const job = queue.then(async () => {
-    const worker = await getWorker();
-    let timer;
-    try {
-      const result = await Promise.race([
-        worker.recognize(png, {}, { text: true, blocks: true }),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new OcrProcessingError("OCR melebihi batas waktu untuk satu halaman.")), PAGE_TIMEOUT_MS);
-        })
-      ]);
-      return result.data;
-    } catch (error) {
-      if (error instanceof OcrProcessingError) await resetWorker();
-      throw error;
-    } finally {
-      if (timer) clearTimeout(timer);
-      scheduleIdleShutdown();
-    }
-  });
-  queue = job.catch(() => void 0);
-  return job;
-}
-function detectKind(bytes) {
-  if (bytes.length >= 5 && bytes.subarray(0, 5).toString("latin1") === "%PDF-") return "pdf";
-  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "png";
-  if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpeg";
-  return null;
-}
-function whiteCanvas(width, height) {
-  const canvas = canvasLib2().createCanvas(width, height);
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, width, height);
-  return { canvas, ctx };
-}
-function meanOf(lines) {
-  const confs = lines.flatMap((l) => l.words).map((w) => w.conf).filter((c) => c !== null);
-  return confs.length ? round1(confs.reduce((a, b) => a + b, 0) / confs.length) : null;
-}
-async function ocrCanvas(canvas, page, scale, started) {
-  const data = await recognize(canvas.toBuffer("image/png"));
-  const lines = [];
-  for (const block of data.blocks ?? []) {
-    for (const paragraph of block.paragraphs) {
-      for (const line of paragraph.lines) {
-        const words = line.words.filter((w) => w.text.trim()).map((w) => ({ text: w.text.trim(), conf: round1(w.confidence), x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 }));
-        if (!words.length) continue;
-        lines.push({ text: words.map((w) => w.text).join(" "), conf: round1(line.confidence), words, x0: line.bbox.x0, y0: line.bbox.y0, x1: line.bbox.x1, y1: line.bbox.y1 });
-      }
-    }
-  }
-  lines.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
-  const rawText = (data.text ?? lines.map((l) => l.text).join("\n")).replace(/\0/g, "").replace(/\s+$/, "");
-  return { page, engine: "TESSERACT", lang: LANG, width: canvas.width, height: canvas.height, scale, lines, rawText, meanConfidence: meanOf(lines), durationMs: Date.now() - started };
-}
-function textLayerLines(items, pageHeight) {
-  const words = [];
-  for (const raw of items) {
-    const item = raw;
-    if (typeof item.str !== "string" || !Array.isArray(item.transform)) continue;
-    const cleanStr = item.str.replace(/\0/g, "").replace(/\s+/g, " ").trim();
-    if (!cleanStr) continue;
-    const h = Math.abs(item.height) || Math.abs(item.transform[3]) || 10;
-    const x0 = item.transform[4];
-    const y1 = pageHeight - item.transform[5];
-    words.push({ text: cleanStr, conf: null, x0, x1: x0 + (item.width || cleanStr.length * h * 0.5), y0: y1 - h, y1, h });
-  }
-  words.sort((a, b) => a.y1 - b.y1 || a.x0 - b.x0);
-  const rows = [];
-  for (const word of words) {
-    const row = rows.find((r) => Math.abs(r[0].y1 - word.y1) <= Math.max(2, Math.min(r[0].h, word.h) * 0.5));
-    if (row) row.push(word);
-    else rows.push([word]);
-  }
-  return rows.map((row) => {
-    row.sort((a, b) => a.x0 - b.x0);
-    const clean = row.map(({ h: _h, ...w }) => {
-      void _h;
-      return w;
-    });
-    return { text: clean.map((w) => w.text).join(" "), conf: null, words: clean, x0: Math.min(...clean.map((w) => w.x0)), y0: Math.min(...clean.map((w) => w.y0)), x1: Math.max(...clean.map((w) => w.x1)), y1: Math.max(...clean.map((w) => w.y1)) };
-  }).sort((a, b) => a.y1 - b.y1);
-}
-async function ocrFilePages(bytes, declaredMime, options = {}) {
-  const started = Date.now();
-  const deadline = started + (options.deadlineMs ?? DEFAULT_DEADLINE_MS2);
-  const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES2;
-  const kind = detectKind(bytes);
-  if (!kind) throw new OcrProcessingError("Isi file bukan PDF, JPG, atau PNG yang valid.");
-  const declared = declaredMime === "application/pdf" ? "pdf" : declaredMime === "image/png" ? "png" : declaredMime === "image/jpeg" ? "jpeg" : null;
-  if (declared !== kind) throw new OcrProcessingError("Isi file tidak sesuai dengan tipe yang dideklarasikan.");
-  const skip = options.skipPages ?? /* @__PURE__ */ new Set();
-  if (kind !== "pdf") {
-    if (skip.has(1) || options.onlyPages && !options.onlyPages.includes(1)) return { kind: "image", pagesTotal: 1, pages: [], remaining: [], cappedAt: null };
-    let image;
-    try {
-      image = await canvasLib2().loadImage(bytes);
-    } catch {
-      throw new OcrProcessingError("Gambar tidak dapat dibaca atau rusak.");
-    }
-    if (!image.width || !image.height) throw new OcrProcessingError("Gambar tidak valid.");
-    if (image.width * image.height > MAX_IMAGE_PIXELS2) throw new OcrProcessingError("Resolusi gambar terlalu besar (maks 40 megapiksel).");
-    const longSide = Math.max(image.width, image.height);
-    const scale = longSide < 1500 ? Math.min(3, 2e3 / longSide) : 1;
-    const { canvas, ctx } = whiteCanvas(Math.round(image.width * scale), Math.round(image.height * scale));
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-    const page = await ocrCanvas(canvas, 1, Math.round(scale * 1e3) / 1e3, Date.now());
-    return { kind: "image", pagesTotal: 1, pages: [page], remaining: [], cappedAt: null };
-  }
-  const pdfjs = await pdfjsLib2();
-  const loading = pdfjs.getDocument({
-    data: new Uint8Array(bytes),
-    isEvalSupported: false,
-    useSystemFonts: false,
-    disableFontFace: true,
-    verbosity: 0,
-    standardFontDataUrl: `${path2.join(process.cwd(), "node_modules", "pdfjs-dist", "standard_fonts")}${path2.sep}`
-  });
-  let pdf;
-  try {
-    pdf = await loading.promise;
-  } catch {
-    await loading.destroy().catch(() => void 0);
-    throw new OcrProcessingError("PDF tidak dapat dibaca (rusak atau terkunci).");
-  }
-  try {
-    const pagesTotal = pdf.numPages;
-    const limit = Math.min(pagesTotal, maxPages);
-    const wanted = Array.from({ length: limit }, (_, i) => i + 1).filter((n2) => !skip.has(n2) && (!options.onlyPages || options.onlyPages.includes(n2)));
-    const pages = [];
-    const remaining = [];
-    for (const pageNumber of wanted) {
-      if (Date.now() >= deadline) {
-        remaining.push(pageNumber);
-        continue;
-      }
-      const pageStarted = Date.now();
-      const page = await pdf.getPage(pageNumber);
-      const base = page.getViewport({ scale: 1 });
-      if (options.mode !== "ocr" && !page.rotate) {
-        const content = await page.getTextContent();
-        const lines = textLayerLines(content.items, base.height);
-        const chars = lines.reduce((sum, line) => sum + line.text.replace(/\s/g, "").length, 0);
-        if (chars >= MIN_TEXT_LAYER_CHARS) {
-          page.cleanup();
-          const rawText = lines.map((l) => l.text).join("\n").replace(/\0/g, "");
-          pages.push({ page: pageNumber, engine: "TEXT_LAYER", lang: null, width: Math.round(base.width), height: Math.round(base.height), scale: 1, lines, rawText, meanConfidence: null, durationMs: Date.now() - pageStarted });
-          continue;
-        }
-      }
-      const scale = Math.min(4, Math.max(1.5, OCR_LONG_SIDE / Math.max(base.width, base.height)));
-      const viewport = page.getViewport({ scale });
-      const width = Math.ceil(viewport.width);
-      const height = Math.ceil(viewport.height);
-      if (width * height > MAX_IMAGE_PIXELS2) throw new OcrProcessingError("Ukuran halaman PDF terlalu besar.");
-      const { canvas, ctx } = whiteCanvas(width, height);
-      await page.render({ canvasContext: ctx, canvas, viewport }).promise;
-      page.cleanup();
-      pages.push(await ocrCanvas(canvas, pageNumber, Math.round(scale * 1e3) / 1e3, pageStarted));
-    }
-    return { kind: "pdf", pagesTotal, pages, remaining, cappedAt: pagesTotal > maxPages ? maxPages : null };
-  } catch (error) {
-    if (error instanceof OcrProcessingError) throw error;
-    throw new OcrProcessingError("Dokumen gagal diproses. Pastikan file tidak rusak.");
-  } finally {
-    await loading.destroy().catch(() => void 0);
-  }
-}
-var OcrProcessingError, MAX_IMAGE_PIXELS2, OCR_LONG_SIDE, DEFAULT_MAX_PAGES2, DEFAULT_DEADLINE_MS2, PAGE_TIMEOUT_MS, MIN_TEXT_LAYER_CHARS, LANG, runtimeRequire2, canvasModule2, canvasLib2, pdfjsPromise2, workerPromise, queue, idleTimer, round1;
-var init_hhr_ocr_engine = __esm({
-  "src/lib/hhr-ocr-engine.ts"() {
-    OcrProcessingError = class extends Error {
-    };
-    MAX_IMAGE_PIXELS2 = 4e7;
-    OCR_LONG_SIDE = 2480;
-    DEFAULT_MAX_PAGES2 = 20;
-    DEFAULT_DEADLINE_MS2 = 8e4;
-    PAGE_TIMEOUT_MS = 9e4;
-    MIN_TEXT_LAYER_CHARS = 40;
-    LANG = "eng";
-    runtimeRequire2 = createRequire2(path2.join(process.cwd(), "package.json"));
-    canvasModule2 = null;
-    canvasLib2 = () => canvasModule2 ??= runtimeRequire2("@napi-rs/canvas");
-    pdfjsPromise2 = null;
-    workerPromise = null;
-    queue = Promise.resolve();
-    idleTimer = null;
-    round1 = (n2) => Math.round(n2 * 10) / 10;
   }
 });
 
@@ -20446,7 +23377,7 @@ var init_hhr_ocr_parse = __esm({
 
 // src/lib/hhr-ocr.ts
 import { createHash as createHash4 } from "node:crypto";
-import { asc as asc13, eq as eq13, sql as sql12 } from "drizzle-orm";
+import { asc as asc14, eq as eq14, sql as sql12 } from "drizzle-orm";
 async function ensureHhrOcrImmutabilityGuard() {
   return Promise.resolve();
 }
@@ -20512,7 +23443,7 @@ async function loadSourceDocument2(id) {
     mimeType: hhrSourceDocuments.mimeType,
     fileData: hhrSourceDocuments.fileData,
     checksum: hhrSourceDocuments.checksum
-  }).from(hhrSourceDocuments).where(eq13(hhrSourceDocuments.id, id));
+  }).from(hhrSourceDocuments).where(eq14(hhrSourceDocuments.id, id));
   if (!doc) throw new HhrOcrNotFoundError("Source document not found.");
   return doc;
 }
@@ -20524,8 +23455,8 @@ function parseJson2(value, fallback) {
   }
 }
 async function buildExtraction2(doc, newlyProcessed, includeRaw) {
-  const rows = await db.select().from(hhrOcrResults).where(eq13(hhrOcrResults.sourceDocumentId, doc.id)).orderBy(asc13(hhrOcrResults.page));
-  const [booking] = await db.select({ bookingCode: hhrBookings.bookingCode }).from(hhrBookings).where(eq13(hhrBookings.id, doc.hhrBookingId));
+  const rows = await db.select().from(hhrOcrResults).where(eq14(hhrOcrResults.sourceDocumentId, doc.id)).orderBy(asc14(hhrOcrResults.page));
+  const [booking] = await db.select({ bookingCode: hhrBookings.bookingCode }).from(hhrBookings).where(eq14(hhrBookings.id, doc.hhrBookingId));
   const pagesTotal = rows[0]?.pagesTotal ?? 0;
   const pagesLimit = Math.min(pagesTotal, OCR_MAX_PAGES);
   const stored = new Set(rows.map((r) => r.page));
@@ -20583,7 +23514,7 @@ async function extractOcrForSourceDocument(sourceDocumentId, options = {}) {
   await ensureHhrOcrImmutabilityGuard();
   const processed = await db.transaction(async (tx) => {
     await tx.execute(sql12`SELECT pg_advisory_xact_lock(7313, ${doc.id}::int)`);
-    const existing = await tx.select({ page: hhrOcrResults.page, pagesTotal: hhrOcrResults.pagesTotal }).from(hhrOcrResults).where(eq13(hhrOcrResults.sourceDocumentId, doc.id));
+    const existing = await tx.select({ page: hhrOcrResults.page, pagesTotal: hhrOcrResults.pagesTotal }).from(hhrOcrResults).where(eq14(hhrOcrResults.sourceDocumentId, doc.id));
     if (existing.length && existing.length >= Math.min(existing[0].pagesTotal, OCR_MAX_PAGES)) return 0;
     const skipPages = new Set(existing.map((r) => r.page));
     const scan = await ocrFilePages(parsedFile.bytes, parsedFile.mimeType, { skipPages, maxPages: OCR_MAX_PAGES, deadlineMs: options.deadlineMs });
@@ -20620,7 +23551,7 @@ async function updateHhrOcrPageManualFields(pageId, manualFields, actor = "Opera
   if (!Number.isInteger(pageId) || pageId <= 0) {
     throw new HhrOcrInputError("ID halaman OCR tidak valid.");
   }
-  const [row] = await db.select().from(hhrOcrResults).where(eq13(hhrOcrResults.id, pageId));
+  const [row] = await db.select().from(hhrOcrResults).where(eq14(hhrOcrResults.id, pageId));
   if (!row) {
     throw new HhrOcrNotFoundError("Data OCR halaman tidak ditemukan.");
   }
@@ -20669,8 +23600,8 @@ async function updateHhrOcrPageManualFields(pageId, manualFields, actor = "Opera
     normalizedJson: JSON.stringify(newNormalized),
     fieldsFound,
     ocrStatus: fieldsFound > 0 ? "EXTRACTED" : row.ocrStatus
-  }).where(eq13(hhrOcrResults.id, pageId));
-  const recons = await db.select().from(hhrReconciliations).where(eq13(hhrReconciliations.ocrResultId, pageId));
+  }).where(eq14(hhrOcrResults.id, pageId));
+  const recons = await db.select().from(hhrReconciliations).where(eq14(hhrReconciliations.ocrResultId, pageId));
   for (const r of recons) {
     const updates = {};
     if (updatedFields.bookingCode?.value) {
@@ -20680,7 +23611,7 @@ async function updateHhrOcrPageManualFields(pageId, manualFields, actor = "Opera
       updates.ticketNumber = String(updatedFields.ticketNumber.value);
     }
     if (Object.keys(updates).length > 0) {
-      await db.update(hhrReconciliations).set(updates).where(eq13(hhrReconciliations.id, r.id));
+      await db.update(hhrReconciliations).set(updates).where(eq14(hhrReconciliations.id, r.id));
     }
     if (r.ticketId) {
       const ticketUpdates = {};
@@ -20700,7 +23631,7 @@ async function updateHhrOcrPageManualFields(pageId, manualFields, actor = "Opera
         ticketUpdates.route = `${updatedFields.origin.value} \u2192 ${updatedFields.destination.value}`;
       }
       if (Object.keys(ticketUpdates).length > 0) {
-        await db.update(hhrTickets).set(ticketUpdates).where(eq13(hhrTickets.id, r.ticketId));
+        await db.update(hhrTickets).set(ticketUpdates).where(eq14(hhrTickets.id, r.ticketId));
       }
     }
     if (r.passengerId) {
@@ -20708,7 +23639,7 @@ async function updateHhrOcrPageManualFields(pageId, manualFields, actor = "Opera
       if (updatedFields.passengerName?.value) paxUpdates.fullName = String(updatedFields.passengerName.value);
       if (updatedFields.passport?.value) paxUpdates.passportNumber = String(updatedFields.passport.value);
       if (Object.keys(paxUpdates).length > 0) {
-        await db.update(hhrPassengers).set(paxUpdates).where(eq13(hhrPassengers.id, r.passengerId));
+        await db.update(hhrPassengers).set(paxUpdates).where(eq14(hhrPassengers.id, r.passengerId));
       }
     }
   }
@@ -21673,8 +24604,8 @@ async function parseMasterUploadBuffer(params) {
     const rows = parseCsvBufferToRows(params.buffer);
     return sheetRowsToParsedTables([{ name: "CSV_Import", rows }], "CSV", fallbackDate);
   }
-  const ExcelJS3 = (await import("exceljs")).default;
-  const wb = new ExcelJS3.Workbook();
+  const ExcelJS4 = (await import("exceljs")).default;
+  const wb = new ExcelJS4.Workbook();
   const arrayBuffer = params.buffer.buffer.slice(
     params.buffer.byteOffset,
     params.buffer.byteOffset + params.buffer.byteLength
@@ -22758,8 +25689,8 @@ async function buildMasterBookingExportFile(params) {
       filename: `TAMIMA-Master-Booking-${mode}-${todayStr}.csv`
     };
   }
-  const ExcelJS3 = (await import("exceljs")).default;
-  const wb = new ExcelJS3.Workbook();
+  const ExcelJS4 = (await import("exceljs")).default;
+  const wb = new ExcelJS4.Workbook();
   wb.creator = "TAMIMA Business Operations";
   wb.created = /* @__PURE__ */ new Date();
   const styleHeader = (row) => {
@@ -23216,7 +26147,7 @@ var init_hhr_reconcile_core = __esm({
 });
 
 // src/lib/hhr-reconcile.ts
-import { and as and6, asc as asc14, eq as eq14, inArray as inArray7, sql as sql13 } from "drizzle-orm";
+import { and as and8, asc as asc15, eq as eq15, inArray as inArray9, sql as sql13 } from "drizzle-orm";
 function parseJson3(value, fallback) {
   try {
     return value ? JSON.parse(value) : fallback;
@@ -23225,7 +26156,7 @@ function parseJson3(value, fallback) {
   }
 }
 async function bookingIsPreRegistered(reader, bookingId) {
-  const [row] = await reader.select({ id: hhrReconciliations.id }).from(hhrReconciliations).where(and6(eq14(hhrReconciliations.hhrBookingId, bookingId), eq14(hhrReconciliations.createdBooking, true))).limit(1);
+  const [row] = await reader.select({ id: hhrReconciliations.id }).from(hhrReconciliations).where(and8(eq15(hhrReconciliations.hhrBookingId, bookingId), eq15(hhrReconciliations.createdBooking, true))).limit(1);
   return !row;
 }
 function signatureOf(fields) {
@@ -23251,7 +26182,7 @@ async function resolvePassenger(tx, bookingId, fields) {
   const passportValue = sv(fields, "passport", 60);
   const passport = passportValue ? alnum(passportValue) : null;
   if (!name) return { passengerId: null, created: false, issues: [] };
-  const people = await tx.select().from(hhrPassengers).where(eq14(hhrPassengers.hhrBookingId, bookingId)).orderBy(asc14(hhrPassengers.passengerIndex), asc14(hhrPassengers.id));
+  const people = await tx.select().from(hhrPassengers).where(eq15(hhrPassengers.hhrBookingId, bookingId)).orderBy(asc15(hhrPassengers.passengerIndex), asc15(hhrPassengers.id));
   const issues = [];
   const byPassport = passport ? people.find((p) => p.passportNumber && alnum(p.passportNumber) === passport) : void 0;
   if (byPassport) {
@@ -23272,7 +26203,7 @@ async function resolvePassenger(tx, bookingId, fields) {
   } else if (sameName.length > 1) {
     issues.push(mkIssue("PASSENGER_AMBIGUOUS", "UNCONFIRMED", `Ada ${sameName.length} penumpang bernama "${name}" dan paspor tidak terbaca; dicatat sebagai penumpang baru.`, "passengerName"));
   }
-  const [maxIndex] = await tx.select({ value: sql13`coalesce(max(${hhrPassengers.passengerIndex}), 0)` }).from(hhrPassengers).where(eq14(hhrPassengers.hhrBookingId, bookingId));
+  const [maxIndex] = await tx.select({ value: sql13`coalesce(max(${hhrPassengers.passengerIndex}), 0)` }).from(hhrPassengers).where(eq15(hhrPassengers.hhrBookingId, bookingId));
   const passengerIndex = Number(maxIndex?.value || 0) + 1;
   const [created] = await tx.insert(hhrPassengers).values({
     hhrBookingId: bookingId,
@@ -23288,23 +26219,23 @@ async function resolveDocs(scope) {
   if (scope.sourceDocumentId !== void 0) {
     const id = Number(scope.sourceDocumentId);
     if (!Number.isInteger(id) || id <= 0) throw new HhrReconcileInputError("Source document id is invalid.");
-    const rows = await db.select(columns).from(hhrSourceDocuments).innerJoin(hhrBookings, eq14(hhrBookings.id, hhrSourceDocuments.hhrBookingId)).where(eq14(hhrSourceDocuments.id, id));
+    const rows = await db.select(columns).from(hhrSourceDocuments).innerJoin(hhrBookings, eq15(hhrBookings.id, hhrSourceDocuments.hhrBookingId)).where(eq15(hhrSourceDocuments.id, id));
     if (!rows.length) throw new HhrReconcileNotFoundError("Source document not found.");
     return rows;
   }
   if (scope.groupCode) {
     const code = canonicalBookingCode(scope.groupCode);
     if (!code) throw new HhrReconcileInputError("Group code is invalid.");
-    const [group] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq14(hhrBookings.bookingCode, code));
+    const [group] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq15(hhrBookings.bookingCode, code));
     if (!group) throw new HhrReconcileNotFoundError(`HHR booking ${code} not found.`);
-    return db.select(columns).from(hhrSourceDocuments).innerJoin(hhrBookings, eq14(hhrBookings.id, hhrSourceDocuments.hhrBookingId)).where(eq14(hhrSourceDocuments.hhrBookingId, group.id)).orderBy(asc14(hhrSourceDocuments.id));
+    return db.select(columns).from(hhrSourceDocuments).innerJoin(hhrBookings, eq15(hhrBookings.id, hhrSourceDocuments.hhrBookingId)).where(eq15(hhrSourceDocuments.hhrBookingId, group.id)).orderBy(asc15(hhrSourceDocuments.id));
   }
   throw new HhrReconcileInputError("Provide sourceDocumentId or groupCode.");
 }
 async function viewRows(rows) {
   if (!rows.length) return [];
-  const docs = await db.select({ id: hhrSourceDocuments.id, fileName: hhrSourceDocuments.fileName }).from(hhrSourceDocuments).where(inArray7(hhrSourceDocuments.id, [...new Set(rows.map((r) => r.sourceDocumentId))]));
-  const ocrs = await db.select({ id: hhrOcrResults.id, engine: hhrOcrResults.engine, mean: hhrOcrResults.meanConfidence }).from(hhrOcrResults).where(inArray7(hhrOcrResults.id, [...new Set(rows.map((r) => r.ocrResultId))]));
+  const docs = await db.select({ id: hhrSourceDocuments.id, fileName: hhrSourceDocuments.fileName }).from(hhrSourceDocuments).where(inArray9(hhrSourceDocuments.id, [...new Set(rows.map((r) => r.sourceDocumentId))]));
+  const ocrs = await db.select({ id: hhrOcrResults.id, engine: hhrOcrResults.engine, mean: hhrOcrResults.meanConfidence }).from(hhrOcrResults).where(inArray9(hhrOcrResults.id, [...new Set(rows.map((r) => r.ocrResultId))]));
   return rows.map((r) => {
     const evidence = parseJson3(r.evidenceJson, {});
     const ocr = ocrs.find((o) => o.id === r.ocrResultId);
@@ -23335,17 +26266,17 @@ async function viewRows(rows) {
   });
 }
 async function buildTree(bookingId) {
-  const [booking] = await db.select().from(hhrBookings).where(eq14(hhrBookings.id, bookingId));
+  const [booking] = await db.select().from(hhrBookings).where(eq15(hhrBookings.id, bookingId));
   if (!booking) return null;
-  const passengers = await db.select().from(hhrPassengers).where(eq14(hhrPassengers.hhrBookingId, bookingId)).orderBy(asc14(hhrPassengers.id));
-  const tickets = await db.select().from(hhrTickets).where(eq14(hhrTickets.hhrBookingId, bookingId)).orderBy(asc14(hhrTickets.id));
-  const rows = await db.select().from(hhrReconciliations).where(eq14(hhrReconciliations.hhrBookingId, bookingId)).orderBy(asc14(hhrReconciliations.id));
+  const passengers = await db.select().from(hhrPassengers).where(eq15(hhrPassengers.hhrBookingId, bookingId)).orderBy(asc15(hhrPassengers.id));
+  const tickets = await db.select().from(hhrTickets).where(eq15(hhrTickets.hhrBookingId, bookingId)).orderBy(asc15(hhrTickets.id));
+  const rows = await db.select().from(hhrReconciliations).where(eq15(hhrReconciliations.hhrBookingId, bookingId)).orderBy(asc15(hhrReconciliations.id));
   const views = await viewRows(rows);
   const preRegistered = await bookingIsPreRegistered(db, bookingId);
   let linkedBooking = null;
   let expectedPax = booking.totalSeats > 0 ? booking.totalSeats : null;
   if (booking.bookingId) {
-    const [op] = await db.select({ reference: bookings.reference, service: bookings.service, serviceDetails: bookings.serviceDetails }).from(bookings).where(eq14(bookings.id, booking.bookingId));
+    const [op] = await db.select({ reference: bookings.reference, service: bookings.service, serviceDetails: bookings.serviceDetails }).from(bookings).where(eq15(bookings.id, booking.bookingId));
     if (op) {
       linkedBooking = { reference: op.reference, service: op.service };
       const pax = Number(parseJson3(op.serviceDetails, {}).quantities?.pax);
@@ -23403,13 +26334,13 @@ async function buildTree(bookingId) {
 async function getReconciledBooking(bookingCode) {
   const code = canonicalBookingCode(bookingCode);
   if (!code) throw new HhrReconcileInputError("Booking code is invalid.");
-  const [row] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq14(hhrBookings.bookingCode, code));
+  const [row] = await db.select({ id: hhrBookings.id }).from(hhrBookings).where(eq15(hhrBookings.bookingCode, code));
   if (!row) throw new HhrReconcileNotFoundError(`HHR booking ${code} not found.`);
   return await buildTree(row.id);
 }
 async function buildScopeResult(docs, extra, groupCode) {
   const docIds = docs.map((d) => d.id);
-  const rows = docIds.length ? await db.select().from(hhrReconciliations).where(inArray7(hhrReconciliations.sourceDocumentId, docIds)).orderBy(asc14(hhrReconciliations.id)) : [];
+  const rows = docIds.length ? await db.select().from(hhrReconciliations).where(inArray9(hhrReconciliations.sourceDocumentId, docIds)).orderBy(asc15(hhrReconciliations.id)) : [];
   const bookingIds = [...new Set(rows.map((r) => r.hhrBookingId).filter((id) => id !== null))];
   const trees = [];
   for (const id of bookingIds) {
@@ -23439,7 +26370,7 @@ async function reconcileScope(scope) {
   let needsOcr = [];
   await db.transaction(async (tx) => {
     await tx.execute(sql13`SELECT pg_advisory_xact_lock(7314, 1)`);
-    const ocrRows = await tx.select().from(hhrOcrResults).where(inArray7(hhrOcrResults.sourceDocumentId, docIds)).orderBy(asc14(hhrOcrResults.id));
+    const ocrRows = await tx.select().from(hhrOcrResults).where(inArray9(hhrOcrResults.sourceDocumentId, docIds)).orderBy(asc15(hhrOcrResults.id));
     needsOcr = docIds.filter((id) => !ocrRows.some((o) => o.sourceDocumentId === id));
     const qrRows = await tx.select({
       id: hhrQrAssets.id,
@@ -23449,7 +26380,7 @@ async function reconcileScope(scope) {
       status: hhrQrAssets.qrDecodeStatus,
       payloadB64: hhrQrAssets.qrPayloadB64,
       payloadChecksum: hhrQrAssets.qrPayloadChecksum
-    }).from(hhrQrAssets).where(inArray7(hhrQrAssets.sourceDocumentId, docIds)).orderBy(asc14(hhrQrAssets.qrPage), asc14(hhrQrAssets.qrIndex));
+    }).from(hhrQrAssets).where(inArray9(hhrQrAssets.sourceDocumentId, docIds)).orderBy(asc15(hhrQrAssets.qrPage), asc15(hhrQrAssets.qrIndex));
     const prev = /* @__PURE__ */ new Map();
     const scopeRowIds = /* @__PURE__ */ new Set();
     for (const o of ocrRows) {
@@ -23477,15 +26408,15 @@ async function reconcileScope(scope) {
       const ticketRaw = sv(fields, "ticketNumber", 60);
       const originalTicketNumber = sourceText(fields, "ticketNumber");
       const ticketNo = ticketRaw ? ticketRaw.toUpperCase() : null;
-      const [existingRow] = await tx.select().from(hhrReconciliations).where(and6(eq14(hhrReconciliations.sourceDocumentId, o.sourceDocumentId), eq14(hhrReconciliations.page, o.page)));
-      const [bookingRow] = ocrCode ? await tx.select().from(hhrBookings).where(eq14(hhrBookings.bookingCode, ocrCode)) : [];
+      const [existingRow] = await tx.select().from(hhrReconciliations).where(and8(eq15(hhrReconciliations.sourceDocumentId, o.sourceDocumentId), eq15(hhrReconciliations.page, o.page)));
+      const [bookingRow] = ocrCode ? await tx.select().from(hhrBookings).where(eq15(hhrBookings.bookingCode, ocrCode)) : [];
       const bookingIndependent = bookingRow ? await bookingIsPreRegistered(tx, bookingRow.id) : false;
       const [ticketRow] = ticketNo ? await tx.select().from(hhrTickets).where(sql13`upper(regexp_replace(${hhrTickets.ticketNumber}, '[^A-Za-z0-9]', '', 'g')) = ${alnum(ticketNo)}`).limit(1) : [];
       let ticketContext = null;
       if (ticketRow) {
-        const [tb] = await tx.select({ code: hhrBookings.bookingCode }).from(hhrBookings).where(eq14(hhrBookings.id, ticketRow.hhrBookingId));
-        const [tp] = ticketRow.hhrPassengerId ? await tx.select().from(hhrPassengers).where(eq14(hhrPassengers.id, ticketRow.hhrPassengerId)) : [];
-        const makers = await tx.select({ id: hhrReconciliations.id }).from(hhrReconciliations).where(and6(eq14(hhrReconciliations.ticketId, ticketRow.id), eq14(hhrReconciliations.createdTicket, true)));
+        const [tb] = await tx.select({ code: hhrBookings.bookingCode }).from(hhrBookings).where(eq15(hhrBookings.id, ticketRow.hhrBookingId));
+        const [tp] = ticketRow.hhrPassengerId ? await tx.select().from(hhrPassengers).where(eq15(hhrPassengers.id, ticketRow.hhrPassengerId)) : [];
+        const makers = await tx.select({ id: hhrReconciliations.id }).from(hhrReconciliations).where(and8(eq15(hhrReconciliations.ticketId, ticketRow.id), eq15(hhrReconciliations.createdTicket, true)));
         const origin = !makers.length ? "INDEPENDENT" : makers.some((m) => m.id === existingRow?.id) ? "SELF" : "OTHER_RECON";
         ticketContext = {
           origin,
@@ -23600,7 +26531,7 @@ async function reconcileScope(scope) {
             evaluationCount: sql13`${hhrReconciliations.evaluationCount} + 1`,
             updatedAt: /* @__PURE__ */ new Date(),
             evaluatedAt: /* @__PURE__ */ new Date()
-          }).where(eq14(hhrReconciliations.id, existingRow.id));
+          }).where(eq15(hhrReconciliations.id, existingRow.id));
         }
       } else {
         const [inserted] = await tx.insert(hhrReconciliations).values({
@@ -23631,7 +26562,7 @@ async function reconcileScope(scope) {
       issuesHash: hhrReconciliations.issuesHash,
       isDuplicate: hhrReconciliations.isDuplicate,
       duplicateOfId: hhrReconciliations.duplicateOfId
-    }).from(hhrReconciliations).orderBy(asc14(hhrReconciliations.id));
+    }).from(hhrReconciliations).orderBy(asc15(hhrReconciliations.id));
     const records = all.map((r) => ({
       id: r.id,
       documentId: r.sourceDocumentId,
@@ -23652,7 +26583,7 @@ async function reconcileScope(scope) {
       const before = prev.get(r.id) ?? { status: r.status, hash: r.issuesHash, isNew: false };
       const changed = r.status !== status || r.issuesHash !== hash || r.isDuplicate !== verdict.isDuplicate || r.duplicateOfId !== verdict.duplicateOfId || r.dupIssuesJson !== dupJson;
       if (changed) {
-        await tx.update(hhrReconciliations).set({ status, issuesHash: hash, isDuplicate: verdict.isDuplicate, duplicateOfId: verdict.duplicateOfId, dupIssuesJson: dupJson, updatedAt: /* @__PURE__ */ new Date() }).where(eq14(hhrReconciliations.id, r.id));
+        await tx.update(hhrReconciliations).set({ status, issuesHash: hash, isDuplicate: verdict.isDuplicate, duplicateOfId: verdict.duplicateOfId, dupIssuesJson: dupJson, updatedAt: /* @__PURE__ */ new Date() }).where(eq15(hhrReconciliations.id, r.id));
       }
       const detail = JSON.stringify(combined.filter((i) => i.severity === "CONFLICT" || i.severity === "UNCONFIRMED").map((i) => i.code));
       if (before.isNew) await tx.insert(hhrReconciliationLog).values({ reconciliationId: r.id, event: "CREATED", toStatus: status, detail });
@@ -23698,7 +26629,7 @@ var init_hhr_reconcile = __esm({
 });
 
 // src/lib/hhr-scan.ts
-import { and as and7, asc as asc15, desc as desc11, eq as eq15, inArray as inArray8, sql as sql14 } from "drizzle-orm";
+import { and as and9, asc as asc16, desc as desc13, eq as eq16, inArray as inArray10, sql as sql14 } from "drizzle-orm";
 function parseJson4(value, fallback) {
   try {
     return value ? JSON.parse(value) : fallback;
@@ -23713,10 +26644,10 @@ async function findTicketByPayload(payload) {
   const needle = payload.trim();
   if (!needle) return null;
   const checksum = sha256(Buffer.from(needle, "utf8"));
-  const byPayload = await db.select({ ticket: hhrTickets, assetId: hhrQrAssets.id, documentId: hhrSourceDocuments.id, documentName: hhrSourceDocuments.fileName, page: hhrQrAssets.qrPage }).from(hhrQrAssets).innerJoin(hhrSourceDocuments, eq15(hhrSourceDocuments.id, hhrQrAssets.sourceDocumentId)).innerJoin(hhrReconciliations, and7(eq15(hhrReconciliations.sourceDocumentId, hhrSourceDocuments.id), eq15(hhrReconciliations.page, hhrQrAssets.qrPage))).innerJoin(hhrTickets, eq15(hhrTickets.id, hhrReconciliations.ticketId)).where(eq15(hhrQrAssets.qrPayloadChecksum, checksum));
+  const byPayload = await db.select({ ticket: hhrTickets, assetId: hhrQrAssets.id, documentId: hhrSourceDocuments.id, documentName: hhrSourceDocuments.fileName, page: hhrQrAssets.qrPage }).from(hhrQrAssets).innerJoin(hhrSourceDocuments, eq16(hhrSourceDocuments.id, hhrQrAssets.sourceDocumentId)).innerJoin(hhrReconciliations, and9(eq16(hhrReconciliations.sourceDocumentId, hhrSourceDocuments.id), eq16(hhrReconciliations.page, hhrQrAssets.qrPage))).innerJoin(hhrTickets, eq16(hhrTickets.id, hhrReconciliations.ticketId)).where(eq16(hhrQrAssets.qrPayloadChecksum, checksum));
   if (byPayload.length) {
     const row = byPayload[0];
-    const [recon] = await db.select({ id: hhrReconciliations.id }).from(hhrReconciliations).where(eq15(hhrReconciliations.ticketId, row.ticket.id)).orderBy(desc11(hhrReconciliations.id)).limit(1);
+    const [recon] = await db.select({ id: hhrReconciliations.id }).from(hhrReconciliations).where(eq16(hhrReconciliations.ticketId, row.ticket.id)).orderBy(desc13(hhrReconciliations.id)).limit(1);
     return { ticket: row.ticket, reconId: recon?.id ?? null, qrAssetId: row.assetId, matchedBy: "PAYLOAD", source: { documentId: row.documentId, fileName: row.documentName ?? null, page: row.page } };
   }
   const tickets = await db.select().from(hhrTickets).limit(5e3);
@@ -23727,8 +26658,8 @@ async function findTicketByPayload(payload) {
     if (n2.length < 6) continue;
     const hit2 = tokens.includes(n2) ? "TICKET_NUMBER" : flat.includes(n2) ? "TICKET_NUMBER" : null;
     if (!hit2) continue;
-    const [recon] = await db.select({ id: hhrReconciliations.id, sourceDocumentId: hhrReconciliations.sourceDocumentId, page: hhrReconciliations.page }).from(hhrReconciliations).where(eq15(hhrReconciliations.ticketId, t.id)).orderBy(desc11(hhrReconciliations.id)).limit(1);
-    const [doc] = recon ? await db.select({ id: hhrSourceDocuments.id, fileName: hhrSourceDocuments.fileName }).from(hhrSourceDocuments).where(eq15(hhrSourceDocuments.id, recon.sourceDocumentId)) : [];
+    const [recon] = await db.select({ id: hhrReconciliations.id, sourceDocumentId: hhrReconciliations.sourceDocumentId, page: hhrReconciliations.page }).from(hhrReconciliations).where(eq16(hhrReconciliations.ticketId, t.id)).orderBy(desc13(hhrReconciliations.id)).limit(1);
+    const [doc] = recon ? await db.select({ id: hhrSourceDocuments.id, fileName: hhrSourceDocuments.fileName }).from(hhrSourceDocuments).where(eq16(hhrSourceDocuments.id, recon.sourceDocumentId)) : [];
     return { ticket: t, reconId: recon?.id ?? null, qrAssetId: null, matchedBy: "TICKET_NUMBER", source: { documentId: doc?.id ?? recon?.sourceDocumentId ?? null, fileName: doc?.fileName ?? null, page: recon?.page ?? null } };
   }
   return null;
@@ -23792,13 +26723,13 @@ async function performScan(input) {
     return recordScan({ steps, result: "NOT_FOUND", message: "QR terbaca tetapi tidak cocok dengan tiket yang tercatat.", payload, sourceLabel, scanner, gate, scanDate, expectedRoute, ticket: null, reconId: null, qrAssetId: null, matchedBy: null, duplicateOfScanId: null });
   }
   steps.push(step("FIND_TICKET", true, `Tiket ${found.ticket.ticketNumber} ditemukan (${found.matchedBy === "PAYLOAD" ? "payload QR identik" : "nomor tiket pada payload"}).`));
-  const [booking] = found.ticket.hhrBookingId ? await db.select().from(hhrBookings).where(eq15(hhrBookings.id, found.ticket.hhrBookingId)) : [];
+  const [booking] = found.ticket.hhrBookingId ? await db.select().from(hhrBookings).where(eq16(hhrBookings.id, found.ticket.hhrBookingId)) : [];
   const bookingOk = !!booking;
   steps.push(step("FIND_BOOKING", bookingOk, booking ? `Booking ${booking.bookingCode} terkait.` : "Booking tiket tidak ditemukan."));
-  const [passenger] = found.ticket.hhrPassengerId ? await db.select().from(hhrPassengers).where(eq15(hhrPassengers.id, found.ticket.hhrPassengerId)) : [];
+  const [passenger] = found.ticket.hhrPassengerId ? await db.select().from(hhrPassengers).where(eq16(hhrPassengers.id, found.ticket.hhrPassengerId)) : [];
   const passengerOk = !!passenger;
   steps.push(step("FIND_PASSENGER", passengerOk, passenger ? `Penumpang ${passenger.fullName} terkait.` : "Tiket tidak memiliki data penumpang."));
-  const [recon] = found.reconId ? await db.select().from(hhrReconciliations).where(eq15(hhrReconciliations.id, found.reconId)) : [];
+  const [recon] = found.reconId ? await db.select().from(hhrReconciliations).where(eq16(hhrReconciliations.id, found.reconId)) : [];
   const ticketSummary = {
     reconId: found.reconId,
     ticketId: found.ticket.id,
@@ -23815,7 +26746,7 @@ async function performScan(input) {
     source: found.source
   };
   const record = found.ticket.status;
-  const earlier = await db.select({ id: hhrScanLog.id }).from(hhrScanLog).where(and7(eq15(hhrScanLog.ticketId, found.ticket.id), inArray8(hhrScanLog.result, ["VALID", "USED"]))).orderBy(asc15(hhrScanLog.id)).limit(1);
+  const earlier = await db.select({ id: hhrScanLog.id }).from(hhrScanLog).where(and9(eq16(hhrScanLog.ticketId, found.ticket.id), inArray10(hhrScanLog.result, ["VALID", "USED"]))).orderBy(asc16(hhrScanLog.id)).limit(1);
   const duplicateOfScanId = earlier[0]?.id ?? null;
   let result = "VALID";
   let message = "";
@@ -23947,10 +26878,10 @@ async function listScanHistory(limit = 50) {
     duplicateOfScanId: hhrScanLog.duplicateOfScanId,
     detail: hhrScanLog.detail,
     passengerId: hhrScanLog.passengerId
-  }).from(hhrScanLog).orderBy(desc11(hhrScanLog.id)).limit(Math.min(200, Math.max(1, Number(limit) || 50)));
+  }).from(hhrScanLog).orderBy(desc13(hhrScanLog.id)).limit(Math.min(200, Math.max(1, Number(limit) || 50)));
   if (!rows.length) return [];
   const paxIds = [...new Set(rows.map((r) => r.passengerId).filter((v) => v !== null))];
-  const people = paxIds.length ? await db.select({ id: hhrPassengers.id, fullName: hhrPassengers.fullName }).from(hhrPassengers).where(inArray8(hhrPassengers.id, paxIds)) : [];
+  const people = paxIds.length ? await db.select({ id: hhrPassengers.id, fullName: hhrPassengers.fullName }).from(hhrPassengers).where(inArray10(hhrPassengers.id, paxIds)) : [];
   const paxNameById = new Map(people.map((p) => [p.id, p.fullName]));
   return rows.map((r) => ({
     id: r.id,
@@ -23989,7 +26920,7 @@ var init_hhr_scan = __esm({
 });
 
 // src/lib/hhr-ticket-view.ts
-import { and as and8, asc as asc16, desc as desc12, eq as eq16, inArray as inArray9, ne as ne2, sql as sql15 } from "drizzle-orm";
+import { and as and10, asc as asc17, desc as desc14, eq as eq17, inArray as inArray11, ne as ne2, sql as sql15 } from "drizzle-orm";
 function parseJson5(value, fallback) {
   try {
     return value ? JSON.parse(value) : fallback;
@@ -24002,7 +26933,7 @@ function fieldsOf(normalizedJson) {
   return parsed.fields && typeof parsed.fields === "object" ? parsed.fields : {};
 }
 async function issuerName(executor = db) {
-  const [row] = await executor.select({ value: appSettings.value }).from(appSettings).where(eq16(appSettings.key, "companyProfile"));
+  const [row] = await executor.select({ value: appSettings.value }).from(appSettings).where(eq17(appSettings.key, "companyProfile"));
   const parsed = parseJson5(row?.value, {});
   const name = typeof parsed.companyName === "string" ? parsed.companyName.trim() : "";
   return name ? name.slice(0, 120) : "TAMIMA";
@@ -24025,13 +26956,13 @@ async function listHhrTicketViews(limit = 500) {
     isDuplicate: hhrReconciliations.isDuplicate,
     baseIssuesJson: hhrReconciliations.baseIssuesJson,
     dupIssuesJson: hhrReconciliations.dupIssuesJson
-  }).from(hhrReconciliations).orderBy(desc12(hhrReconciliations.id)).limit(limit);
+  }).from(hhrReconciliations).orderBy(desc14(hhrReconciliations.id)).limit(limit);
   if (!rows.length) return { groups: [], total, shown: 0, truncated: false };
   const docIds = [...new Set(rows.map((r) => r.sourceDocumentId))];
   const ocrIds = [...new Set(rows.map((r) => r.ocrResultId))];
   const [docs, ocrs, qrRows] = await Promise.all([
-    db.select({ id: hhrSourceDocuments.id, fileName: hhrSourceDocuments.fileName }).from(hhrSourceDocuments).where(inArray9(hhrSourceDocuments.id, docIds)),
-    db.select({ id: hhrOcrResults.id, normalizedJson: hhrOcrResults.normalizedJson }).from(hhrOcrResults).where(inArray9(hhrOcrResults.id, ocrIds)),
+    db.select({ id: hhrSourceDocuments.id, fileName: hhrSourceDocuments.fileName }).from(hhrSourceDocuments).where(inArray11(hhrSourceDocuments.id, docIds)),
+    db.select({ id: hhrOcrResults.id, normalizedJson: hhrOcrResults.normalizedJson }).from(hhrOcrResults).where(inArray11(hhrOcrResults.id, ocrIds)),
     db.select({
       doc: hhrQrAssets.sourceDocumentId,
       page: hhrQrAssets.qrPage,
@@ -24039,7 +26970,7 @@ async function listHhrTicketViews(limit = 500) {
       imageSize: hhrQrAssets.qrImageSize,
       payloadChecksum: hhrQrAssets.qrPayloadChecksum,
       rawPayload: hhrQrAssets.qrRawPayload
-    }).from(hhrQrAssets).where(inArray9(hhrQrAssets.sourceDocumentId, docIds))
+    }).from(hhrQrAssets).where(inArray11(hhrQrAssets.sourceDocumentId, docIds))
   ]);
   const docById = new Map(docs.map((d) => [d.id, d.fileName]));
   const ocrById = new Map(ocrs.map((o) => [o.id, o.normalizedJson]));
@@ -24101,7 +27032,7 @@ async function listHhrTicketViews(limit = 500) {
 }
 async function getHhrTicketView(id, executor = db) {
   if (!Number.isInteger(id) || id <= 0) throw new HhrTicketInputError("Ticket id is invalid.");
-  const [recon] = await executor.select().from(hhrReconciliations).where(eq16(hhrReconciliations.id, id));
+  const [recon] = await executor.select().from(hhrReconciliations).where(eq17(hhrReconciliations.id, id));
   if (!recon) throw new HhrTicketNotFoundError("Ticket not found.");
   const [[ocr], [doc], qrRows, dupRows, issuer] = await Promise.all([
     executor.select({
@@ -24111,9 +27042,9 @@ async function getHhrTicketView(id, executor = db) {
       engine: hhrOcrResults.engine,
       meanConfidence: hhrOcrResults.meanConfidence,
       normalizedJson: hhrOcrResults.normalizedJson
-    }).from(hhrOcrResults).where(eq16(hhrOcrResults.id, recon.ocrResultId)),
+    }).from(hhrOcrResults).where(eq17(hhrOcrResults.id, recon.ocrResultId)),
     // File metadata only — the file bytes are never loaded here.
-    executor.select({ id: hhrSourceDocuments.id, fileName: hhrSourceDocuments.fileName, mimeType: hhrSourceDocuments.mimeType, groupId: hhrSourceDocuments.hhrBookingId }).from(hhrSourceDocuments).where(eq16(hhrSourceDocuments.id, recon.sourceDocumentId)),
+    executor.select({ id: hhrSourceDocuments.id, fileName: hhrSourceDocuments.fileName, mimeType: hhrSourceDocuments.mimeType, groupId: hhrSourceDocuments.hhrBookingId }).from(hhrSourceDocuments).where(eq17(hhrSourceDocuments.id, recon.sourceDocumentId)),
     // ---- the ORIGINAL QR image(s) of this very page (images are served by /api/hhr/qr/:id/image, never copied here) ----
     executor.select({
       id: hhrQrAssets.id,
@@ -24126,12 +27057,12 @@ async function getHhrTicketView(id, executor = db) {
       imageSize: hhrQrAssets.qrImageSize,
       imageChecksum: hhrQrAssets.qrImageChecksum,
       bbox: hhrQrAssets.qrBbox
-    }).from(hhrQrAssets).where(and8(eq16(hhrQrAssets.sourceDocumentId, recon.sourceDocumentId), eq16(hhrQrAssets.qrPage, recon.page))).orderBy(asc16(hhrQrAssets.qrIndex)),
-    recon.ticketNumber ? executor.select({ id: hhrReconciliations.id, page: hhrReconciliations.page, fileName: hhrSourceDocuments.fileName }).from(hhrReconciliations).innerJoin(hhrSourceDocuments, eq16(hhrSourceDocuments.id, hhrReconciliations.sourceDocumentId)).where(and8(eq16(hhrReconciliations.ticketNumber, recon.ticketNumber), ne2(hhrReconciliations.id, recon.id))).orderBy(asc16(hhrReconciliations.id)).limit(10) : Promise.resolve([]),
+    }).from(hhrQrAssets).where(and10(eq17(hhrQrAssets.sourceDocumentId, recon.sourceDocumentId), eq17(hhrQrAssets.qrPage, recon.page))).orderBy(asc17(hhrQrAssets.qrIndex)),
+    recon.ticketNumber ? executor.select({ id: hhrReconciliations.id, page: hhrReconciliations.page, fileName: hhrSourceDocuments.fileName }).from(hhrReconciliations).innerJoin(hhrSourceDocuments, eq17(hhrSourceDocuments.id, hhrReconciliations.sourceDocumentId)).where(and10(eq17(hhrReconciliations.ticketNumber, recon.ticketNumber), ne2(hhrReconciliations.id, recon.id))).orderBy(asc17(hhrReconciliations.id)).limit(10) : Promise.resolve([]),
     issuerName(executor)
   ]);
   if (!ocr) throw new HhrTicketNotFoundError("The OCR result of this ticket page is missing.");
-  const [group] = doc ? await executor.select({ code: hhrBookings.bookingCode }).from(hhrBookings).where(eq16(hhrBookings.id, doc.groupId)) : [];
+  const [group] = doc ? await executor.select({ code: hhrBookings.bookingCode }).from(hhrBookings).where(eq17(hhrBookings.id, doc.groupId)) : [];
   const fields = fieldsOf(ocr.normalizedJson);
   const ticketNumber = fields.ticketNumber ? String(fields.ticketNumber.value) : recon.ticketNumber;
   const bookingCode = fields.bookingCode ? String(fields.bookingCode.value) : recon.bookingCode;
@@ -24211,7 +27142,7 @@ async function getHhrTicketView(id, executor = db) {
 async function getHhrTicketViewsByBookingCode(bookingCode) {
   const code = bookingCode.trim();
   if (!code) return [];
-  const rows = await db.select({ id: hhrReconciliations.id }).from(hhrReconciliations).where(eq16(hhrReconciliations.bookingCode, code)).orderBy(asc16(hhrReconciliations.id));
+  const rows = await db.select({ id: hhrReconciliations.id }).from(hhrReconciliations).where(eq17(hhrReconciliations.bookingCode, code)).orderBy(asc17(hhrReconciliations.id));
   const views = [];
   for (const r of rows) {
     try {
@@ -24226,7 +27157,7 @@ async function updateHhrTicketPrice(reconciliationId, prices, actor = "Operator"
   if (!Number.isInteger(reconciliationId) || reconciliationId <= 0) {
     throw new HhrTicketInputError("ID tiket tidak valid.");
   }
-  const [recon] = await db.select().from(hhrReconciliations).where(eq16(hhrReconciliations.id, reconciliationId));
+  const [recon] = await db.select().from(hhrReconciliations).where(eq17(hhrReconciliations.id, reconciliationId));
   if (!recon) throw new HhrTicketNotFoundError("Tiket tidak ditemukan.");
   const parseFinitePrice = (value, label) => {
     if (value === void 0 || value === null || value === "") return null;
@@ -24240,7 +27171,7 @@ async function updateHhrTicketPrice(reconciliationId, prices, actor = "Operator"
   const parsedPrice = parseFinitePrice(prices.price, "price");
   const parsedVat = parseFinitePrice(prices.vat, "VAT");
   const parsedTotal = parseFinitePrice(prices.total, "total");
-  const [ocr] = await db.select().from(hhrOcrResults).where(eq16(hhrOcrResults.id, recon.ocrResultId));
+  const [ocr] = await db.select().from(hhrOcrResults).where(eq17(hhrOcrResults.id, recon.ocrResultId));
   if (ocr) {
     const normalized = parseJson5(ocr.normalizedJson, { fields: {} });
     const fields = { ...normalized.fields || {} };
@@ -24258,7 +27189,7 @@ async function updateHhrTicketPrice(reconciliationId, prices, actor = "Operator"
     }
     await db.update(hhrOcrResults).set({
       normalizedJson: JSON.stringify({ ...normalized, fields, fieldsFound: Object.keys(fields).length })
-    }).where(eq16(hhrOcrResults.id, ocr.id));
+    }).where(eq17(hhrOcrResults.id, ocr.id));
   }
   if (recon.ticketId) {
     const ticketUpdates = {};
@@ -24269,7 +27200,7 @@ async function updateHhrTicketPrice(reconciliationId, prices, actor = "Operator"
       ticketUpdates.fareCurrency = prices.currency.toUpperCase().slice(0, 10);
     }
     if (Object.keys(ticketUpdates).length > 0) {
-      await db.update(hhrTickets).set(ticketUpdates).where(eq16(hhrTickets.id, recon.ticketId));
+      await db.update(hhrTickets).set(ticketUpdates).where(eq17(hhrTickets.id, recon.ticketId));
     }
   }
   await db.insert(hhrAuditLog).values({
@@ -24290,9 +27221,9 @@ async function updateHhrTicketFields(reconciliationId, fieldsToUpdate, actor = "
   if (!Number.isInteger(reconciliationId) || reconciliationId <= 0) {
     throw new HhrTicketInputError("ID tiket tidak valid.");
   }
-  const [recon] = await executor.select().from(hhrReconciliations).where(eq16(hhrReconciliations.id, reconciliationId));
+  const [recon] = await executor.select().from(hhrReconciliations).where(eq17(hhrReconciliations.id, reconciliationId));
   if (!recon) throw new HhrTicketNotFoundError("Tiket tidak ditemukan.");
-  const [ocr] = await executor.select().from(hhrOcrResults).where(eq16(hhrOcrResults.id, recon.ocrResultId));
+  const [ocr] = await executor.select().from(hhrOcrResults).where(eq17(hhrOcrResults.id, recon.ocrResultId));
   if (ocr) {
     const normalized = parseJson5(ocr.normalizedJson, { fields: {} });
     const CANON_KEY = {
@@ -24323,13 +27254,13 @@ async function updateHhrTicketFields(reconciliationId, fieldsToUpdate, actor = "
     }
     await executor.update(hhrOcrResults).set({
       normalizedJson: JSON.stringify({ ...normalized, fields, fieldsFound: Object.keys(fields).length })
-    }).where(eq16(hhrOcrResults.id, ocr.id));
+    }).where(eq17(hhrOcrResults.id, ocr.id));
   }
   const reconUpdates = {};
   if (fieldsToUpdate.bookingCode || fieldsToUpdate.pnr) reconUpdates.bookingCode = String(fieldsToUpdate.bookingCode || fieldsToUpdate.pnr);
   if (fieldsToUpdate.ticketNumber) reconUpdates.ticketNumber = String(fieldsToUpdate.ticketNumber);
   if (Object.keys(reconUpdates).length > 0) {
-    await executor.update(hhrReconciliations).set(reconUpdates).where(eq16(hhrReconciliations.id, recon.id));
+    await executor.update(hhrReconciliations).set(reconUpdates).where(eq17(hhrReconciliations.id, recon.id));
   }
   if (recon.ticketId) {
     const parseEditNum = (val, label) => {
@@ -24362,7 +27293,7 @@ async function updateHhrTicketFields(reconciliationId, fieldsToUpdate, actor = "
       ticketUpdates.route = `${fieldsToUpdate.origin} \u2192 ${fieldsToUpdate.destination}`.slice(0, 120);
     }
     if (Object.keys(ticketUpdates).length > 0) {
-      await executor.update(hhrTickets).set(ticketUpdates).where(eq16(hhrTickets.id, recon.ticketId));
+      await executor.update(hhrTickets).set(ticketUpdates).where(eq17(hhrTickets.id, recon.ticketId));
     }
   }
   if (recon.passengerId) {
@@ -24371,7 +27302,7 @@ async function updateHhrTicketFields(reconciliationId, fieldsToUpdate, actor = "
     if (paxName) paxUpdates.fullName = String(paxName);
     if (fieldsToUpdate.passport) paxUpdates.passportNumber = String(fieldsToUpdate.passport);
     if (Object.keys(paxUpdates).length > 0) {
-      await executor.update(hhrPassengers).set(paxUpdates).where(eq16(hhrPassengers.id, recon.passengerId));
+      await executor.update(hhrPassengers).set(paxUpdates).where(eq17(hhrPassengers.id, recon.passengerId));
     }
   }
   await executor.insert(hhrAuditLog).values({
@@ -24393,7 +27324,7 @@ async function archiveHhrReconciliations(ids, archived, actor = "Operator") {
   if (!cleanIds.length) throw new HhrTicketInputError("Pilih minimal 1 tiket.");
   if (cleanIds.length > 50) throw new HhrTicketInputError("Maksimal 50 tiket per operasi arsip.");
   return db.transaction(async (tx) => {
-    const existing = await tx.select().from(hhrReconciliations).where(inArray9(hhrReconciliations.id, cleanIds));
+    const existing = await tx.select().from(hhrReconciliations).where(inArray11(hhrReconciliations.id, cleanIds));
     const foundIds = new Set(existing.map((r) => r.id));
     const missing = cleanIds.filter((id) => !foundIds.has(id));
     if (missing.length > 0) {
@@ -24425,7 +27356,7 @@ async function archiveHhrReconciliations(ids, archived, actor = "Operator") {
           status: nextStatus,
           checksJson: JSON.stringify(nextChecks),
           updatedAt: /* @__PURE__ */ new Date()
-        }).where(eq16(hhrReconciliations.id, row.id));
+        }).where(eq17(hhrReconciliations.id, row.id));
         await tx.insert(hhrReconciliationLog).values({
           reconciliationId: row.id,
           event: archived ? "ARCHIVE" : "UNARCHIVE",
@@ -24451,7 +27382,7 @@ async function deleteHhrReconciliations(ids, actor = "Operator") {
   if (!cleanIds.length) throw new HhrTicketInputError("Pilih minimal 1 tiket untuk dihapus.");
   if (cleanIds.length > 50) throw new HhrTicketInputError("Maksimal 50 tiket per operasi hapus.");
   return db.transaction(async (tx) => {
-    const existing = await tx.select().from(hhrReconciliations).where(inArray9(hhrReconciliations.id, cleanIds));
+    const existing = await tx.select().from(hhrReconciliations).where(inArray11(hhrReconciliations.id, cleanIds));
     const foundIds = new Set(existing.map((r) => r.id));
     const missing = cleanIds.filter((id) => !foundIds.has(id));
     if (missing.length > 0) {
@@ -24471,7 +27402,7 @@ async function deleteHhrReconciliations(ids, actor = "Operator") {
         detail: `Tiket tampilan #${row.id} (${row.ticketNumber || "tanpa nomor"} / ${row.bookingCode || "-"}) dihapus dari daftar oleh ${actor || "Operator"}.`
       });
     }
-    await tx.delete(hhrReconciliations).where(inArray9(hhrReconciliations.id, cleanIds));
+    await tx.delete(hhrReconciliations).where(inArray11(hhrReconciliations.id, cleanIds));
     return { count: existing.length, deletedIds: cleanIds };
   });
 }
@@ -24493,8 +27424,8 @@ var init_hhr_ticket_view = __esm({
 });
 
 // src/lib/hhr-ticket-pdf.ts
-import { PDFDocument as PDFDocument3, StandardFonts as StandardFonts3, rgb as rgb3 } from "pdf-lib";
-function pdfSafe2(font, input) {
+import { PDFDocument as PDFDocument4, StandardFonts as StandardFonts4, rgb as rgb4 } from "pdf-lib";
+function pdfSafe3(font, input) {
   let lossy = false;
   let out = "";
   const prepared = String(input ?? "").replace(/[\r\n\t\u00A0]+/g, " ").replace(/\u2192/g, "->");
@@ -24510,7 +27441,7 @@ function pdfSafe2(font, input) {
   return { text: out, lossy };
 }
 function fit(ctx, input, font, size, maxWidth, minSize = 6) {
-  const safe = pdfSafe2(font, input);
+  const safe = pdfSafe3(font, input);
   if (safe.lossy) ctx.lossy = true;
   let s = size;
   while (s > minSize && font.widthOfTextAtSize(safe.text, s) > maxWidth) s -= 0.5;
@@ -24521,7 +27452,7 @@ function fit(ctx, input, font, size, maxWidth, minSize = 6) {
   return { text: `${t}...`, size: s };
 }
 function wrap(ctx, input, font, size, maxWidth) {
-  const safe = pdfSafe2(font, input);
+  const safe = pdfSafe3(font, input);
   if (safe.lossy) ctx.lossy = true;
   const lines = [];
   let line = "";
@@ -24547,7 +27478,7 @@ function wrap(ctx, input, font, size, maxWidth) {
   return lines.length ? lines : [""];
 }
 function drawText(ctx, text2, x, baseline, font, size, color = INK, align = "left") {
-  const safe = pdfSafe2(font, text2);
+  const safe = pdfSafe3(font, text2);
   if (safe.lossy) ctx.lossy = true;
   const width = font.widthOfTextAtSize(safe.text, size);
   const px = align === "right" ? x - width : align === "center" ? x - width / 2 : x;
@@ -24640,13 +27571,13 @@ function engineLabel(engine) {
 async function buildHhrTicketPdf(view, images, opts) {
   const hideFare = opts?.hideFare === true;
   const customTitle = (opts?.customTitle || "").trim().slice(0, 120);
-  const pdf = await PDFDocument3.create();
+  const pdf = await PDFDocument4.create();
   const page = pdf.addPage([PW, PH]);
   const fonts = {
-    r: await pdf.embedFont(StandardFonts3.Helvetica),
-    b: await pdf.embedFont(StandardFonts3.HelveticaBold),
-    m: await pdf.embedFont(StandardFonts3.Courier),
-    mb: await pdf.embedFont(StandardFonts3.CourierBold)
+    r: await pdf.embedFont(StandardFonts4.Helvetica),
+    b: await pdf.embedFont(StandardFonts4.HelveticaBold),
+    m: await pdf.embedFont(StandardFonts4.Courier),
+    mb: await pdf.embedFont(StandardFonts4.CourierBold)
   };
   const ctx = { page, fonts, lossy: false, truncated: false };
   const row = (key) => view.rows.find((r) => r.key === key);
@@ -24662,11 +27593,11 @@ async function buildHhrTicketPdf(view, images, opts) {
     55,
     fonts.r,
     6.8,
-    rgb3(0.78, 0.85, 0.95)
+    rgb4(0.78, 0.85, 0.95)
   );
   drawText(ctx, "E-TICKET", PW - M, 34, fonts.b, 16, WHITE, "right");
   drawText(ctx, view.ticketNumber ?? "-", PW - M, 52, fonts.mb, 10, WHITE, "right");
-  drawText(ctx, customTitle ? `REF: ${view.bookingCode ?? view.id}` : `TAMIMA-HHR-${view.id}`, PW - M, 68, fonts.r, 7, rgb3(0.78, 0.85, 0.95), "right");
+  drawText(ctx, customTitle ? `REF: ${view.bookingCode ?? view.id}` : `TAMIMA-HHR-${view.id}`, PW - M, 68, fonts.r, 7, rgb4(0.78, 0.85, 0.95), "right");
   const chip = verified ? "VERIFIED" : view.status === "ARCHIVED" ? "ARCHIVED" : "REVIEW REQUIRED";
   const chipW = fonts.b.widthOfTextAtSize(chip, 8.5) + 16;
   const messageW = CW - chipW - 26;
@@ -24679,10 +27610,10 @@ async function buildHhrTicketPdf(view, images, opts) {
   })();
   const stripY = 96;
   const stripH = Math.max(28, 14 + messageLines.length * 9.6);
-  drawRect(ctx, 0, stripY, PW, stripH, { fill: verified ? rgb3(0.91, 0.97, 0.93) : rgb3(1, 0.96, 0.9) });
-  drawRect(ctx, M, stripY + 7, chipW, 15, { fill: verified ? rgb3(0.09, 0.51, 0.36) : rgb3(0.71, 0.45, 0.14) });
+  drawRect(ctx, 0, stripY, PW, stripH, { fill: verified ? rgb4(0.91, 0.97, 0.93) : rgb4(1, 0.96, 0.9) });
+  drawRect(ctx, M, stripY + 7, chipW, 15, { fill: verified ? rgb4(0.09, 0.51, 0.36) : rgb4(0.71, 0.45, 0.14) });
   drawText(ctx, chip, M + chipW / 2, stripY + 17.5, fonts.b, 8.5, WHITE, "center");
-  messageLines.forEach((line, i) => drawText(ctx, line, M + chipW + 12, stripY + 16 + i * 9.6, fonts.r, 7.5, verified ? rgb3(0.09, 0.4, 0.3) : rgb3(0.5, 0.3, 0.05)));
+  messageLines.forEach((line, i) => drawText(ctx, line, M + chipW + 12, stripY + 16 + i * 9.6, fonts.r, 7.5, verified ? rgb4(0.09, 0.4, 0.3) : rgb4(0.5, 0.3, 0.05)));
   const heroBottom = drawRouteHeroBand(ctx, view, row("date"), row("departure"), row("arrival"), M, stripY + stripH + 14, CW);
   const bodyY = heroBottom + 16;
   const LW = 318;
@@ -24737,7 +27668,7 @@ async function buildHhrTicketPdf(view, images, opts) {
     drawText(ctx, src.text, RX + RW / 2, cy, fonts.r, src.size, MUTED, "center");
     cy += 9;
     const match = fit(ctx, QR_MATCH_LABEL[primary.asset.match], fonts.b, 6.3, RW - 16, 5);
-    drawText(ctx, match.text, RX + RW / 2, cy, fonts.b, match.size, primary.asset.match === "PAGE" ? MUTED : rgb3(0.09, 0.45, 0.33), "center");
+    drawText(ctx, match.text, RX + RW / 2, cy, fonts.b, match.size, primary.asset.match === "PAGE" ? MUTED : rgb4(0.09, 0.45, 0.33), "center");
     cy += 8;
     if (extras.length) {
       cy += 6;
@@ -24768,7 +27699,7 @@ async function buildHhrTicketPdf(view, images, opts) {
     const fare = (key, i, highlight) => {
       const r = row(key);
       const x = M + fw * i + 12;
-      drawText(ctx, (r?.label ?? key).toUpperCase(), x, fareY + 14, fonts.b, 6.5, highlight ? rgb3(0.78, 0.85, 0.95) : MUTED);
+      drawText(ctx, (r?.label ?? key).toUpperCase(), x, fareY + 14, fonts.b, 6.5, highlight ? rgb4(0.78, 0.85, 0.95) : MUTED);
       const f = fit(ctx, r?.display ?? "\u2014", fonts.b, 14, fw - 24, 8);
       drawText(ctx, f.text, x, fareY + 34, fonts.b, f.size, highlight ? WHITE : r?.missing ? MUTED : INK);
     };
@@ -24793,11 +27724,11 @@ async function buildHhrTicketPdf(view, images, opts) {
   const footerLines = [...probe, ...lossyNote, ...truncNote];
   const footerTop = PH - M - 22 - footerLines.length * 8.6;
   drawLine(ctx, M, footerTop - 8, PW - M, footerTop - 8, LINE, 0.8);
-  footerLines.forEach((line, i) => drawText(ctx, line, M, footerTop + i * 8.6 + 2, i >= probe.length ? fonts.b : fonts.r, 6.8, i >= probe.length ? rgb3(0.6, 0.3, 0.05) : MUTED));
+  footerLines.forEach((line, i) => drawText(ctx, line, M, footerTop + i * 8.6 + 2, i >= probe.length ? fonts.b : fonts.r, 6.8, i >= probe.length ? rgb4(0.6, 0.3, 0.05) : MUTED));
   drawText(ctx, `Dibuat ${generated} UTC - TAMIMA-HHR-${view.id} - Halaman 1/1`, PW - M, PH - M + 2, fonts.r, 6.5, MUTED, "right");
   pdf.setTitle(customTitle ? `${customTitle} - ${view.ticketNumber ?? view.id}` : `Tamima HHR Ticket ${view.ticketNumber ?? view.id}`);
   pdf.setSubject(
-    pdfSafe2(
+    pdfSafe3(
       fonts.r,
       `HHR ticket ${view.bookingCode ?? ""} - ${view.issuer || "Haramain High Speed Railway"} - presentation copy (original QR embedded unchanged)`
     ).text.trim()
@@ -24817,18 +27748,18 @@ var init_hhr_ticket_pdf = __esm({
     M = 34;
     CW = PW - M * 2;
     MAX_QR_IN_PDF = 4;
-    NAVY = rgb3(0.086, 0.196, 0.361);
-    INK = rgb3(0.09, 0.12, 0.18);
-    MUTED = rgb3(0.46, 0.51, 0.58);
-    LINE = rgb3(0.87, 0.89, 0.92);
-    WHITE = rgb3(1, 1, 1);
+    NAVY = rgb4(0.086, 0.196, 0.361);
+    INK = rgb4(0.09, 0.12, 0.18);
+    MUTED = rgb4(0.46, 0.51, 0.58);
+    LINE = rgb4(0.87, 0.89, 0.92);
+    WHITE = rgb4(1, 1, 1);
     top = (y) => PH - y;
-    HERO_BG = rgb3(0.965, 0.975, 0.99);
+    HERO_BG = rgb4(0.965, 0.975, 0.99);
   }
 });
 
 // src/lib/hhr-audit.ts
-import { desc as desc13, eq as eq17, inArray as inArray10 } from "drizzle-orm";
+import { desc as desc15, eq as eq18, inArray as inArray12 } from "drizzle-orm";
 function parseJson6(value, fallback) {
   try {
     return value ? JSON.parse(value) : fallback;
@@ -24861,7 +27792,7 @@ async function recordHhrAudit(input) {
 async function passengerNames(ids) {
   const list = [...ids];
   if (!list.length) return /* @__PURE__ */ new Map();
-  const rows = await db.select({ id: hhrPassengers.id, name: hhrPassengers.fullName }).from(hhrPassengers).where(inArray10(hhrPassengers.id, list));
+  const rows = await db.select({ id: hhrPassengers.id, name: hhrPassengers.fullName }).from(hhrPassengers).where(inArray12(hhrPassengers.id, list));
   return new Map(rows.map((r) => [r.id, r.name]));
 }
 function isoOf(value) {
@@ -24870,8 +27801,8 @@ function isoOf(value) {
 async function listHhrAudit(filters = {}) {
   const limit = Math.min(500, Math.max(1, Math.floor(Number(filters.limit) || 200)));
   const [auditRows, scanRows, reconRows] = await Promise.all([
-    db.select().from(hhrAuditLog).orderBy(desc13(hhrAuditLog.id)).limit(MAX_SCAN_ROWS),
-    db.select().from(hhrScanLog).orderBy(desc13(hhrScanLog.id)).limit(MAX_SCAN_ROWS),
+    db.select().from(hhrAuditLog).orderBy(desc15(hhrAuditLog.id)).limit(MAX_SCAN_ROWS),
+    db.select().from(hhrScanLog).orderBy(desc15(hhrScanLog.id)).limit(MAX_SCAN_ROWS),
     db.select({
       id: hhrReconciliationLog.id,
       event: hhrReconciliationLog.event,
@@ -24884,7 +27815,7 @@ async function listHhrAudit(filters = {}) {
       passengerId: hhrReconciliations.passengerId,
       bookingCode: hhrReconciliations.bookingCode,
       ticketNumber: hhrReconciliations.ticketNumber
-    }).from(hhrReconciliationLog).innerJoin(hhrReconciliations, eq17(hhrReconciliations.id, hhrReconciliationLog.reconciliationId)).orderBy(desc13(hhrReconciliationLog.id)).limit(MAX_SCAN_ROWS)
+    }).from(hhrReconciliationLog).innerJoin(hhrReconciliations, eq18(hhrReconciliations.id, hhrReconciliationLog.reconciliationId)).orderBy(desc15(hhrReconciliationLog.id)).limit(MAX_SCAN_ROWS)
   ]);
   const names = await passengerNames(/* @__PURE__ */ new Set([
     ...scanRows.map((r) => r.passengerId).filter((v) => v !== null),
@@ -25018,9 +27949,9 @@ var api_exports = {};
 __export(api_exports, {
   apiRouter: () => apiRouter
 });
-import { Router as Router6 } from "express";
-import { and as and9, asc as asc17, count, desc as desc14, eq as eq18, ilike, inArray as inArray11, or as or2, sql as sql17 } from "drizzle-orm";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { Router as Router8 } from "express";
+import { and as and11, asc as asc18, count, desc as desc16, eq as eq19, ilike, inArray as inArray13, or as or2, sql as sql17 } from "drizzle-orm";
+import { randomUUID as randomUUID3 } from "node:crypto";
 async function sendBrandingAssetResponse(req, res, kind, isPublic) {
   try {
     if (!ALLOWED_BRANDING_KINDS.has(kind)) {
@@ -25150,13 +28081,13 @@ async function handleDirectBookingEdit(req, res) {
     }
     const result = await db.transaction(async (tx) => {
       await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${id})`);
-      const [oldBooking] = await tx.select().from(bookings).where(eq18(bookings.id, id));
+      const [oldBooking] = await tx.select().from(bookings).where(eq19(bookings.id, id));
       if (!oldBooking) throw new ApiHttpError(404, "Booking tidak ditemukan.");
       if (isBookingCancelled(oldBooking)) {
         throw new ApiHttpError(409, "Booking berstatus Cancelled tidak dapat diedit langsung.");
       }
       const oldDetails = parseServiceDetails(oldBooking.serviceDetails);
-      const allBookingPays = await tx.select().from(payments).where(eq18(payments.bookingId, id));
+      const allBookingPays = await tx.select().from(payments).where(eq19(payments.bookingId, id));
       const activePays = allBookingPays.filter(
         (p) => !isPaymentVoidedOrReversal(p) && !isRemittanceAdminFeePayment(p)
       );
@@ -25186,10 +28117,10 @@ async function handleDirectBookingEdit(req, res) {
         throw new ApiHttpError(400, "Client dan Vendor wajib dipilih.");
       }
       const [[newClient], [newVendor], [oldClient], [oldVendor]] = await Promise.all([
-        tx.select().from(parties).where(eq18(parties.id, nextClientId)),
-        tx.select().from(parties).where(eq18(parties.id, nextVendorId)),
-        oldBooking.clientId ? tx.select().from(parties).where(eq18(parties.id, oldBooking.clientId)) : Promise.resolve([void 0]),
-        oldBooking.vendorId ? tx.select().from(parties).where(eq18(parties.id, oldBooking.vendorId)) : Promise.resolve([void 0])
+        tx.select().from(parties).where(eq19(parties.id, nextClientId)),
+        tx.select().from(parties).where(eq19(parties.id, nextVendorId)),
+        oldBooking.clientId ? tx.select().from(parties).where(eq19(parties.id, oldBooking.clientId)) : Promise.resolve([void 0]),
+        oldBooking.vendorId ? tx.select().from(parties).where(eq19(parties.id, oldBooking.vendorId)) : Promise.resolve([void 0])
       ]);
       if (newClient?.kind !== "client" || newVendor?.kind !== "vendor") {
         throw new ApiHttpError(400, "Client atau Vendor yang dipilih tidak valid.");
@@ -25628,7 +28559,7 @@ async function handleDirectBookingEdit(req, res) {
           service: bookings.service,
           description: bookings.description,
           serviceDetails: bookings.serviceDetails
-        }).from(bookings).where(eq18(bookings.id, Math.trunc(rawParentId)));
+        }).from(bookings).where(eq19(bookings.id, Math.trunc(rawParentId)));
         if (!parentRow || normalizeServiceKey(parentRow.service) !== "LA B2B") {
           throw new ApiHttpError(400, "Booking induk LA B2B tidak ditemukan atau bukan bertipe LA B2B.");
         }
@@ -25856,7 +28787,7 @@ async function handleDirectBookingEdit(req, res) {
       }
       const prevLogs = Array.isArray(oldDetails.editLogs) ? oldDetails.editLogs : [];
       const editLogEntry = {
-        id: `ED-${randomUUID2().slice(0, 8).toUpperCase()}`,
+        id: `ED-${randomUUID3().slice(0, 8).toUpperCase()}`,
         editedAt: (/* @__PURE__ */ new Date()).toISOString(),
         editedDate: today(),
         editNote,
@@ -25876,7 +28807,7 @@ async function handleDirectBookingEdit(req, res) {
         invoiceDate: nextInvoiceDate,
         status: nextStatus,
         serviceDetails: JSON.stringify(nextDetails)
-      }).where(eq18(bookings.id, id));
+      }).where(eq19(bookings.id, id));
       const synced = await syncBookingAverageExchangeRates(tx, id);
       const editActor = getVerifiedActor(req);
       const oldManualRate = Number(oldDetails.manualExchangeRate ?? 0);
@@ -25885,7 +28816,7 @@ async function handleDirectBookingEdit(req, res) {
       const nextVendorRate = Number(nextDetails.vendorExchangeRate ?? 0);
       const ratesExplicitlyChanged = nextManualRate > 0 && Math.abs(oldManualRate - nextManualRate) > 1e-6 && body.manualExchangeRate !== void 0 || nextVendorRate > 0 && Math.abs(oldVendorRate - nextVendorRate) > 1e-6 && body.vendorExchangeRate !== void 0;
       const financiallyChanged = Number(oldBooking.sell || 0).toFixed(2) !== sell.toFixed(2) || Number(oldBooking.hpp || 0).toFixed(2) !== hpp.toFixed(2) || String(oldBooking.clientCurrency || oldBooking.currency || "").toUpperCase() !== rawClientCur.toUpperCase() || String(oldBooking.vendorCurrency || oldBooking.currency || "").toUpperCase() !== rawVendorCur.toUpperCase() || String(oldBooking.service || "") !== String(nextService || "") || oldBooking.clientId !== nextClientId || oldBooking.vendorId !== nextVendorId || String(oldBooking.invoiceDate || "") !== String(nextInvoiceDate || "") || ratesExplicitlyChanged;
-      let [finalBooking] = await tx.select().from(bookings).where(eq18(bookings.id, id));
+      let [finalBooking] = await tx.select().from(bookings).where(eq19(bookings.id, id));
       if (finalBooking && (oldBooking.arJournalEntryId || oldBooking.apJournalEntryId) && financiallyChanged) {
         await reverseBookingRecognitionAccounting(tx, {
           booking: oldBooking,
@@ -25910,7 +28841,7 @@ async function handleDirectBookingEdit(req, res) {
         } else if (body.vendorExchangeRate !== void 0 && nextVendorRate > 0) {
           ratePatch.vendorContractRate = toDbRate6(nextVendorRate);
         }
-        const [clearedBooking] = await tx.update(bookings).set(ratePatch).where(eq18(bookings.id, id)).returning();
+        const [clearedBooking] = await tx.update(bookings).set(ratePatch).where(eq19(bookings.id, id)).returning();
         if (clearedBooking && String(clearedBooking.status || "").trim().toUpperCase() !== "CANCELLED") {
           await postBookingRecognitionAccounting(tx, {
             booking: clearedBooking,
@@ -25918,7 +28849,7 @@ async function handleDirectBookingEdit(req, res) {
             actorEmail: editActor.email
           });
         }
-        [finalBooking] = await tx.select().from(bookings).where(eq18(bookings.id, id));
+        [finalBooking] = await tx.select().from(bookings).where(eq19(bookings.id, id));
       }
       return {
         booking: finalBooking,
@@ -25956,16 +28887,16 @@ function buildRemittanceBankDestinationLabel(remit) {
   return (bankDetails ? `${remit.name} (${bankDetails})` : `${remit.name}${remit.code ? ` (${remit.code})` : ""}`).slice(0, 180);
 }
 async function syncLinkedDocumentsForBooking(tx, bookingId) {
-  const [bk] = await tx.select().from(bookings).where(eq18(bookings.id, bookingId));
+  const [bk] = await tx.select().from(bookings).where(eq19(bookings.id, bookingId));
   if (!bk) return 0;
-  const linkedDocs = await tx.select().from(documents).where(eq18(documents.bookingId, bookingId));
+  const linkedDocs = await tx.select().from(documents).where(eq19(documents.bookingId, bookingId));
   if (linkedDocs.length === 0) return 0;
   const [bkPays, clientRows, vendorRows, company, bookingFeeRows] = await Promise.all([
-    tx.select().from(payments).where(eq18(payments.bookingId, bookingId)).orderBy(asc17(payments.transactionDate), asc17(payments.id)),
-    bk.clientId ? tx.select().from(parties).where(eq18(parties.id, bk.clientId)) : Promise.resolve([]),
-    bk.vendorId ? tx.select().from(parties).where(eq18(parties.id, bk.vendorId)) : Promise.resolve([]),
+    tx.select().from(payments).where(eq19(payments.bookingId, bookingId)).orderBy(asc18(payments.transactionDate), asc18(payments.id)),
+    bk.clientId ? tx.select().from(parties).where(eq19(parties.id, bk.clientId)) : Promise.resolve([]),
+    bk.vendorId ? tx.select().from(parties).where(eq19(parties.id, bk.vendorId)) : Promise.resolve([]),
     getSettings().then((s) => s.companyProfile),
-    tx.select().from(feeLedger).where(eq18(feeLedger.bookingId, bookingId))
+    tx.select().from(feeLedger).where(eq19(feeLedger.bookingId, bookingId))
   ]);
   const client = clientRows[0] || null;
   const vendor = vendorRows[0] || null;
@@ -25988,25 +28919,25 @@ async function syncLinkedDocumentsForBooking(tx, bookingId) {
       invoiceData: synced.invoiceDataJson,
       description: synced.description.slice(0, 240),
       partyId: synced.partyId
-    }).where(eq18(documents.id, doc.id));
+    }).where(eq19(documents.id, doc.id));
     syncedCount++;
   }
   return syncedCount;
 }
 async function syncBookingAverageExchangeRates(tx, bookingId) {
   if (!bookingId) return { syncedDocumentsCount: 0 };
-  const [bk] = await tx.select().from(bookings).where(eq18(bookings.id, bookingId));
+  const [bk] = await tx.select().from(bookings).where(eq19(bookings.id, bookingId));
   if (!bk) return { syncedDocumentsCount: 0 };
   if (!bk.rateLockedAt) {
-    const bkPays = await tx.select().from(payments).where(eq18(payments.bookingId, bookingId)).orderBy(asc17(payments.transactionDate), asc17(payments.id));
+    const bkPays = await tx.select().from(payments).where(eq19(payments.bookingId, bookingId)).orderBy(asc18(payments.transactionDate), asc18(payments.id));
     const { updatedDetailsJson } = syncServiceDetailsWithAverageRates(bk.serviceDetails, bk, bkPays);
-    await tx.update(bookings).set({ serviceDetails: updatedDetailsJson }).where(eq18(bookings.id, bookingId));
+    await tx.update(bookings).set({ serviceDetails: updatedDetailsJson }).where(eq19(bookings.id, bookingId));
   }
   const syncedDocumentsCount = await syncLinkedDocumentsForBooking(tx, bookingId);
   return { syncedDocumentsCount };
 }
 async function reverseLinkedAgentAdminChargesForParent(tx, parentPayment, correctionDate, reason) {
-  const candidates = await tx.select().from(payments).where(eq18(payments.method, "Admin Fee Charge"));
+  const candidates = await tx.select().from(payments).where(eq19(payments.method, "Admin Fee Charge"));
   const linked = candidates.filter((cand) => {
     if (isPaymentVoidedOrReversal(cand)) return false;
     const meta = extractAgentAdminChargeMeta(cand.notes);
@@ -26014,7 +28945,7 @@ async function reverseLinkedAgentAdminChargesForParent(tx, parentPayment, correc
   });
   const reversedRows = [];
   for (const cadm of linked) {
-    const revNum = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+    const revNum = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
     const absAmt = Math.abs(n(cadm.amount));
     const absBase = Math.abs(n(cadm.baseAmount));
     const absOrig = cadm.originAmount !== null ? Math.abs(n(cadm.originAmount)) : null;
@@ -26057,7 +28988,7 @@ async function reverseLinkedAgentAdminChargesForParent(tx, parentPayment, correc
     const [voidRow] = await tx.update(payments).set({
       approvalStatus: "VOIDED",
       notes: voidNotes
-    }).where(eq18(payments.id, cadm.id)).returning();
+    }).where(eq19(payments.id, cadm.id)).returning();
     if (cadm.bookingId) {
       await syncBookingAverageExchangeRates(tx, cadm.bookingId);
     }
@@ -26193,7 +29124,7 @@ async function queryFeeLedgerExportRows(query) {
       status: feeLedger.status,
       notes: feeLedger.notes,
       createdAt: feeLedger.createdAt
-    }).from(feeLedger).orderBy(desc14(feeLedger.id)),
+    }).from(feeLedger).orderBy(desc16(feeLedger.id)),
     db.select({ id: bookings.id, reference: bookings.reference }).from(bookings),
     db.select({
       id: payments.id,
@@ -26265,7 +29196,7 @@ async function queryFeeLedgerExportRows(query) {
   });
 }
 async function loadJsonSetting(key, fallback) {
-  const [row] = await db.select().from(appSettings).where(eq18(appSettings.key, key));
+  const [row] = await db.select().from(appSettings).where(eq19(appSettings.key, key));
   if (!row?.value) return fallback;
   try {
     return JSON.parse(row.value);
@@ -26277,7 +29208,7 @@ async function saveJsonSetting(key, value) {
   const serialized = JSON.stringify(value);
   await db.insert(appSettings).values({ key, value: serialized }).onConflictDoUpdate({ target: appSettings.key, set: { value: serialized } });
 }
-var apiRouter, CURRENCIES3, TYPES, PREFIX, day, safeFileName, parsePositiveInt, MAX_UPLOAD_BYTES, ALLOWED_OTHER_DOC_MIME, ALLOWED_HHR_IMPORT_MIME, ApiHttpError, parseServiceDetails, ALLOWED_BRANDING_KINDS, ALLOWED_BOOKING_FEE_CATEGORIES, MAX_MASTER_UPLOAD_BYTES, MasterImportValidationError, ALLOWED_BOOKING_STATUSES, APPROVALS, REMITTANCE_ADMIN_OPTIONS, TRANSFER_STATUSES, SERVICE_PACKAGES_SETTING_KEY, PARTY_SEGMENTS_SETTING_KEY;
+var apiRouter, CURRENCIES3, TYPES, PREFIX, day, safeFileName, parsePositiveInt, MAX_UPLOAD_BYTES2, ALLOWED_OTHER_DOC_MIME, ALLOWED_HHR_IMPORT_MIME, ApiHttpError, parseServiceDetails, ALLOWED_BRANDING_KINDS, ALLOWED_BOOKING_FEE_CATEGORIES, MAX_MASTER_UPLOAD_BYTES, MasterImportValidationError, ALLOWED_BOOKING_STATUSES, APPROVALS, REMITTANCE_ADMIN_OPTIONS, TRANSFER_STATUSES, SERVICE_PACKAGES_SETTING_KEY, PARTY_SEGMENTS_SETTING_KEY;
 var init_api = __esm({
   "src/server/api.ts"() {
     init_db();
@@ -26299,6 +29230,8 @@ var init_api = __esm({
     init_cash_desk_routes();
     init_accounting_statements_routes();
     init_management_reports_routes();
+    init_approvals_ocr_routes();
+    init_admin_settings_routes();
     init_cash_desk();
     init_invoice();
     init_hhr();
@@ -26318,7 +29251,7 @@ var init_api = __esm({
     init_hhr_audit();
     init_auth();
     init_users();
-    apiRouter = Router6();
+    apiRouter = Router8();
     CURRENCIES3 = ["SAR", "USD", "IDR"];
     TYPES = ["INVOICE", "VOUCHER", "CL", "RECEIPT", "LETTER", "OTHER"];
     PREFIX = {
@@ -26335,7 +29268,7 @@ var init_api = __esm({
       const num2 = typeof value === "number" ? value : Number(String(value ?? "").trim());
       return Number.isInteger(num2) && num2 > 0 ? num2 : null;
     };
-    MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+    MAX_UPLOAD_BYTES2 = 8 * 1024 * 1024;
     ALLOWED_OTHER_DOC_MIME = /* @__PURE__ */ new Set([
       "application/pdf",
       "image/png",
@@ -26389,6 +29322,8 @@ var init_api = __esm({
     apiRouter.use("/cash-desk", cashDeskRouter);
     apiRouter.use("/accounting/statements", accountingStatementsRouter);
     apiRouter.use("/management-reports", managementReportsRouter);
+    apiRouter.use("/approvals", approvalsOcrRouter);
+    apiRouter.use("/admin-settings", adminSettingsRouter);
     apiRouter.get("/auth/me", (req, res) => {
       const authReq = req;
       return res.json({ user: authReq.appUser });
@@ -26403,7 +29338,7 @@ var init_api = __esm({
           role: users.role,
           active: users.active,
           createdAt: users.createdAt
-        }).from(users).orderBy(asc17(users.id));
+        }).from(users).orderBy(asc18(users.id));
         return res.json({ users: rows });
       } catch (error) {
         console.error("List users error:", error);
@@ -26437,7 +29372,7 @@ var init_api = __esm({
           nextActive = body.active;
         }
         const updated = await db.transaction(async (tx) => {
-          const [target] = await tx.select().from(users).where(eq18(users.id, id)).limit(1);
+          const [target] = await tx.select().from(users).where(eq19(users.id, id)).limit(1);
           if (!target) throw new ApiHttpError(404, "User not found.");
           const targetCurrentRole = normalizeAppUserRole(target.role);
           const targetFinalRole = nextRole ?? targetCurrentRole;
@@ -26449,12 +29384,12 @@ var init_api = __esm({
             throw new ApiHttpError(400, "The primary owner admin account cannot be demoted or deactivated.");
           }
           if (targetCurrentRole === "admin" && Boolean(target.active) && (targetFinalRole !== "admin" || !targetFinalActive)) {
-            const activeAdmins = await tx.select({ id: users.id }).from(users).where(and9(eq18(users.role, "admin"), eq18(users.active, true)));
+            const activeAdmins = await tx.select({ id: users.id }).from(users).where(and11(eq19(users.role, "admin"), eq19(users.active, true)));
             if (activeAdmins.length <= 1) {
               throw new ApiHttpError(400, "Cannot demote or deactivate the last active admin.");
             }
           }
-          const [saved] = await tx.update(users).set({ role: targetFinalRole, active: targetFinalActive }).where(eq18(users.id, target.id)).returning({
+          const [saved] = await tx.update(users).set({ role: targetFinalRole, active: targetFinalActive }).where(eq19(users.id, target.id)).returning({
             id: users.id,
             uid: users.uid,
             email: users.email,
@@ -26559,8 +29494,8 @@ var init_api = __esm({
           quantities[field.key] = value;
         }
         const [[client], [vendor]] = await Promise.all([
-          db.select().from(parties).where(eq18(parties.id, clientId)),
-          db.select().from(parties).where(eq18(parties.id, vendorId))
+          db.select().from(parties).where(eq19(parties.id, clientId)),
+          db.select().from(parties).where(eq19(parties.id, vendorId))
         ]);
         if (client?.kind !== "client" || vendor?.kind !== "vendor") {
           return res.status(400).json({ error: "Select a valid client and vendor." });
@@ -26715,7 +29650,7 @@ var init_api = __esm({
             service: bookings.service,
             description: bookings.description,
             serviceDetails: bookings.serviceDetails
-          }).from(bookings).where(eq18(bookings.id, Math.trunc(parentId)));
+          }).from(bookings).where(eq19(bookings.id, Math.trunc(parentId)));
           if (!parentRow || normalizeServiceKey(parentRow.service) !== "LA B2B") {
             return res.status(400).json({ error: "Booking induk LA B2B tidak ditemukan atau bukan bertipe LA B2B." });
           }
@@ -27015,7 +29950,7 @@ var init_api = __esm({
         const lockedVendorRate = vendorCurrency === "IDR" ? 1 : Number.isFinite(rawVendorDetailRate) && rawVendorDetailRate > 0 ? rawVendorDetailRate : vendorCurrency === clientCurrency ? lockedClientRate : getDefaultManualRate(vendorCurrency);
         details.vendorExchangeRate = lockedVendorRate;
         details.initialVendorExchangeRate = lockedVendorRate;
-        const reference = `BK-${(/* @__PURE__ */ new Date()).getFullYear()}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+        const reference = `BK-${(/* @__PURE__ */ new Date()).getFullYear()}-${randomUUID3().slice(0, 6).toUpperCase()}`;
         const { booking, adminFee } = await db.transaction(async (tx) => {
           const [inserted] = await tx.insert(bookings).values({
             reference,
@@ -27060,7 +29995,7 @@ var init_api = __esm({
               actorEmail: actor.email
             });
           }
-          const [refreshed] = await tx.select().from(bookings).where(eq18(bookings.id, inserted.id));
+          const [refreshed] = await tx.select().from(bookings).where(eq19(bookings.id, inserted.id));
           return { booking: refreshed ?? inserted, adminFee: adminFeeResult };
         });
         res.status(201).json(adminFee ? { booking, adminFee } : { booking });
@@ -27108,8 +30043,8 @@ var init_api = __esm({
         const modeRaw = String(req.query.mode || "data").trim().toLowerCase();
         const mode = modeRaw === "template" ? "template" : "data";
         const [allBookings, allPayments, allParties, allAccounts] = await Promise.all([
-          db.select().from(bookings).orderBy(desc14(bookings.id)),
-          db.select().from(payments).orderBy(desc14(payments.id)),
+          db.select().from(bookings).orderBy(desc16(bookings.id)),
+          db.select().from(payments).orderBy(desc16(payments.id)),
           db.select().from(parties).orderBy(parties.name),
           db.select().from(accounts).orderBy(accounts.id)
         ]);
@@ -27197,7 +30132,7 @@ var init_api = __esm({
           }
           const tempPartyIdMap = /* @__PURE__ */ new Map();
           for (const np of plan.newParties) {
-            const code = `IMP-${randomUUID2().slice(0, 6).toUpperCase()}`;
+            const code = `IMP-${randomUUID3().slice(0, 6).toUpperCase()}`;
             const [insertedParty] = await tx.insert(parties).values({
               name: np.name,
               kind: np.kind,
@@ -27270,11 +30205,11 @@ var init_api = __esm({
           }
           const importActor = getVerifiedActor(req);
           for (const newBookingId of createdBookingIdByRef.values()) {
-            const [newBk] = await tx.select().from(bookings).where(eq18(bookings.id, newBookingId));
+            const [newBk] = await tx.select().from(bookings).where(eq19(bookings.id, newBookingId));
             if (!newBk) continue;
-            const bkPays = await tx.select().from(payments).where(eq18(payments.bookingId, newBookingId));
+            const bkPays = await tx.select().from(payments).where(eq19(payments.bookingId, newBookingId));
             const { updatedDetailsJson } = syncServiceDetailsWithAverageRates(newBk.serviceDetails, newBk, bkPays);
-            const [syncedBk] = await tx.update(bookings).set({ serviceDetails: updatedDetailsJson }).where(eq18(bookings.id, newBookingId)).returning();
+            const [syncedBk] = await tx.update(bookings).set({ serviceDetails: updatedDetailsJson }).where(eq19(bookings.id, newBookingId)).returning();
             const bkForGl = syncedBk ?? newBk;
             if (String(bkForGl.status || "").trim().toUpperCase() !== "CANCELLED") {
               const cCur = String(bkForGl.clientCurrency || bkForGl.currency || "SAR").toUpperCase();
@@ -27288,7 +30223,7 @@ var init_api = __esm({
                 clientContractRate: rates.clientContractRate,
                 vendorContractRate: rates.vendorContractRate,
                 rateLockedAt: bkForGl.rateLockedAt ?? /* @__PURE__ */ new Date()
-              }).where(eq18(bookings.id, bkForGl.id)).returning();
+              }).where(eq19(bookings.id, bkForGl.id)).returning();
               await postBookingRecognitionAccounting(tx, {
                 booking: lockedBk ?? bkForGl,
                 actorUid: importActor.uid,
@@ -27297,11 +30232,11 @@ var init_api = __esm({
             }
           }
           for (const newPayId of createdPaymentIds) {
-            const [p] = await tx.select().from(payments).where(eq18(payments.id, newPayId)).limit(1);
+            const [p] = await tx.select().from(payments).where(eq19(payments.id, newPayId)).limit(1);
             if (!p || isPaymentVoidedOrReversal(p) || p.journalEntryId || Number(p.amount || 0) <= 0) continue;
-            const [bankAcc] = await tx.select().from(accounts).where(eq18(accounts.id, p.accountId)).limit(1);
+            const [bankAcc] = await tx.select().from(accounts).where(eq19(accounts.id, p.accountId)).limit(1);
             if (!bankAcc) continue;
-            const [bk] = p.bookingId ? await tx.select().from(bookings).where(eq18(bookings.id, p.bookingId)).limit(1) : [];
+            const [bk] = p.bookingId ? await tx.select().from(bookings).where(eq19(bookings.id, p.bookingId)).limit(1) : [];
             if (isRemittanceAdminFeePayment(p)) {
               await postStandaloneCompanyFeeAccounting(tx, {
                 payment: p,
@@ -27372,7 +30307,7 @@ var init_api = __esm({
         if (!id) {
           return res.status(400).json({ error: "Invalid booking ID." });
         }
-        const [booking] = await db.select().from(bookings).where(eq18(bookings.id, id));
+        const [booking] = await db.select().from(bookings).where(eq19(bookings.id, id));
         if (!booking) {
           return res.status(404).json({ error: "Booking not found." });
         }
@@ -27420,13 +30355,13 @@ var init_api = __esm({
         details.manualExchangeRate = manualRate;
         details.contractRateMode = "TEMPORARY";
         details.paymentTenor = paymentTenor;
-        const existingBookingPays = await db.select().from(payments).where(eq18(payments.bookingId, id));
+        const existingBookingPays = await db.select().from(payments).where(eq19(payments.bookingId, id));
         const { updatedDetailsJson } = syncServiceDetailsWithAverageRates(
           JSON.stringify(details),
           { ...booking, serviceDetails: JSON.stringify(details) },
           existingBookingPays
         );
-        const [updated] = await db.update(bookings).set({ serviceDetails: updatedDetailsJson }).where(eq18(bookings.id, id)).returning();
+        const [updated] = await db.update(bookings).set({ serviceDetails: updatedDetailsJson }).where(eq19(bookings.id, id)).returning();
         await syncLinkedDocumentsForBooking(db, id);
         res.json({ ok: true, booking: updated });
       } catch (error) {
@@ -27451,7 +30386,7 @@ var init_api = __esm({
         const nextCpPhone = normalizeContactPersonPhone(req.body?.contactPersonPhone);
         const result = await db.transaction(async (tx) => {
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${id})`);
-          const [oldBooking] = await tx.select().from(bookings).where(eq18(bookings.id, id));
+          const [oldBooking] = await tx.select().from(bookings).where(eq19(bookings.id, id));
           if (!oldBooking) {
             throw new ApiHttpError(404, "Booking tidak ditemukan.");
           }
@@ -27483,7 +30418,7 @@ var init_api = __esm({
           }
           const [updatedBooking] = await tx.update(bookings).set({
             serviceDetails: JSON.stringify(nextDetails)
-          }).where(eq18(bookings.id, id)).returning();
+          }).where(eq19(bookings.id, id)).returning();
           const syncedDocumentsCount = await syncLinkedDocumentsForBooking(tx, id);
           const savedCp = extractBookingContactPerson(updatedBooking);
           return {
@@ -27541,7 +30476,7 @@ var init_api = __esm({
         if (updates.clientId !== void 0 && updates.clientId !== "" && updates.clientId !== null) {
           const cid = parsePositiveInt(updates.clientId);
           if (!cid) return res.status(400).json({ error: "Client ID tidak valid." });
-          const [client] = await db.select({ id: parties.id, kind: parties.kind }).from(parties).where(eq18(parties.id, cid));
+          const [client] = await db.select({ id: parties.id, kind: parties.kind }).from(parties).where(eq19(parties.id, cid));
           if (client?.kind !== "client") {
             return res.status(400).json({ error: "Client yang dipilih tidak valid." });
           }
@@ -27550,7 +30485,7 @@ var init_api = __esm({
         if (updates.vendorId !== void 0 && updates.vendorId !== "" && updates.vendorId !== null) {
           const vid = parsePositiveInt(updates.vendorId);
           if (!vid) return res.status(400).json({ error: "Vendor ID tidak valid." });
-          const [vendor] = await db.select({ id: parties.id, kind: parties.kind }).from(parties).where(eq18(parties.id, vid));
+          const [vendor] = await db.select({ id: parties.id, kind: parties.kind }).from(parties).where(eq19(parties.id, vid));
           if (vendor?.kind !== "vendor") {
             return res.status(400).json({ error: "Vendor yang dipilih tidak valid." });
           }
@@ -27563,13 +30498,13 @@ var init_api = __esm({
           return res.status(400).json({ error: "Isi minimal satu kolom perubahan untuk diterapkan." });
         }
         const updatedRows = await db.transaction(async (tx) => {
-          const existing = await tx.select({ id: bookings.id }).from(bookings).where(inArray11(bookings.id, bookingIds));
+          const existing = await tx.select({ id: bookings.id }).from(bookings).where(inArray13(bookings.id, bookingIds));
           const foundIds = new Set(existing.map((r) => r.id));
           const missing = bookingIds.filter((id) => !foundIds.has(id));
           if (missing.length > 0) {
             throw new ApiHttpError(404, `Booking #${missing[0]} tidak ditemukan.`);
           }
-          const updated = await tx.update(bookings).set(setData).where(inArray11(bookings.id, bookingIds)).returning();
+          const updated = await tx.update(bookings).set(setData).where(inArray13(bookings.id, bookingIds)).returning();
           for (const row of updated) {
             await syncBookingAverageExchangeRates(tx, row.id);
           }
@@ -27597,7 +30532,7 @@ var init_api = __esm({
         }
         const archived = body.archived;
         const updatedRows = await db.transaction(async (tx) => {
-          const existing = await tx.select().from(bookings).where(inArray11(bookings.id, bookingIds));
+          const existing = await tx.select().from(bookings).where(inArray13(bookings.id, bookingIds));
           const foundIds = new Set(existing.map((r) => r.id));
           const missing = bookingIds.filter((id) => !foundIds.has(id));
           if (missing.length > 0) {
@@ -27620,7 +30555,7 @@ var init_api = __esm({
             const [updated] = await tx.update(bookings).set({
               status: nextStatus,
               serviceDetails: Object.keys(details).length > 0 ? JSON.stringify(details) : null
-            }).where(eq18(bookings.id, row.id)).returning();
+            }).where(eq19(bookings.id, row.id)).returning();
             if (updated) results.push(updated);
           }
           return results;
@@ -27643,16 +30578,16 @@ var init_api = __esm({
           return res.status(400).json({ error: "Maksimal 50 booking per operasi hapus." });
         }
         const deletedIds = await db.transaction(async (tx) => {
-          const existing = await tx.select().from(bookings).where(inArray11(bookings.id, bookingIds));
+          const existing = await tx.select().from(bookings).where(inArray13(bookings.id, bookingIds));
           const foundIds = new Set(existing.map((r) => r.id));
           const missing = bookingIds.filter((id) => !foundIds.has(id));
           if (missing.length > 0) {
             throw new ApiHttpError(404, `Booking #${missing[0]} tidak ditemukan.`);
           }
           const [linkedPayments, linkedDocs, linkedHhr] = await Promise.all([
-            tx.select({ bookingId: payments.bookingId }).from(payments).where(inArray11(payments.bookingId, bookingIds)),
-            tx.select({ bookingId: documents.bookingId }).from(documents).where(inArray11(documents.bookingId, bookingIds)),
-            tx.select({ bookingId: hhrBookings.bookingId }).from(hhrBookings).where(inArray11(hhrBookings.bookingId, bookingIds))
+            tx.select({ bookingId: payments.bookingId }).from(payments).where(inArray13(payments.bookingId, bookingIds)),
+            tx.select({ bookingId: documents.bookingId }).from(documents).where(inArray13(documents.bookingId, bookingIds)),
+            tx.select({ bookingId: hhrBookings.bookingId }).from(hhrBookings).where(inArray13(hhrBookings.bookingId, bookingIds))
           ]);
           const blockedSet = /* @__PURE__ */ new Set();
           for (const p of linkedPayments) if (p.bookingId) blockedSet.add(p.bookingId);
@@ -27675,8 +30610,8 @@ var init_api = __esm({
               actorEmail: deleteActor.email
             });
           }
-          await tx.update(journalLines).set({ bookingId: null }).where(inArray11(journalLines.bookingId, bookingIds));
-          await tx.delete(bookings).where(inArray11(bookings.id, bookingIds));
+          await tx.update(journalLines).set({ bookingId: null }).where(inArray13(journalLines.bookingId, bookingIds));
+          await tx.delete(bookings).where(inArray13(bookings.id, bookingIds));
           return bookingIds;
         });
         res.json({ ok: true, count: deletedIds.length, deletedIds });
@@ -27826,12 +30761,12 @@ var init_api = __esm({
         const { payment, transfer, adminFeePayment, adminFeeTransfer, agentChargePayment, journalEntry, feeEntry } = await db.transaction(async (tx) => {
           if (isAdminFeeOnly) {
             await tx.execute(sql17`SELECT pg_advisory_xact_lock(7304, ${remittanceId || bookingId || 1})`);
-            const [account2] = await tx.select().from(accounts).where(eq18(accounts.id, accountId));
+            const [account2] = await tx.select().from(accounts).where(eq19(accounts.id, accountId));
             if (!account2 || account2.type !== "ASSET") {
               throw new ApiHttpError(400, "Choose a cash or bank account.");
             }
             if (remittanceId) {
-              const [remit] = await tx.select().from(remittances).where(eq18(remittances.id, remittanceId));
+              const [remit] = await tx.select().from(remittances).where(eq19(remittances.id, remittanceId));
               if (!remit || remit.status !== "Active") {
                 throw new ApiHttpError(400, "Choose an active remittance company.");
               }
@@ -27840,7 +30775,7 @@ var init_api = __esm({
             let refBkRow;
             let resolvedPartyId = partyId;
             if (bookingId) {
-              const [refBk] = await tx.select().from(bookings).where(eq18(bookings.id, bookingId));
+              const [refBk] = await tx.select().from(bookings).where(eq19(bookings.id, bookingId));
               if (!refBk) {
                 throw new ApiHttpError(400, "Reference booking tidak ditemukan.");
               }
@@ -27854,12 +30789,12 @@ var init_api = __esm({
               throw new ApiHttpError(400, "Booking terkait belum memiliki Client / Agent untuk dibebankan biaya admin.");
             }
             if (resolvedPartyId) {
-              const [matchedParty] = await tx.select().from(parties).where(eq18(parties.id, resolvedPartyId));
+              const [matchedParty] = await tx.select().from(parties).where(eq19(parties.id, resolvedPartyId));
               if (!matchedParty || !isBookingAdminMode && matchedParty.kind !== "vendor") {
                 throw new ApiHttpError(400, isBookingAdminMode ? "Choose a valid party." : "Choose a valid vendor.");
               }
             } else {
-              const [fallbackVendor] = await tx.select().from(parties).where(eq18(parties.kind, "vendor")).limit(1);
+              const [fallbackVendor] = await tx.select().from(parties).where(eq19(parties.kind, "vendor")).limit(1);
               const [fallbackAny] = fallbackVendor ? [fallbackVendor] : await tx.select().from(parties).limit(1);
               if (!fallbackAny) {
                 throw new ApiHttpError(400, "Choose a valid party.");
@@ -27874,7 +30809,7 @@ var init_api = __esm({
             if (!chargeAdminFeeToAgent && hasExplicitAlloc && (!reqAdminFeeAllocAccountId || !allCoaAccounts2.some((a) => a.id === reqAdminFeeAllocAccountId))) {
               throw new ApiHttpError(400, "Akun alokasi biaya admin tidak ditemukan.");
             }
-            const matchedRemit = remittanceId ? (await tx.select().from(remittances).where(eq18(remittances.id, remittanceId)))[0] : void 0;
+            const matchedRemit = remittanceId ? (await tx.select().from(remittances).where(eq19(remittances.id, remittanceId)))[0] : void 0;
             const baseIdr2 = Math.round(amount * rate * 100) / 100;
             if (matchedRemit) {
               const minAdminIdr = computeRemittanceMinAdminFeeBaseIdr(matchedRemit);
@@ -27891,7 +30826,7 @@ var init_api = __esm({
             const resolvedDestAcc = reqDestinationAccountId ? allCoaAccounts2.find((a) => a.id === reqDestinationAccountId) : void 0;
             const resolvedAllocAcc = resolvedAdminAllocId2 ? allCoaAccounts2.find((a) => a.id === resolvedAdminAllocId2) : void 0;
             const resolvedDestName = reqDestinationAccountName || (resolvedDestAcc ? `${resolvedDestAcc.name} (${resolvedDestAcc.code})` : matchedRemit ? buildRemittanceBankDestinationLabel(matchedRemit) : isBookingAdminMode ? resolvedAllocAcc?.code === "5920" ? `Adm Remittance (${method})` : `Bank / Biaya Admin (${method})` : "Remittance Intermediary");
-            const adminNumber = `POUT-ADM-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 5).toUpperCase()}`;
+            const adminNumber = `POUT-ADM-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 5).toUpperCase()}`;
             const adminTagPrefix = isBookingAdminMode ? "BOOKING_ADMIN_FEE" : "REMITTANCE_ADMIN_FEE";
             const adminTag = `[${adminTagPrefix}${optionalBookingRef ? `|REF:${optionalBookingRef}` : ""}]`;
             const userNote = body.notes ? String(body.notes).trim() : "";
@@ -27976,9 +30911,9 @@ var init_api = __esm({
           }
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${bookingId})`);
           const [[party], [account], [booking]] = await Promise.all([
-            tx.select().from(parties).where(eq18(parties.id, partyId)),
-            tx.select().from(accounts).where(eq18(accounts.id, accountId)),
-            tx.select().from(bookings).where(eq18(bookings.id, bookingId))
+            tx.select().from(parties).where(eq19(parties.id, partyId)),
+            tx.select().from(accounts).where(eq19(accounts.id, accountId)),
+            tx.select().from(bookings).where(eq19(bookings.id, bookingId))
           ]);
           const isClientRefund = direction === "out" && party?.kind === "client";
           if (!party || (direction === "in" ? party.kind !== "client" : party.kind !== "vendor" && party.kind !== "client")) {
@@ -28000,7 +30935,7 @@ var init_api = __esm({
             throw new ApiHttpError(400, "Refund client tidak boleh menggunakan remittance atau biaya admin inline.");
           }
           if (!isClientRefund && body.allowDuplicate !== true) {
-            const bookingPayments = await tx.select().from(payments).where(eq18(payments.bookingId, bookingId));
+            const bookingPayments = await tx.select().from(payments).where(eq19(payments.bookingId, bookingId));
             const dupCheck = detectDuplicatePaymentAllocation(
               {
                 bookingId,
@@ -28021,7 +30956,7 @@ var init_api = __esm({
             }
           }
           if (remittanceAdminOption === "ADMIN_FEE_WITH_PAYOUT" && adminFeeAccountId !== accountId) {
-            const [feeAccount] = await tx.select().from(accounts).where(eq18(accounts.id, adminFeeAccountId));
+            const [feeAccount] = await tx.select().from(accounts).where(eq19(accounts.id, adminFeeAccountId));
             if (!feeAccount || feeAccount.type !== "ASSET") {
               throw new ApiHttpError(400, "Choose a valid cash or bank account for remittance admin fee.");
             }
@@ -28036,13 +30971,13 @@ var init_api = __esm({
           }
           let selectedRemitRow;
           if (remittanceId) {
-            const [remit] = await tx.select().from(remittances).where(eq18(remittances.id, remittanceId));
+            const [remit] = await tx.select().from(remittances).where(eq19(remittances.id, remittanceId));
             if (!remit || remit.status !== "Active") {
               throw new ApiHttpError(400, "Choose an active remittance company.");
             }
             selectedRemitRow = remit;
           }
-          const allBookingPayments = await tx.select().from(payments).where(eq18(payments.bookingId, bookingId));
+          const allBookingPayments = await tx.select().from(payments).where(eq19(payments.bookingId, bookingId));
           if (direction === "out" && !isClientRefund) {
             const guard = evaluateVendorPayoutGuard({
               bookingPayments: allBookingPayments,
@@ -28238,7 +31173,7 @@ var init_api = __esm({
             resolvedDeliveryNote = (String(body.deliveryNote || "").trim() || `Antar cash Riyal SAR ${requestedSarAmount.toLocaleString("en-US")} ke ${party.name} untuk pembayaran ${resolvedInvoiceReference} (Booking ${booking.reference} \xB7 ${booking.service} \xB7 Termin ${termin})`).slice(0, 2e3);
           }
           const prefix = isClientRefund ? "RFND" : direction === "in" ? "PIN" : "POUT";
-          const number = `${prefix}-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+          const number = `${prefix}-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
           const rawMainNotes = effectiveTxAdminFee > 0 && rawAdminFeeNote ? upsertAdminFeeNoteTag(body.notes ? String(body.notes) : "", rawAdminFeeNote) : body.notes ? String(body.notes) : "";
           const mainPaymentNotes = isClientRefund ? `${formatRefundReferenceTag({
             bookingRef: booking.reference,
@@ -28370,7 +31305,7 @@ var init_api = __esm({
           finalSavedPayment = mainAccounting.updatedPayment;
           if (remittanceAdminOption === "ADMIN_FEE_WITH_PAYOUT") {
             const adminBaseIdr = Math.round(adminFeeAmount * adminFeeRate * 100) / 100;
-            const adminNum = `POUT-ADM-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 5).toUpperCase()}`;
+            const adminNum = `POUT-ADM-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 5).toUpperCase()}`;
             const adminDesc = String(body.adminFeeDescription || `Biaya Admin Remittance (${booking.reference})`).trim().slice(0, 240);
             const adminNote = upsertAdminFeeNoteTag(
               `[REMITTANCE_ADMIN_FEE|REF:${booking.reference}|PARENT:${number}] Biaya admin pengiriman remittance (tidak menambah tagihan booking/invoice).`,
@@ -28457,7 +31392,7 @@ var init_api = __esm({
             if (reqAdminFeeAllocAccountId && !allCoaAccounts.some((a) => a.id === reqAdminFeeAllocAccountId)) {
               throw new ApiHttpError(400, "Akun alokasi biaya admin tidak ditemukan.");
             }
-            const adminNum = `POUT-ADM-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 5).toUpperCase()}`;
+            const adminNum = `POUT-ADM-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 5).toUpperCase()}`;
             const adminDesc = String(
               body.adminFeeDescription || `Biaya Admin Pembayaran ${booking.reference} (${number})`
             ).trim().slice(0, 240);
@@ -28545,7 +31480,7 @@ var init_api = __esm({
         }
         const result = await db.transaction(async (tx) => {
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7303, ${id})`);
-          const [payment] = await tx.select().from(payments).where(eq18(payments.id, id));
+          const [payment] = await tx.select().from(payments).where(eq19(payments.id, id));
           if (!payment) throw new ApiHttpError(404, "Payment not found.");
           if (isPaymentVoidedOrReversal(payment)) {
             throw new ApiHttpError(400, "Transaksi berstatus VOIDED atau REVERSAL tidak dapat diubah.");
@@ -28560,17 +31495,17 @@ var init_api = __esm({
             throw new ApiHttpError(400, "Pembayaran berstatus SENT_TO_VENDOR tidak dapat dikembalikan ke PENDING_DELIVERY. Gunakan Void/Reversal.");
           }
           const prevStatus = String(payment.approvalStatus || "");
-          const [booking] = payment.bookingId ? await tx.select().from(bookings).where(eq18(bookings.id, payment.bookingId)).limit(1) : [];
+          const [booking] = payment.bookingId ? await tx.select().from(bookings).where(eq19(bookings.id, payment.bookingId)).limit(1) : [];
           const transitionDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body.transitionDate || "")) ? String(body.transitionDate) : today();
           let accountingJournal = null;
           if (payment.direction === "in" && prevStatus === "APPROVED" && approvalStatus === "PENDING_APPROVAL") {
             const [activeClear] = await tx.select().from(journalEntries).where(
-              and9(
-                eq18(journalEntries.sourceType, "CLIENT_ADVANCE_CLEAR"),
-                eq18(journalEntries.sourceId, payment.id),
-                eq18(journalEntries.status, "POSTED")
+              and11(
+                eq19(journalEntries.sourceType, "CLIENT_ADVANCE_CLEAR"),
+                eq19(journalEntries.sourceId, payment.id),
+                eq19(journalEntries.status, "POSTED")
               )
-            ).orderBy(desc14(journalEntries.id)).limit(1);
+            ).orderBy(desc16(journalEntries.id)).limit(1);
             if (!activeClear) {
               throw new ApiHttpError(
                 400,
@@ -28578,7 +31513,7 @@ var init_api = __esm({
               );
             }
             if (booking) {
-              const allBkPays = await tx.select().from(payments).where(eq18(payments.bookingId, booking.id));
+              const allBkPays = await tx.select().from(payments).where(eq19(payments.bookingId, booking.id));
               const simulated = allBkPays.map((p) => p.id === payment.id ? { ...p, approvalStatus: "PENDING_APPROVAL" } : p);
               const activeOuts = simulated.filter((p) => p.direction === "out" && !isPaymentVoidedOrReversal(p));
               if (activeOuts.length > 0) {
@@ -28610,7 +31545,7 @@ var init_api = __esm({
           const [updated] = await tx.update(payments).set({
             approvalStatus,
             ...approvalStatus === "APPROVED" || approvalStatus === "SENT_TO_VENDOR" ? { approvedByUid: actor.uid, approvedAt: /* @__PURE__ */ new Date() } : { approvedByUid: null, approvedAt: null }
-          }).where(eq18(payments.id, id)).returning();
+          }).where(eq19(payments.id, id)).returning();
           if (payment.direction === "in" && prevStatus === "PENDING_APPROVAL" && approvalStatus === "APPROVED") {
             const resClear = await reclassifyClientAdvanceToArAccounting(tx, {
               payment: updated,
@@ -28630,7 +31565,7 @@ var init_api = __esm({
             });
             accountingJournal = resClear.clearingJournal;
             if (approvalStatus === "SENT_TO_VENDOR") {
-              await tx.update(remittanceTransfers).set({ status: "SUCCESS", workflowStage: "DELIVERED_TO_VENDOR", confirmedDate: transitionDate }).where(and9(eq18(remittanceTransfers.paymentId, payment.id), eq18(remittanceTransfers.status, "PENDING")));
+              await tx.update(remittanceTransfers).set({ status: "SUCCESS", workflowStage: "DELIVERED_TO_VENDOR", confirmedDate: transitionDate }).where(and11(eq19(remittanceTransfers.paymentId, payment.id), eq19(remittanceTransfers.status, "PENDING")));
             }
           } else if (payment.direction === "out" && prevStatus === "PENDING_APPROVAL" && (approvalStatus === "APPROVED" || approvalStatus === "SENT_TO_VENDOR")) {
             const resClear = await postVendorAdvanceToApClearingAccounting(tx, {
@@ -28692,7 +31627,7 @@ var init_api = __esm({
         const reqEvidenceRef = String(body.evidenceRef || "").trim().slice(0, 180);
         const updatedPayment = await db.transaction(async (tx) => {
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7303, ${id})`);
-          const [payment] = await tx.select().from(payments).where(eq18(payments.id, id));
+          const [payment] = await tx.select().from(payments).where(eq19(payments.id, id));
           if (!payment) throw new ApiHttpError(404, "Pembayaran tidak ditemukan.");
           if (isPaymentVoidedOrReversal(payment)) {
             throw new ApiHttpError(409, "Transaksi VOIDED atau REVERSAL tidak dapat diubah biaya adminnya.");
@@ -28703,7 +31638,7 @@ var init_api = __esm({
           if (isRemittanceAdminFeePayment(payment)) {
             throw new ApiHttpError(400, "Slip biaya admin mandiri sudah mencatat biaya admin sebagai nominal pokoknya.");
           }
-          const [existingTransfer] = await tx.select().from(remittanceTransfers).where(eq18(remittanceTransfers.paymentId, payment.id));
+          const [existingTransfer] = await tx.select().from(remittanceTransfers).where(eq19(remittanceTransfers.paymentId, payment.id));
           const allCoa = await tx.select().from(accounts);
           const defaultAdminCoa = resolveDefaultAdminAllocationAccount(allCoa, {
             isRemittance: Boolean(existingTransfer),
@@ -28717,7 +31652,7 @@ var init_api = __esm({
           const nextModel = nextBearer === "VENDOR" ? String(body.vendorSettlementModel || payment.vendorSettlementModel || "").toUpperCase() === "GROSS_WIRE" ? "GROSS_WIRE" : "WITHHELD_NET_WIRE" : null;
           const resolvedAllocId = feeVal > 0 ? reqAllocId || payment.adminFeeAllocationAccountId || defaultAdminCoa?.id || null : null;
           if (existingTransfer && feeVal > 0) {
-            const [remit] = await tx.select().from(remittances).where(eq18(remittances.id, existingTransfer.remittanceId));
+            const [remit] = await tx.select().from(remittances).where(eq19(remittances.id, existingTransfer.remittanceId));
             if (remit) {
               const minAdminIdr = computeRemittanceMinAdminFeeBaseIdr(remit);
               if (minAdminIdr > 0 && feeBaseIdr + 0.01 < minAdminIdr) {
@@ -28739,7 +31674,7 @@ var init_api = __esm({
             feeVal <= 0 ? "Biaya admin dihapus dari Pay Out" : "Pembaruan nominal biaya admin Pay Out"
           );
           if (payment.journalEntryId) {
-            const [origJrn] = await tx.select().from(journalEntries).where(eq18(journalEntries.id, payment.journalEntryId)).limit(1);
+            const [origJrn] = await tx.select().from(journalEntries).where(eq19(journalEntries.id, payment.journalEntryId)).limit(1);
             if (origJrn && origJrn.status !== "REVERSED") {
               const patchActor = getVerifiedActor(req);
               await reverseJournalEntryById(tx, {
@@ -28751,7 +31686,7 @@ var init_api = __esm({
               });
             }
           }
-          await tx.update(feeLedger).set({ status: "REVERSED" }).where(and9(eq18(feeLedger.sourcePaymentId, payment.id), eq18(feeLedger.status, "POSTED")));
+          await tx.update(feeLedger).set({ status: "REVERSED" }).where(and11(eq19(feeLedger.sourcePaymentId, payment.id), eq19(feeLedger.status, "POSTED")));
           const grossAmt = Number(payment.grossAmount ?? payment.amount);
           const netAmt = nextBearer === "VENDOR" ? Math.max(0, Math.round((grossAmt - feeVal) * 100) / 100) : grossAmt;
           const effPayoutRate = String(payment.currency || "IDR").toUpperCase() === "IDR" ? 1 : Number(payment.actualRate || 1);
@@ -28769,10 +31704,10 @@ var init_api = __esm({
             feeBearer: nextBearer,
             vendorSettlementModel: nextModel,
             notes: cleanedNotes || null
-          }).where(eq18(payments.id, payment.id)).returning();
+          }).where(eq19(payments.id, payment.id)).returning();
           let finalSavedPayment = saved;
-          const [bankAcc] = await tx.select().from(accounts).where(eq18(accounts.id, payment.accountId)).limit(1);
-          const [bkRow] = payment.bookingId ? await tx.select().from(bookings).where(eq18(bookings.id, payment.bookingId)).limit(1) : [];
+          const [bankAcc] = await tx.select().from(accounts).where(eq19(accounts.id, payment.accountId)).limit(1);
+          const [bkRow] = payment.bookingId ? await tx.select().from(bookings).where(eq19(bookings.id, payment.bookingId)).limit(1) : [];
           if (bankAcc && bkRow) {
             const feeAllocAcc = allCoa.find((a) => a.id === resolvedAllocId);
             const reposted = await postVendorPayoutAccounting(tx, {
@@ -28789,7 +31724,7 @@ var init_api = __esm({
                 allocationAccountId: resolvedAllocId,
                 allocationAccountCode: feeAllocAcc?.code ?? null,
                 evidenceRef: reqEvidenceRef || feeNote || payment.attachmentName || payment.number,
-                idempotencyKey: `FEE-PATCH-${payment.id}-${randomUUID2().slice(0, 8)}`,
+                idempotencyKey: `FEE-PATCH-${payment.id}-${randomUUID3().slice(0, 8)}`,
                 notes: feeNote || `Updated ${nextBearer} admin fee on ${payment.number}`
               } : null,
               vendorSettlementModel: nextModel,
@@ -28800,7 +31735,7 @@ var init_api = __esm({
           } else if (feeVal > 0 && nextBearer !== "NONE") {
             const feeAcc = allCoa.find((a) => a.id === resolvedAllocId);
             await tx.insert(feeLedger).values({
-              feeNumber: `FEE-${payment.transactionDate.slice(0, 7).replace("-", "")}-${randomUUID2().slice(0, 6).toUpperCase()}`,
+              feeNumber: `FEE-${payment.transactionDate.slice(0, 7).replace("-", "")}-${randomUUID3().slice(0, 6).toUpperCase()}`,
               sourcePaymentId: payment.id,
               remittanceId: existingTransfer?.remittanceId ?? null,
               bookingId: payment.bookingId,
@@ -28814,12 +31749,12 @@ var init_api = __esm({
               evidenceRef: reqEvidenceRef || feeNote || payment.attachmentName || payment.number,
               journalEntryId: finalSavedPayment.journalEntryId ?? null,
               status: "POSTED",
-              idempotencyKey: `FEE-PATCH-${payment.id}-${randomUUID2().slice(0, 8)}`,
+              idempotencyKey: `FEE-PATCH-${payment.id}-${randomUUID3().slice(0, 8)}`,
               notes: feeNote || `Updated ${nextBearer} admin fee on ${payment.number}`
             });
           }
           if (existingTransfer) {
-            await tx.update(remittanceTransfers).set({ adminFeeBaseIdr: feeBaseIdr.toFixed(2) }).where(eq18(remittanceTransfers.id, existingTransfer.id));
+            await tx.update(remittanceTransfers).set({ adminFeeBaseIdr: feeBaseIdr.toFixed(2) }).where(eq19(remittanceTransfers.id, existingTransfer.id));
           }
           return finalSavedPayment;
         });
@@ -28846,7 +31781,7 @@ var init_api = __esm({
         const correctionDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate) ? requestedDate : today();
         const result = await db.transaction(async (tx) => {
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7303, ${id})`);
-          const [payment] = await tx.select().from(payments).where(eq18(payments.id, id));
+          const [payment] = await tx.select().from(payments).where(eq19(payments.id, id));
           if (!payment) throw new ApiHttpError(404, "Pembayaran tidak ditemukan.");
           if (payment.bookingId) {
             await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${payment.bookingId})`);
@@ -28854,11 +31789,11 @@ var init_api = __esm({
           if (isPaymentVoidedOrReversal(payment)) {
             throw new ApiHttpError(409, "Pembayaran ini sudah berstatus VOIDED atau REVERSAL.");
           }
-          const [existingTransfer] = await tx.select().from(remittanceTransfers).where(eq18(remittanceTransfers.paymentId, payment.id));
+          const [existingTransfer] = await tx.select().from(remittanceTransfers).where(eq19(remittanceTransfers.paymentId, payment.id));
           if (payment.bookingId && payment.direction === "in") {
             const [[booking], bookingPays] = await Promise.all([
-              tx.select().from(bookings).where(eq18(bookings.id, payment.bookingId)),
-              tx.select().from(payments).where(eq18(payments.bookingId, payment.bookingId))
+              tx.select().from(bookings).where(eq19(bookings.id, payment.bookingId)),
+              tx.select().from(payments).where(eq19(payments.bookingId, payment.bookingId))
             ]);
             if (booking) {
               const remainingBookingPays = bookingPays.filter((p) => p.id !== payment.id);
@@ -28883,7 +31818,7 @@ var init_api = __esm({
               }
             }
           }
-          const revNumber = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+          const revNumber = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
           const absAmount = Math.abs(n(payment.amount));
           const absBase = Math.abs(n(payment.baseAmount));
           const absOrig = payment.originAmount !== null ? Math.abs(n(payment.originAmount)) : null;
@@ -28931,14 +31866,14 @@ var init_api = __esm({
           const [voidedPayment] = await tx.update(payments).set({
             approvalStatus: "VOIDED",
             notes: updatedOriginalNotes
-          }).where(eq18(payments.id, payment.id)).returning();
+          }).where(eq19(payments.id, payment.id)).returning();
           if (existingTransfer && (existingTransfer.status === "PENDING" || existingTransfer.status === "SUCCESS")) {
             await tx.update(remittanceTransfers).set({
               status: "FAILED",
               workflowStage: "CANCELLED",
               confirmedDate: null,
               notes: `${existingTransfer.notes ? `${existingTransfer.notes} \xB7 ` : ""}[VOIDED via ${revNumber}] ${reason}`.slice(0, 4e3)
-            }).where(eq18(remittanceTransfers.id, existingTransfer.id));
+            }).where(eq19(remittanceTransfers.id, existingTransfer.id));
           }
           if (payment.bookingId) {
             await syncBookingAverageExchangeRates(tx, payment.bookingId);
@@ -28983,7 +31918,7 @@ var init_api = __esm({
         const requestedTermin = parsePositiveInt(body.termin);
         const result = await db.transaction(async (tx) => {
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7303, ${id})`);
-          const [payment] = await tx.select().from(payments).where(eq18(payments.id, id));
+          const [payment] = await tx.select().from(payments).where(eq19(payments.id, id));
           if (!payment) throw new ApiHttpError(404, "Pembayaran tidak ditemukan.");
           if (isPaymentVoidedOrReversal(payment)) {
             throw new ApiHttpError(409, "Pembayaran berstatus VOIDED atau REVERSAL tidak dapat dipindahkan.");
@@ -29001,12 +31936,12 @@ var init_api = __esm({
           for (const bLockId of lockIds) {
             await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${bLockId})`);
           }
-          const [targetBooking] = await tx.select().from(bookings).where(eq18(bookings.id, targetBookingId));
+          const [targetBooking] = await tx.select().from(bookings).where(eq19(bookings.id, targetBookingId));
           if (!targetBooking) throw new ApiHttpError(404, "Booking tujuan tidak ditemukan.");
           if (isBookingCancelled(targetBooking)) {
             throw new ApiHttpError(400, "Booking tujuan berstatus Cancelled.");
           }
-          const oldBooking = payment.bookingId ? (await tx.select().from(bookings).where(eq18(bookings.id, payment.bookingId)))[0] : void 0;
+          const oldBooking = payment.bookingId ? (await tx.select().from(bookings).where(eq19(bookings.id, payment.bookingId)))[0] : void 0;
           const dir = payment.direction === "out" ? "out" : "in";
           const targetPartyId = dir === "in" ? targetBooking.clientId : targetBooking.vendorId;
           if (!targetPartyId) {
@@ -29016,7 +31951,7 @@ var init_api = __esm({
             );
           }
           if (oldBooking && dir === "in") {
-            const oldPays = await tx.select().from(payments).where(eq18(payments.bookingId, oldBooking.id));
+            const oldPays = await tx.select().from(payments).where(eq19(payments.bookingId, oldBooking.id));
             const remainingOld = oldPays.filter((p) => p.id !== payment.id);
             const activeOuts = remainingOld.filter((p) => p.direction === "out" && !isPaymentVoidedOrReversal(p));
             if (activeOuts.length > 0) {
@@ -29036,7 +31971,7 @@ var init_api = __esm({
               }
             }
           }
-          const targetPays = await tx.select().from(payments).where(eq18(payments.bookingId, targetBooking.id));
+          const targetPays = await tx.select().from(payments).where(eq19(payments.bookingId, targetBooking.id));
           const absAmount = Math.abs(n(payment.amount));
           const payRate = Math.abs(n(payment.actualRate)) || 1;
           const absBase = Math.abs(n(payment.baseAmount));
@@ -29088,7 +32023,7 @@ var init_api = __esm({
           if (activeTargetPays.some((p) => p.termin === termin)) {
             throw new ApiHttpError(400, `Termin ${termin} sudah ada pada booking tujuan ${targetBooking.reference}.`);
           }
-          const revNumber = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+          const revNumber = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
           const absOrigOld = payment.originAmount !== null ? Math.abs(n(payment.originAmount)) : null;
           const absAdminFee = Math.abs(n(payment.adminFee));
           const absAdminFeeBase = Math.abs(n(payment.adminFeeBaseAmount));
@@ -29124,7 +32059,7 @@ var init_api = __esm({
             attachmentData: null
           }).returning();
           const prefix = dir === "in" ? "PIN" : "POUT";
-          const newNumber = `${prefix}-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+          const newNumber = `${prefix}-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
           const [reallocatedPayment] = await tx.insert(payments).values({
             number: newNumber,
             direction: payment.direction,
@@ -29162,10 +32097,10 @@ var init_api = __esm({
               payment.notes || "",
               `[VOIDED_BY:#${reversalPayment.id}|${revNumber}|${correctionDate}] [REALLOCATED_TO:#${targetBooking.id}|${targetBooking.reference}|${newNumber}] Alasan: ${reason}`
             ].filter(Boolean).join("\n").slice(0, 4e3)
-          }).where(eq18(payments.id, payment.id));
-          const [existingTransfer] = await tx.select().from(remittanceTransfers).where(eq18(remittanceTransfers.paymentId, payment.id));
+          }).where(eq19(payments.id, payment.id));
+          const [existingTransfer] = await tx.select().from(remittanceTransfers).where(eq19(remittanceTransfers.paymentId, payment.id));
           if (existingTransfer) {
-            const [newTargetParty] = targetPartyId ? await tx.select().from(parties).where(eq18(parties.id, targetPartyId)) : [];
+            const [newTargetParty] = targetPartyId ? await tx.select().from(parties).where(eq19(parties.id, targetPartyId)) : [];
             await tx.update(remittanceTransfers).set({
               paymentId: reallocatedPayment.id,
               vendorId: targetPartyId || existingTransfer.vendorId,
@@ -29173,14 +32108,14 @@ var init_api = __esm({
               vendorBillingAddress: newTargetParty ? buildVendorBillingSummary(newTargetParty) || existingTransfer.vendorBillingAddress : existingTransfer.vendorBillingAddress,
               invoiceReference: `INV-${targetBooking.reference}`.slice(0, 120),
               notes: `${existingTransfer.notes ? `${existingTransfer.notes} \xB7 ` : ""}[Reallocated ${payment.number} \u2192 ${newNumber} (${targetBooking.reference})]`.slice(0, 4e3)
-            }).where(eq18(remittanceTransfers.id, existingTransfer.id));
+            }).where(eq19(remittanceTransfers.id, existingTransfer.id));
           }
           if (payment.bookingId) {
             await syncBookingAverageExchangeRates(tx, payment.bookingId);
           }
           await syncBookingAverageExchangeRates(tx, targetBooking.id);
           const reallocActor = getVerifiedActor(req);
-          const priorPostedFees = await tx.select().from(feeLedger).where(and9(eq18(feeLedger.sourcePaymentId, payment.id), eq18(feeLedger.status, "POSTED")));
+          const priorPostedFees = await tx.select().from(feeLedger).where(and11(eq19(feeLedger.sourcePaymentId, payment.id), eq19(feeLedger.status, "POSTED")));
           const primaryFee = priorPostedFees[0] ?? null;
           const accountingReversal = await reversePaymentAccounting(tx, {
             originalPayment: payment,
@@ -29193,8 +32128,8 @@ var init_api = __esm({
           let finalReallocatedPayment = reallocatedPayment;
           let accountingRepost = null;
           if (payment.journalEntryId) {
-            const [payBankAcc] = await tx.select().from(accounts).where(eq18(accounts.id, reallocatedPayment.accountId)).limit(1);
-            const [freshTargetBooking] = await tx.select().from(bookings).where(eq18(bookings.id, targetBooking.id)).limit(1);
+            const [payBankAcc] = await tx.select().from(accounts).where(eq19(accounts.id, reallocatedPayment.accountId)).limit(1);
+            const [freshTargetBooking] = await tx.select().from(bookings).where(eq19(bookings.id, targetBooking.id)).limit(1);
             if (payBankAcc && freshTargetBooking) {
               if (dir === "in") {
                 accountingRepost = await postClientPayInAccounting(tx, {
@@ -29278,13 +32213,13 @@ var init_api = __esm({
         const correctionDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate) ? requestedDate : today();
         const result = await db.transaction(async (tx) => {
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${id})`);
-          const [oldBooking] = await tx.select().from(bookings).where(eq18(bookings.id, id));
+          const [oldBooking] = await tx.select().from(bookings).where(eq19(bookings.id, id));
           if (!oldBooking) throw new ApiHttpError(404, "Booking tidak ditemukan.");
           if (isBookingCancelled(oldBooking)) {
             throw new ApiHttpError(409, "Booking ini sudah berstatus Cancelled.");
           }
           const oldDetails = parseServiceDetails(oldBooking.serviceDetails);
-          const oldPayments = await tx.select().from(payments).where(eq18(payments.bookingId, oldBooking.id));
+          const oldPayments = await tx.select().from(payments).where(eq19(payments.bookingId, oldBooking.id));
           const activePayments = oldPayments.filter((p) => !isPaymentVoidedOrReversal(p));
           if (mode === "cancel") {
             const reversePayments = body.reversePayments !== false;
@@ -29295,8 +32230,8 @@ var init_api = __esm({
                 ...activePayments.filter((p) => p.direction !== "out")
               ];
               for (const p of ordered) {
-                const [existingTransfer] = await tx.select().from(remittanceTransfers).where(eq18(remittanceTransfers.paymentId, p.id));
-                const revNumber = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+                const [existingTransfer] = await tx.select().from(remittanceTransfers).where(eq19(remittanceTransfers.paymentId, p.id));
+                const revNumber = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
                 const absAmount = Math.abs(n(p.amount));
                 const absBase = Math.abs(n(p.baseAmount));
                 const absOrig = p.originAmount !== null ? Math.abs(n(p.originAmount)) : null;
@@ -29336,14 +32271,14 @@ var init_api = __esm({
                 await tx.update(payments).set({
                   approvalStatus: "VOIDED",
                   notes: [p.notes || "", `[VOIDED_BY:#${rev.id}|${revNumber}|${correctionDate}] Batal Booking: ${reason}`].filter(Boolean).join("\n").slice(0, 4e3)
-                }).where(eq18(payments.id, p.id));
+                }).where(eq19(payments.id, p.id));
                 if (existingTransfer && (existingTransfer.status === "PENDING" || existingTransfer.status === "SUCCESS")) {
                   await tx.update(remittanceTransfers).set({
                     status: "FAILED",
                     workflowStage: "CANCELLED",
                     confirmedDate: null,
                     notes: `${existingTransfer.notes ? `${existingTransfer.notes} \xB7 ` : ""}[VOIDED via ${revNumber}] ${reason}`.slice(0, 4e3)
-                  }).where(eq18(remittanceTransfers.id, existingTransfer.id));
+                  }).where(eq19(remittanceTransfers.id, existingTransfer.id));
                 }
                 await reversePaymentAccounting(tx, {
                   originalPayment: p,
@@ -29370,7 +32305,7 @@ var init_api = __esm({
             const [cancelledBooking2] = await tx.update(bookings).set({
               status: "Cancelled",
               serviceDetails: JSON.stringify(nextDetails)
-            }).where(eq18(bookings.id, oldBooking.id)).returning();
+            }).where(eq19(bookings.id, oldBooking.id)).returning();
             await reverseBookingRecognitionAccounting(tx, {
               booking: oldBooking,
               correctionDate,
@@ -29395,14 +32330,14 @@ var init_api = __esm({
             throw new ApiHttpError(400, "Client dan Vendor pada booking pengganti wajib dipilih.");
           }
           const [[clientRow], [vendorRow]] = await Promise.all([
-            tx.select().from(parties).where(eq18(parties.id, nextClientId)),
-            tx.select().from(parties).where(eq18(parties.id, nextVendorId))
+            tx.select().from(parties).where(eq19(parties.id, nextClientId)),
+            tx.select().from(parties).where(eq19(parties.id, nextVendorId))
           ]);
           if (!clientRow || clientRow.kind !== "client" || !vendorRow || vendorRow.kind !== "vendor") {
             throw new ApiHttpError(400, "Client atau Vendor pengganti tidak valid.");
           }
           const rawRef = String(rep.reference || "").trim().toUpperCase().slice(0, 40);
-          const newRef = rawRef && rawRef !== oldBooking.reference ? rawRef : `${oldBooking.reference}-R${randomUUID2().slice(0, 3).toUpperCase()}`.slice(0, 40);
+          const newRef = rawRef && rawRef !== oldBooking.reference ? rawRef : `${oldBooking.reference}-R${randomUUID3().slice(0, 3).toUpperCase()}`.slice(0, 40);
           const mergedRepDetails = {
             ...oldDetails,
             ...typeof rep.serviceDetails === "object" && rep.serviceDetails !== null ? rep.serviceDetails : {},
@@ -29435,7 +32370,7 @@ var init_api = __esm({
             actorUid: correctionActor.uid,
             actorEmail: correctionActor.email
           });
-          const [replacementBooking] = await tx.select().from(bookings).where(eq18(bookings.id, replacementBookingInserted.id));
+          const [replacementBooking] = await tx.select().from(bookings).where(eq19(bookings.id, replacementBookingInserted.id));
           const reallocatePayments = body.reallocatePayments !== false;
           let reallocatedCount = 0;
           if (reallocatePayments && activePayments.length > 0) {
@@ -29498,7 +32433,7 @@ var init_api = __esm({
               }
               const storedOriginAmount = p.currency.toUpperCase() === targetExpectedCurrency ? conversion.convertedAmount : Math.min(conversion.convertedAmount, Math.max(0, Math.round((targetBill - progress.paidOriginal) * 100) / 100));
               const termin = targetSideExisting.reduce((m, x) => Math.max(m, x.termin || 0), 0) + 1;
-              const revNumber = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+              const revNumber = `REV-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
               const absOrigOld = p.originAmount !== null ? Math.abs(n(p.originAmount)) : null;
               const [rev] = await tx.insert(payments).values({
                 number: revNumber,
@@ -29523,7 +32458,7 @@ var init_api = __esm({
                 attachmentData: null
               }).returning();
               const prefix = dir === "in" ? "PIN" : "POUT";
-              const newPayNum = `${prefix}-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+              const newPayNum = `${prefix}-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
               const [newPay] = await tx.insert(payments).values({
                 number: newPayNum,
                 direction: p.direction,
@@ -29552,14 +32487,14 @@ var init_api = __esm({
                   p.notes || "",
                   `[VOIDED_BY:#${rev.id}|${revNumber}|${correctionDate}] [REALLOCATED_TO:#${replacementBooking.id}|${replacementBooking.reference}|${newPayNum}]`
                 ].filter(Boolean).join("\n").slice(0, 4e3)
-              }).where(eq18(payments.id, p.id));
-              const [leg] = await tx.select().from(remittanceTransfers).where(eq18(remittanceTransfers.paymentId, p.id));
+              }).where(eq19(payments.id, p.id));
+              const [leg] = await tx.select().from(remittanceTransfers).where(eq19(remittanceTransfers.paymentId, p.id));
               if (leg) {
                 await tx.update(remittanceTransfers).set({
                   paymentId: newPay.id,
                   invoiceReference: `INV-${replacementBooking.reference}`.slice(0, 120),
                   notes: `${leg.notes ? `${leg.notes} \xB7 ` : ""}[Moved ${p.number} \u2192 ${newPayNum} (${replacementBooking.reference})]`.slice(0, 4e3)
-                }).where(eq18(remittanceTransfers.id, leg.id));
+                }).where(eq19(remittanceTransfers.id, leg.id));
               }
               await reversePaymentAccounting(tx, {
                 originalPayment: p,
@@ -29569,7 +32504,7 @@ var init_api = __esm({
                 actorUid: correctionActor.uid,
                 actorEmail: correctionActor.email
               });
-              const [payBankAcc] = await tx.select().from(accounts).where(eq18(accounts.id, newPay.accountId)).limit(1);
+              const [payBankAcc] = await tx.select().from(accounts).where(eq19(accounts.id, newPay.accountId)).limit(1);
               let finalNewPay = newPay;
               if (payBankAcc) {
                 if (dir === "in") {
@@ -29607,7 +32542,7 @@ var init_api = __esm({
               replacedByBookingRef: replacementBooking.reference,
               cancelledAt: correctionDate
             })
-          }).where(eq18(bookings.id, oldBooking.id)).returning();
+          }).where(eq19(bookings.id, oldBooking.id)).returning();
           await reverseBookingRecognitionAccounting(tx, {
             booking: oldBooking,
             correctionDate,
@@ -29672,7 +32607,7 @@ var init_api = __esm({
         if (!id || !values.name || !values.code || !["client", "vendor"].includes(values.kind)) {
           return res.status(400).json({ error: "Valid ID, company name, code, and type are required." });
         }
-        const [item] = await db.update(parties).set(values).where(eq18(parties.id, id)).returning();
+        const [item] = await db.update(parties).set(values).where(eq19(parties.id, id)).returning();
         if (!item) return res.status(404).json({ error: "Record not found." });
         res.json({ party: item });
       } catch (error) {
@@ -29725,7 +32660,7 @@ var init_api = __esm({
         }
         const nextCode = String(b.code).trim().slice(0, 20);
         const item = await db.transaction(async (tx) => {
-          const [existing] = await tx.select().from(accounts).where(eq18(accounts.id, id)).limit(1);
+          const [existing] = await tx.select().from(accounts).where(eq19(accounts.id, id)).limit(1);
           if (!existing) return null;
           if (existing.code === "3100" && nextCode !== "3100") {
             throw new ApiHttpError(400, "System control account 3100 code cannot be changed.");
@@ -29739,7 +32674,7 @@ var init_api = __esm({
             idrOpeningBalance: openingBalance.toFixed(2),
             ...hasNativeInput ? { nativeOpeningBalance: parsedNative.toFixed(4) } : b.currency === "IDR" ? { nativeOpeningBalance: openingBalance.toFixed(4) } : {}
           };
-          const [updated] = await tx.update(accounts).set(values).where(eq18(accounts.id, id)).returning();
+          const [updated] = await tx.update(accounts).set(values).where(eq19(accounts.id, id)).returning();
           if (updated && values.code !== "3100") {
             await syncOpeningBalanceEquityAccount(tx);
           }
@@ -29775,7 +32710,7 @@ var init_api = __esm({
         if (!id || !values.name || !values.code) {
           return res.status(400).json({ error: "Valid ID, company name, and code are required." });
         }
-        const [item] = await db.update(remittances).set(values).where(eq18(remittances.id, id)).returning();
+        const [item] = await db.update(remittances).set(values).where(eq19(remittances.id, id)).returning();
         if (!item) return res.status(404).json({ error: "Record not found." });
         res.json({ remittance: item });
       } catch (error) {
@@ -29797,9 +32732,9 @@ var init_api = __esm({
         const leg = await db.transaction(async (tx) => {
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7303, ${paymentId})`);
           const [[payment], [remit], [existing]] = await Promise.all([
-            tx.select().from(payments).where(eq18(payments.id, paymentId)),
-            tx.select().from(remittances).where(eq18(remittances.id, remittanceId)),
-            tx.select().from(remittanceTransfers).where(eq18(remittanceTransfers.paymentId, paymentId))
+            tx.select().from(payments).where(eq19(payments.id, paymentId)),
+            tx.select().from(remittances).where(eq19(remittances.id, remittanceId)),
+            tx.select().from(remittanceTransfers).where(eq19(remittanceTransfers.paymentId, paymentId))
           ]);
           if (!payment || payment.direction !== "out") {
             throw new ApiHttpError(400, "Only Pay Out transactions can have a delivery leg.");
@@ -29811,8 +32746,8 @@ var init_api = __esm({
             throw new ApiHttpError(400, "This payment already has a delivery leg.");
           }
           const [[party], [linkedBooking]] = await Promise.all([
-            tx.select().from(parties).where(eq18(parties.id, payment.partyId)),
-            payment.bookingId ? tx.select().from(bookings).where(eq18(bookings.id, payment.bookingId)) : Promise.resolve([])
+            tx.select().from(parties).where(eq19(parties.id, payment.partyId)),
+            payment.bookingId ? tx.select().from(bookings).where(eq19(bookings.id, payment.bookingId)) : Promise.resolve([])
           ]);
           const requestedSar = Number(b.requestedSarAmount) > 0 ? Number(b.requestedSarAmount) : payment.currency === "SAR" ? Math.abs(n(payment.amount)) : Math.abs(n(payment.originAmount));
           const [created] = await tx.insert(remittanceTransfers).values({
@@ -29834,7 +32769,7 @@ var init_api = __esm({
             notes: b.notes ? String(b.notes).slice(0, 4e3) : null
           }).returning();
           if (status === "SUCCESS" && !isRemittanceAdminFeePayment(payment)) {
-            await tx.update(payments).set({ approvalStatus: "SENT_TO_VENDOR" }).where(eq18(payments.id, paymentId));
+            await tx.update(payments).set({ approvalStatus: "SENT_TO_VENDOR" }).where(eq19(payments.id, paymentId));
             if (payment.bookingId) {
               const transferActor = getVerifiedActor(req);
               await postRemittanceClearingDeliveryAccounting(tx, {
@@ -29873,7 +32808,7 @@ var init_api = __esm({
         const confirmedDateInput = /^\d{4}-\d{2}-\d{2}$/.test(String(b.confirmedDate || "")) ? String(b.confirmedDate) : today();
         const recipientNameInput = b.recipientName ? String(b.recipientName).trim().slice(0, 140) : "";
         const updated = await db.transaction(async (tx) => {
-          const [leg] = await tx.select().from(remittanceTransfers).where(eq18(remittanceTransfers.id, id));
+          const [leg] = await tx.select().from(remittanceTransfers).where(eq19(remittanceTransfers.id, id));
           if (!leg) throw new ApiHttpError(404, "Delivery leg not found.");
           await tx.execute(sql17`SELECT pg_advisory_xact_lock(7303, ${leg.paymentId})`);
           if (leg.status === "SUCCESS") {
@@ -29882,7 +32817,7 @@ var init_api = __esm({
           if (leg.status === "PENDING" && status === "PENDING") {
             return leg;
           }
-          const [linkedPayment] = await tx.select().from(payments).where(eq18(payments.id, leg.paymentId));
+          const [linkedPayment] = await tx.select().from(payments).where(eq19(payments.id, leg.paymentId));
           if (linkedPayment?.bookingId) {
             await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${linkedPayment.bookingId})`);
           }
@@ -29897,7 +32832,7 @@ var init_api = __esm({
             deliveryNote: b.deliveryNote !== void 0 ? b.deliveryNote ? String(b.deliveryNote).trim().slice(0, 2e3) : null : leg.deliveryNote,
             vendorBillingAddress: b.vendorBillingAddress !== void 0 ? b.vendorBillingAddress ? String(b.vendorBillingAddress).trim().slice(0, 1e3) : null : leg.vendorBillingAddress,
             notes: nextNotes
-          }).where(eq18(remittanceTransfers.id, id)).returning();
+          }).where(eq19(remittanceTransfers.id, id)).returning();
           if (status === "SUCCESS" && linkedPayment) {
             const isAdminOnlyRow = isRemittanceAdminFeePayment(linkedPayment);
             if (!isAdminOnlyRow) {
@@ -29906,11 +32841,11 @@ var init_api = __esm({
               await tx.update(payments).set({
                 approvalStatus: "SENT_TO_VENDOR",
                 notes: mergedPayNotes
-              }).where(eq18(payments.id, leg.paymentId));
+              }).where(eq19(payments.id, leg.paymentId));
               const companionAdminPays = await tx.select().from(payments).where(
-                and9(
-                  eq18(payments.direction, "out"),
-                  eq18(payments.partyId, linkedPayment.partyId),
+                and11(
+                  eq19(payments.direction, "out"),
+                  eq19(payments.partyId, linkedPayment.partyId),
                   sql17`${payments.notes} LIKE ${`%PARENT:${linkedPayment.number}%`}`
                 )
               );
@@ -29920,14 +32855,14 @@ var init_api = __esm({
                   workflowStage: "DELIVERED_TO_VENDOR",
                   confirmedDate: confirmedDateInput
                 }).where(
-                  and9(
-                    eq18(remittanceTransfers.paymentId, admPay.id),
-                    eq18(remittanceTransfers.status, "PENDING")
+                  and11(
+                    eq19(remittanceTransfers.paymentId, admPay.id),
+                    eq19(remittanceTransfers.status, "PENDING")
                   )
                 );
               }
               if (linkedPayment.bookingId) {
-                const [linkedBk] = await tx.select().from(bookings).where(eq18(bookings.id, linkedPayment.bookingId)).limit(1);
+                const [linkedBk] = await tx.select().from(bookings).where(eq19(bookings.id, linkedPayment.bookingId)).limit(1);
                 const transferActor = getVerifiedActor(req);
                 await postRemittanceClearingDeliveryAccounting(tx, {
                   payment: linkedPayment,
@@ -30079,7 +33014,37 @@ var init_api = __esm({
           }
           patch.hotelMaster = cleanedHotels;
         }
-        res.json({ settings: await saveSettings(patch, { assetMode: "url" }) });
+        const savedSettings = await saveSettings(patch, { assetMode: "url" });
+        const actor = getVerifiedActor(req);
+        const modifiedKeys = Object.keys(patch);
+        if (modifiedKeys.length > 0) {
+          try {
+            await db.insert(accountingAuditLogs).values({
+              entityType: "SYSTEM_SETTINGS",
+              entityId: null,
+              action: "LEGACY_SETTINGS_UPDATED",
+              actorUid: actor.uid,
+              actorEmail: actor.email,
+              beforeJson: null,
+              afterJson: JSON.stringify({ modifiedKeys }),
+              reason: `Updated settings: ${modifiedKeys.join(", ")}`
+            });
+          } catch {
+          }
+          logSecurityEvent({
+            level: "info",
+            event: "company_settings_updated",
+            requestId: extractRequestId(req.headers),
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            actorRole: actor.role,
+            method: req.method,
+            path: req.originalUrl || req.path,
+            statusCode: 200,
+            detail: { modifiedKeys: modifiedKeys.join(",") }
+          });
+        }
+        res.json({ settings: savedSettings });
       } catch (error) {
         console.error(error);
         res.status(500).json({ error: "Unable to save settings." });
@@ -30116,6 +33081,68 @@ var init_api = __esm({
           detail: { err: sanitizeErrorMessage(error) }
         });
         res.status(500).json({ error: "Gagal membuat file backup database." });
+      }
+    });
+    apiRouter.get("/settings/backup/verify", requireRole("admin"), async (req, res) => {
+      try {
+        const actor = getVerifiedActor(req);
+        const backup = await getCompanyFullBackup();
+        const report = verifyBackupPayloadIntegrity(backup);
+        const totalRows = Object.values(report.tableCounts).reduce(
+          (sum, count2) => sum + Number(count2 || 0),
+          0
+        );
+        logSecurityEvent({
+          event: "company_backup_verified",
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          method: req.method,
+          path: req.originalUrl || req.path,
+          statusCode: 200,
+          detail: {
+            backupVersion: backup.backupVersion,
+            tableCount: backup.tableCount,
+            totalRows,
+            ok: report.ok,
+            checksumValid: report.checksumValid,
+            missingTablesCount: report.missingTables.length,
+            unbalancedCount: report.unbalancedPostedJournals.length
+          }
+        });
+        try {
+          await db.insert(accountingAuditLogs).values({
+            entityType: "SYSTEM_SETTINGS",
+            entityId: null,
+            action: report.ok ? "BACKUP_VERIFIED" : "BACKUP_VERIFY_ATTENTION",
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            beforeJson: null,
+            afterJson: JSON.stringify({
+              backupVersion: backup.backupVersion,
+              tableCount: backup.tableCount,
+              totalRows,
+              ok: report.ok,
+              checksumValid: report.checksumValid,
+              missingTablesCount: report.missingTables.length,
+              unbalancedCount: report.unbalancedPostedJournals.length
+            }),
+            reason: report.ok ? `Read-only backup integrity check passed (${backup.tableCount} tables, ${totalRows} rows, GL balanced)` : `Read-only backup integrity check flagged issues (${report.missingTables.length} missing tables, ${report.unbalancedPostedJournals.length} unbalanced posted journals)`
+          });
+        } catch (auditErr) {
+          console.error("Backup verify audit insert warning:", auditErr);
+        }
+        res.json({
+          backupVersion: backup.backupVersion,
+          timestamp: backup.timestamp,
+          tableCount: backup.tableCount,
+          checksumSha256: backup.checksumSha256,
+          ...report
+        });
+      } catch (error) {
+        console.error("Backup verify error:", error);
+        res.status(500).json({ error: "Unable to verify backup integrity." });
       }
     });
     apiRouter.post("/settings/new-company", requireRole("admin"), async (req, res) => {
@@ -30206,8 +33233,8 @@ var init_api = __esm({
         const q = String(req.query.q || "").trim().slice(0, 120);
         const filterBookingId = req.query.bookingId ? parsePositiveInt(req.query.bookingId) : null;
         const filters = [];
-        if (filterBookingId) filters.push(eq18(documents.bookingId, filterBookingId));
-        if (TYPES.includes(type)) filters.push(eq18(documents.documentType, type));
+        if (filterBookingId) filters.push(eq19(documents.bookingId, filterBookingId));
+        if (TYPES.includes(type)) filters.push(eq19(documents.documentType, type));
         if (q) {
           const pattern = `%${q.replace(/[%_]/g, "\\$&")}%`;
           filters.push(
@@ -30218,7 +33245,7 @@ var init_api = __esm({
             )
           );
         }
-        const where = filters.length ? and9(...filters) : void 0;
+        const where = filters.length ? and11(...filters) : void 0;
         const [rawItems, totals] = await Promise.all([
           db.select({
             id: documents.id,
@@ -30234,7 +33261,7 @@ var init_api = __esm({
             fileSize: documents.fileSize,
             invoiceData: sql17`CASE WHEN ${documents.invoiceData} IS NOT NULL THEN regexp_replace(${documents.invoiceData}, '"(logoData|stampData|signatureData|faviconData)"\\s*:\\s*"data:[^"]*"', '"\\1":""', 'g') ELSE NULL END`,
             createdAt: documents.createdAt
-          }).from(documents).where(where).orderBy(desc14(documents.createdAt), desc14(documents.id)).limit(pageSize).offset((page - 1) * pageSize),
+          }).from(documents).where(where).orderBy(desc16(documents.createdAt), desc16(documents.id)).limit(pageSize).offset((page - 1) * pageSize),
           db.select({ total: count() }).from(documents).where(where)
         ]);
         const items = rawItems.map(({ invoiceData, ...rest }) => {
@@ -30289,7 +33316,7 @@ var init_api = __esm({
           fileSize: documents.fileSize,
           invoiceData: documents.invoiceData,
           createdAt: documents.createdAt
-        }).from(documents).where(eq18(documents.id, id)).limit(1);
+        }).from(documents).where(eq19(documents.id, id)).limit(1);
         if (!doc) return res.status(404).json({ error: "Document not found." });
         res.json({ document: doc });
       } catch (error) {
@@ -30316,7 +33343,7 @@ var init_api = __esm({
         if (!bookingId) {
           return res.status(400).json({ error: "Every document must be linked to a valid booking." });
         }
-        const [booking] = await db.select().from(bookings).where(eq18(bookings.id, bookingId));
+        const [booking] = await db.select().from(bookings).where(eq19(bookings.id, bookingId));
         if (!booking) {
           return res.status(400).json({ error: "Every document must be linked to a booking." });
         }
@@ -30339,7 +33366,7 @@ var init_api = __esm({
         let fileSize = null;
         let fileData = null;
         if (partyId) {
-          const [party] = await db.select().from(parties).where(eq18(parties.id, partyId));
+          const [party] = await db.select().from(parties).where(eq19(parties.id, partyId));
           if (!party) return res.status(400).json({ error: "Selected client/vendor was not found." });
         }
         const bookingDetails = parseServiceDetails(booking.serviceDetails);
@@ -30347,10 +33374,10 @@ var init_api = __esm({
         const bookingTenor = bookingDetails.paymentTenor;
         const isVoucherTemplate = documentType === "VOUCHER" && !body.fileData;
         const [clientRows, vendorRows, bookingPayments, bookingFeeRows] = documentType === "INVOICE" || documentType === "CL" || documentType === "RECEIPT" || isVoucherTemplate ? await Promise.all([
-          booking.clientId ? db.select().from(parties).where(eq18(parties.id, booking.clientId)) : Promise.resolve([]),
-          isVoucherTemplate && booking.vendorId ? db.select().from(parties).where(eq18(parties.id, booking.vendorId)) : Promise.resolve([]),
-          db.select().from(payments).where(eq18(payments.bookingId, bookingId)),
-          documentType === "INVOICE" || documentType === "RECEIPT" ? db.select().from(feeLedger).where(eq18(feeLedger.bookingId, bookingId)) : Promise.resolve([])
+          booking.clientId ? db.select().from(parties).where(eq19(parties.id, booking.clientId)) : Promise.resolve([]),
+          isVoucherTemplate && booking.vendorId ? db.select().from(parties).where(eq19(parties.id, booking.vendorId)) : Promise.resolve([]),
+          db.select().from(payments).where(eq19(payments.bookingId, bookingId)),
+          documentType === "INVOICE" || documentType === "RECEIPT" ? db.select().from(feeLedger).where(eq19(feeLedger.bookingId, bookingId)) : Promise.resolve([])
         ]) : [[], [], [], []];
         const client = clientRows[0] || null;
         const vendor = vendorRows[0] || null;
@@ -30476,7 +33503,7 @@ var init_api = __esm({
           const requestedPaymentId = parsePositiveInt(body.paymentId ?? input.paymentId);
           const matchedPayment = requestedPaymentId ? bookingPayments.find((p) => p.id === requestedPaymentId) || null : null;
           const receiptPartyId = matchedPayment?.partyId || partyId || booking.clientId;
-          const receiptParty = receiptPartyId === booking.clientId ? client : receiptPartyId ? (await db.select().from(parties).where(eq18(parties.id, receiptPartyId)))[0] || client : client;
+          const receiptParty = receiptPartyId === booking.clientId ? client : receiptPartyId ? (await db.select().from(parties).where(eq19(parties.id, receiptPartyId)))[0] || client : client;
           const safeLogo = resolveDocAsset(input.logoData, company.logoData, "logo");
           const safeStamp = resolveDocAsset(input.stampData, company.stampData, "stamp");
           const safeSignature = resolveDocAsset(input.signatureData, company.signatureData, "signature");
@@ -30550,7 +33577,7 @@ var init_api = __esm({
             });
           }
           const buffer = Buffer.from(match[2], "base64");
-          if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+          if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES2) {
             return res.status(400).json({ error: "Ukuran file harus antara 1 byte dan 8 MB." });
           }
           if ((mimeType === "application/pdf" || mimeType === "image/png" || mimeType === "image/jpeg" || mimeType === "image/webp" || mimeType === "text/csv" || mimeType === "text/plain" || mimeType === "application/vnd.ms-excel" || mimeType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") && !matchesMimeMagicBytes(buffer, mimeType)) {
@@ -30567,9 +33594,9 @@ var init_api = __esm({
             sql17`SELECT pg_advisory_xact_lock(0, hashtext(${`tamima-doc-${bookingId}-${documentType}-${year}`}))`
           );
           const [seqRow] = await tx.select({ value: count() }).from(documents).where(
-            and9(
-              eq18(documents.bookingId, bookingId),
-              eq18(documents.documentType, documentType),
+            and11(
+              eq19(documents.bookingId, bookingId),
+              eq19(documents.documentType, documentType),
               sql17`EXTRACT(YEAR FROM ${documents.issueDate}) = ${year}`
             )
           );
@@ -30605,7 +33632,7 @@ var init_api = __esm({
           documentNumber: documents.documentNumber,
           documentType: documents.documentType,
           invoiceData: documents.invoiceData
-        }).from(documents).where(eq18(documents.id, id)).limit(1);
+        }).from(documents).where(eq19(documents.id, id)).limit(1);
         if (!doc || !doc.invoiceData || !["INVOICE", "RECEIPT"].includes(doc.documentType)) {
           return res.status(404).json({ error: "Document export not found." });
         }
@@ -30649,7 +33676,7 @@ var init_api = __esm({
           documentNumber: documents.documentNumber,
           documentType: documents.documentType,
           invoiceData: documents.invoiceData
-        }).from(documents).where(eq18(documents.id, id)).limit(1);
+        }).from(documents).where(eq19(documents.id, id)).limit(1);
         if (!doc || !doc.invoiceData || !["INVOICE", "RECEIPT"].includes(doc.documentType)) {
           return res.status(404).json({ error: "Document not found." });
         }
@@ -30674,7 +33701,7 @@ var init_api = __esm({
           fileName: documents.fileName,
           mimeType: documents.mimeType,
           fileData: documents.fileData
-        }).from(documents).where(eq18(documents.id, id)).limit(1);
+        }).from(documents).where(eq19(documents.id, id)).limit(1);
         if (!doc?.fileData || !doc.mimeType) {
           return res.status(404).json({ error: "Stored file not found." });
         }
@@ -30789,7 +33816,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         }
         if (command === "/list") {
           const [allBookings, allParties, allPayments] = await Promise.all([
-            db.select().from(bookings).orderBy(desc14(bookings.invoiceDate), desc14(bookings.id)).limit(20),
+            db.select().from(bookings).orderBy(desc16(bookings.invoiceDate), desc16(bookings.id)).limit(20),
             db.select({ id: parties.id, name: parties.name }).from(parties),
             db.select().from(payments)
           ]);
@@ -30833,7 +33860,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
               updated: false
             });
           }
-          const bookingPayments = await db.select().from(payments).where(eq18(payments.bookingId, b.id));
+          const bookingPayments = await db.select().from(payments).where(eq19(payments.bookingId, b.id));
           const inProg = computeBookingSideProgress(b, bookingPayments, "in");
           const outProg = computeBookingSideProgress(b, bookingPayments, "out");
           const sellCur = inProg.originCurrency;
@@ -30875,14 +33902,14 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
           const cur = b.clientCurrency || b.currency;
           const details = parseServiceDetails(b.serviceDetails);
           const rate = cur === "IDR" ? 1 : Number(details.manualExchangeRate) > 0 ? Number(details.manualExchangeRate) : getDefaultManualRate(cur);
-          const assetAccounts = await db.select().from(accounts).where(eq18(accounts.type, "ASSET"));
+          const assetAccounts = await db.select().from(accounts).where(eq19(accounts.type, "ASSET"));
           const targetAccount = assetAccounts.find((a) => a.isBankAccount && a.currency === cur) || assetAccounts.find((a) => a.isBankAccount) || assetAccounts.find((a) => a.currency === cur) || assetAccounts[0];
           if (!targetAccount) {
             return res.json({ reply: "Akun kas/bank ASSET belum tersedia.", updated: false });
           }
           const result = await db.transaction(async (tx) => {
             await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${b.id})`);
-            const existingAll = await tx.select().from(payments).where(eq18(payments.bookingId, b.id));
+            const existingAll = await tx.select().from(payments).where(eq19(payments.bookingId, b.id));
             const paid = computeBookingSideProgress(b, existingAll, "in").paidOriginal;
             if (paid + amount > n(b.sell) + 1e-3) {
               return { error: `Nominal melebihi sisa tagihan (${cur} ${Math.max(0, n(b.sell) - paid).toLocaleString("id-ID")}).` };
@@ -30895,7 +33922,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
               return { error: `Termin ${termin} sudah tercatat untuk sisi client.` };
             }
             const isApproved = role === "finance";
-            const number = `PIN-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+            const number = `PIN-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
             const [saved] = await tx.insert(payments).values({
               number,
               direction: "in",
@@ -30919,7 +33946,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
               approvedAt: isApproved ? /* @__PURE__ */ new Date() : null
             }).returning();
             await syncBookingAverageExchangeRates(tx, b.id);
-            const [freshBk] = await tx.select().from(bookings).where(eq18(bookings.id, b.id)).limit(1);
+            const [freshBk] = await tx.select().from(bookings).where(eq19(bookings.id, b.id)).limit(1);
             const accRes = await postClientPayInAccounting(tx, {
               payment: saved,
               booking: freshBk ?? b,
@@ -30953,7 +33980,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
           if (!b) return res.json({ reply: `Booking "${refArg}" tidak ditemukan.`, updated: false });
           const approveRes = await db.transaction(async (tx) => {
             await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${b.id})`);
-            const candidates = await tx.select().from(payments).where(and9(eq18(payments.bookingId, b.id), eq18(payments.termin, termin), eq18(payments.direction, "in")));
+            const candidates = await tx.select().from(payments).where(and11(eq19(payments.bookingId, b.id), eq19(payments.termin, termin), eq19(payments.direction, "in")));
             const target = candidates.find((p) => !isPaymentVoidedOrReversal(p));
             if (!target) {
               return { error: `Pembayaran client Termin ${termin} pada ${b.reference} tidak ditemukan.` };
@@ -30962,8 +33989,8 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
             if (target.approvalStatus === "APPROVED") {
               return { error: `Pembayaran **${target.number}** (${b.reference} Termin ${termin}) sudah berstatus **APPROVED**.` };
             }
-            const [updated] = await tx.update(payments).set({ approvalStatus: "APPROVED", approvedByUid: actor.uid, approvedAt: /* @__PURE__ */ new Date() }).where(eq18(payments.id, target.id)).returning();
-            const [freshBk] = await tx.select().from(bookings).where(eq18(bookings.id, b.id)).limit(1);
+            const [updated] = await tx.update(payments).set({ approvalStatus: "APPROVED", approvedByUid: actor.uid, approvedAt: /* @__PURE__ */ new Date() }).where(eq19(payments.id, target.id)).returning();
+            const [freshBk] = await tx.select().from(bookings).where(eq19(bookings.id, b.id)).limit(1);
             await reclassifyClientAdvanceToArAccounting(tx, {
               payment: updated,
               booking: freshBk ?? b,
@@ -31007,15 +34034,15 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
           const customRate = rateArg ? Number(rateArg) : NaN;
           const rate = cur === "IDR" ? 1 : Number.isFinite(customRate) && customRate > 0 ? customRate : ASIA_SPECIAL_RATE;
           const [assetAccounts, activeRemits] = await Promise.all([
-            db.select().from(accounts).where(eq18(accounts.type, "ASSET")),
-            db.select().from(remittances).where(eq18(remittances.status, "Active")).limit(1)
+            db.select().from(accounts).where(eq19(accounts.type, "ASSET")),
+            db.select().from(remittances).where(eq19(remittances.status, "Active")).limit(1)
           ]);
           const targetAccount = assetAccounts.find((a) => a.isBankAccount && a.currency === cur) || assetAccounts.find((a) => a.isBankAccount) || assetAccounts.find((a) => a.currency === cur) || assetAccounts[0];
           if (!targetAccount) {
             return res.json({ reply: "Akun kas/bank ASSET belum tersedia.", updated: false });
           }
           const remit = activeRemits[0] || null;
-          const [vendorParty] = await db.select().from(parties).where(eq18(parties.id, vendorPartyId)).limit(1);
+          const [vendorParty] = await db.select().from(parties).where(eq19(parties.id, vendorPartyId)).limit(1);
           const [allCoaAccounts] = await Promise.all([
             db.select().from(accounts)
           ]);
@@ -31023,7 +34050,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
           const minAdmIdr = remit ? computeRemittanceMinAdminFeeBaseIdr(remit) : 0;
           const result = await db.transaction(async (tx) => {
             await tx.execute(sql17`SELECT pg_advisory_xact_lock(7302, ${b.id})`);
-            const allPay = await tx.select().from(payments).where(eq18(payments.bookingId, b.id));
+            const allPay = await tx.select().from(payments).where(eq19(payments.bookingId, b.id));
             const guard = evaluateVendorPayoutGuard({
               bookingPayments: allPay,
               sellCurrency: b.clientCurrency || b.currency,
@@ -31041,7 +34068,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
             }
             const activeExistingOut = existingOut.filter((p) => !isPaymentVoidedOrReversal(p));
             const maxTermin = activeExistingOut.reduce((m, p) => Math.max(m, p.termin || 0), 0);
-            const number = `POUT-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID2().slice(0, 6).toUpperCase()}`;
+            const number = `POUT-${(/* @__PURE__ */ new Date()).getFullYear().toString().slice(2)}-${randomUUID3().slice(0, 6).toUpperCase()}`;
             const destLabel = remit ? buildRemittanceBankDestinationLabel(remit) : vendorParty?.bankName ? `${vendorParty.bankName} \xB7 ${vendorParty.bankAccountNumber || ""}` : vendorParty?.name || "Vendor";
             const [saved] = await tx.insert(payments).values({
               number,
@@ -31165,7 +34192,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
             return res.status(400).json({ error: `Format file ${safeFileName(file?.fileName)} harus PDF, PNG, JPG, atau WEBP.` });
           }
           const buffer = Buffer.from(match[2], "base64");
-          if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+          if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES2) {
             return res.status(400).json({ error: `Ukuran file ${safeFileName(file?.fileName)} harus antara 1 byte dan 8 MB.` });
           }
           if (!matchesMimeMagicBytes(buffer, mimeType)) {
@@ -31186,7 +34213,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
             return res.status(400).json({ error: "Booking code tidak valid." });
           }
         } else {
-          bookingCode = `HHR-IMP-${day().replace(/-/g, "")}-${randomUUID2().slice(0, 4).toUpperCase()}`;
+          bookingCode = `HHR-IMP-${day().replace(/-/g, "")}-${randomUUID3().slice(0, 4).toUpperCase()}`;
           await createHhrBooking({
             bookingCode,
             originalBookingCode: null,
@@ -31557,8 +34584,8 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         if (views.length > 50) {
           return res.status(400).json({ error: "Maksimal 50 tiket per ekspor PDF rombongan." });
         }
-        const { PDFDocument: PDFDocument4 } = await import("pdf-lib");
-        const mergedPdf = await PDFDocument4.create();
+        const { PDFDocument: PDFDocument5 } = await import("pdf-lib");
+        const mergedPdf = await PDFDocument5.create();
         mergedPdf.setTitle(`Tamima HHR Group Tickets ${bookingCode}`);
         mergedPdf.setAuthor("TAMIMA Business Operations");
         mergedPdf.setSubject(`Merged HHR group tickets for booking ${bookingCode} (${views.length} tickets)`);
@@ -31569,7 +34596,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         for (const view of views) {
           const images = await loadTicketPdfQrImages(view.qr.assets);
           const { bytes } = await buildHhrTicketPdf(view, images, { hideFare, customTitle: customTitle || void 0 });
-          const ticketDoc = await PDFDocument4.load(bytes);
+          const ticketDoc = await PDFDocument5.load(bytes);
           const copiedPages = await mergedPdf.copyPages(ticketDoc, ticketDoc.getPageIndices());
           copiedPages.forEach((page) => mergedPdf.addPage(page));
         }
@@ -31651,8 +34678,8 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         if (ticketIds.length > 50) return res.status(400).json({ error: "Maksimal 50 tiket per ekspor PDF gabungan." });
         const hideFare = body.hideFare === true || body.showFare === false;
         const customTitle = String(body.customTitle || body.agentTitle || "").trim().slice(0, 120);
-        const { PDFDocument: PDFDocument4 } = await import("pdf-lib");
-        const mergedPdf = await PDFDocument4.create();
+        const { PDFDocument: PDFDocument5 } = await import("pdf-lib");
+        const mergedPdf = await PDFDocument5.create();
         mergedPdf.setTitle(customTitle ? `${customTitle} (${ticketIds.length} tickets)` : `Tamima HHR Batch Tickets (${ticketIds.length} tickets)`);
         mergedPdf.setAuthor("TAMIMA Business Operations");
         mergedPdf.setSubject(`Merged HHR batch tickets (${ticketIds.length} selected tickets)`);
@@ -31662,7 +34689,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
           const view = await getHhrTicketView(id);
           const images = await loadTicketPdfQrImages(view.qr.assets);
           const { bytes } = await buildHhrTicketPdf(view, images, { hideFare, customTitle: customTitle || void 0 });
-          const ticketDoc = await PDFDocument4.load(bytes);
+          const ticketDoc = await PDFDocument5.load(bytes);
           const copiedPages = await mergedPdf.copyPages(ticketDoc, ticketDoc.getPageIndices());
           copiedPages.forEach((page) => mergedPdf.addPage(page));
         }
@@ -31808,8 +34835,8 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
             collectedRows = parseSpreadsheetXmlFallback(bytes.toString("utf8"));
           } else {
             try {
-              const { default: ExcelJS3 } = await import("exceljs");
-              const wb = new ExcelJS3.Workbook();
+              const { default: ExcelJS4 } = await import("exceljs");
+              const wb = new ExcelJS4.Workbook();
               await wb.xlsx.load(bytes);
               wb.eachSheet((sheet) => {
                 if (collectedRows.length > 0) return;
@@ -31896,7 +34923,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
     apiRouter.get("/leads", async (_req, res) => {
       try {
         await ensureSeed();
-        const list = await db.select().from(businessLeads).orderBy(desc14(businessLeads.id));
+        const list = await db.select().from(businessLeads).orderBy(desc16(businessLeads.id));
         res.json({ leads: list });
       } catch (error) {
         console.error("List business leads error:", error);
@@ -31911,7 +34938,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
           return res.status(400).json({ error: parsed.error });
         }
         if (parsed.values.leadCode) {
-          const [dup] = await db.select({ id: businessLeads.id }).from(businessLeads).where(eq18(businessLeads.leadCode, parsed.values.leadCode)).limit(1);
+          const [dup] = await db.select({ id: businessLeads.id }).from(businessLeads).where(eq19(businessLeads.leadCode, parsed.values.leadCode)).limit(1);
           if (dup) {
             return res.status(409).json({ error: `Lead ID "${parsed.values.leadCode}" already exists.` });
           }
@@ -31935,7 +34962,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
           return res.status(400).json({ error: parsed.error });
         }
         if (parsed.values.leadCode) {
-          const [dup] = await db.select({ id: businessLeads.id }).from(businessLeads).where(and9(eq18(businessLeads.leadCode, parsed.values.leadCode), sql17`${businessLeads.id} <> ${id}`)).limit(1);
+          const [dup] = await db.select({ id: businessLeads.id }).from(businessLeads).where(and11(eq19(businessLeads.leadCode, parsed.values.leadCode), sql17`${businessLeads.id} <> ${id}`)).limit(1);
           if (dup) {
             return res.status(409).json({ error: `Lead ID "${parsed.values.leadCode}" is already used by another lead.` });
           }
@@ -31943,7 +34970,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         const [lead] = await db.update(businessLeads).set({
           ...parsed.values,
           updatedAt: /* @__PURE__ */ new Date()
-        }).where(eq18(businessLeads.id, id)).returning();
+        }).where(eq19(businessLeads.id, id)).returning();
         if (!lead) {
           return res.status(404).json({ error: "Lead record not found." });
         }
@@ -31960,7 +34987,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         if (!id) {
           return res.status(400).json({ error: "Invalid lead ID." });
         }
-        const [deleted] = await db.delete(businessLeads).where(eq18(businessLeads.id, id)).returning({ id: businessLeads.id });
+        const [deleted] = await db.delete(businessLeads).where(eq19(businessLeads.id, id)).returning({ id: businessLeads.id });
         if (!deleted) {
           return res.status(404).json({ error: "Lead record not found." });
         }
@@ -31977,12 +35004,12 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         if (!id) {
           return res.status(400).json({ error: "Invalid lead ID." });
         }
-        const [lead] = await db.select().from(businessLeads).where(eq18(businessLeads.id, id)).limit(1);
+        const [lead] = await db.select().from(businessLeads).where(eq19(businessLeads.id, id)).limit(1);
         if (!lead) {
           return res.status(404).json({ error: "Lead record not found." });
         }
         if (lead.convertedPartyId) {
-          const [existingParty] = await db.select().from(parties).where(eq18(parties.id, lead.convertedPartyId)).limit(1);
+          const [existingParty] = await db.select().from(parties).where(eq19(parties.id, lead.convertedPartyId)).limit(1);
           if (existingParty) {
             return res.json({ lead, party: existingParty, alreadyConverted: true });
           }
@@ -32009,7 +35036,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
             stage: "Won",
             convertedPartyId: createdParty.id,
             updatedAt: /* @__PURE__ */ new Date()
-          }).where(eq18(businessLeads.id, lead.id)).returning();
+          }).where(eq19(businessLeads.id, lead.id)).returning();
           return { party: createdParty, lead: updatedLead };
         });
         res.status(201).json(result);
@@ -32162,7 +35189,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
           evidenceFileData: feeLedger.evidenceFileData,
           feeBearer: feeLedger.feeBearer,
           clientAuthRef: feeLedger.clientAuthRef
-        }).from(feeLedger).where(eq18(feeLedger.id, id)).limit(1);
+        }).from(feeLedger).where(eq19(feeLedger.id, id)).limit(1);
         if (!row) return res.status(404).json({ error: "Fee record not found." });
         if (req.query.download === "1" && row.evidenceFileData) {
           const m = row.evidenceFileData.match(/^data:(application\/pdf|image\/(png|jpeg|webp));base64,([A-Za-z0-9+/]*={0,2})$/);
@@ -32749,7 +35776,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         res.status(500).json({ error: "Gagal memfinalisasi rekonsiliasi bank." });
       }
     });
-    apiRouter.get("/accounting/reports/:reportType/export.xlsx", async (req, res) => {
+    apiRouter.get("/accounting/reports/:reportType/export.xlsx", requireRole("admin", "finance"), async (req, res) => {
       try {
         await ensureSeed();
         const reportType = String(req.params.reportType || "").toLowerCase();
@@ -32781,7 +35808,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         res.status(500).json({ error: "Gagal mengekspor laporan keuangan ke Excel." });
       }
     });
-    apiRouter.get("/accounting/reports/:reportType", async (req, res) => {
+    apiRouter.get("/accounting/reports/:reportType", requireRole("admin", "finance"), async (req, res) => {
       try {
         await ensureSeed();
         const reportType = String(req.params.reportType || "").toLowerCase();
@@ -32924,7 +35951,7 @@ Lihat/ubah Full Grup, Charge Seat (USD) & HPP Visa Only (USD).`;
         if (segment !== "customer" && segment !== "agent") {
           return res.status(400).json({ error: 'Segment must be "customer" or "agent".' });
         }
-        const [party] = await db.select().from(parties).where(eq18(parties.id, id));
+        const [party] = await db.select().from(parties).where(eq19(parties.id, id));
         if (!party) return res.status(404).json({ error: "Partner record not found." });
         if (party.kind !== "client") {
           return res.status(400).json({ error: "Only client/agent records can be classified as customer or B2B agent." });
@@ -32966,7 +35993,7 @@ import express from "express";
 import compression from "compression";
 import path3 from "path";
 import { fileURLToPath } from "url";
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 import dotenv from "dotenv";
 dotenv.config();
 var __filename = fileURLToPath(import.meta.url);
@@ -33029,7 +36056,7 @@ async function createServer() {
   app.use(compression({ threshold: 1024 }));
   app.use((req, res, next) => {
     const incomingId = typeof req.headers["x-request-id"] === "string" ? req.headers["x-request-id"].trim() : "";
-    const requestId = incomingId && /^[a-zA-Z0-9_-]{8,64}$/.test(incomingId) ? incomingId : randomUUID3();
+    const requestId = incomingId && /^[a-zA-Z0-9_-]{8,64}$/.test(incomingId) ? incomingId : randomUUID4();
     req.headers["x-request-id"] = requestId;
     res.setHeader("X-Request-Id", requestId);
     res.setHeader("X-Content-Type-Options", "nosniff");

@@ -1,10 +1,13 @@
 import { Router, type Response } from 'express';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, gte, inArray, lte } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
+  accountingAuditLogs,
   accounts,
   appSettings,
   bookings,
+  hhrAuditLog,
+  hhrTickets,
   journalEntries,
   journalLines,
   parties,
@@ -12,6 +15,7 @@ import {
   remittanceTransfers,
   remittances,
   serviceVouchers,
+  travelDocAuditLogs,
   umrahBusAssignments,
   umrahBuses,
   umrahFlights,
@@ -34,8 +38,22 @@ import {
   type ManagementReportSectionKey,
   type ReportAudience,
 } from '../lib/management-reports.ts';
-import { getVerifiedActor, type AuthRequest } from '../middleware/auth.ts';
+import { getVerifiedActor, requireRole, type AuthRequest } from '../middleware/auth.ts';
 import { extractRequestId, logSecurityEvent } from '../lib/security-log.ts';
+import {
+  buildUnifiedAuditCsv,
+  buildUnifiedAuditPdfBuffer,
+  buildUnifiedAuditXlsxBuffer,
+  filterAndPaginateUnifiedAudit,
+  filterUnifiedAuditRows,
+  normalizeAccountingAuditRow,
+  normalizeHhrAuditRow,
+  normalizeTravelDocAuditRow,
+  unifiedAuditExportFilename,
+  type AuditSourceFilter,
+  type UnifiedAuditFilter,
+  type UnifiedAuditRow,
+} from '../lib/unified-audit.ts';
 
 export const managementReportsRouter = Router();
 
@@ -115,6 +133,7 @@ async function loadManagementSourceData() {
     allVisas,
     allZiaratDeps,
     allVouchers,
+    allHhrTickets,
     settingsRows,
   ] = await Promise.all([
     db
@@ -123,6 +142,9 @@ async function loadManagementSourceData() {
         name: parties.name,
         code: parties.code,
         kind: parties.kind,
+        country: parties.country,
+        status: parties.status,
+        taxNumber: parties.taxNumber,
         paymentTerms: parties.paymentTerms,
       })
       .from(parties)
@@ -328,13 +350,29 @@ async function loadManagementSourceData() {
       })
       .from(serviceVouchers),
     db
+      .select({
+        id: hhrTickets.id,
+        ticketNumber: hhrTickets.ticketNumber,
+        pnr: hhrTickets.pnr,
+        route: hhrTickets.route,
+        departureDate: hhrTickets.departureDate,
+        status: hhrTickets.status,
+        fareCurrency: hhrTickets.fareCurrency,
+        fareAmount: hhrTickets.fareAmount,
+        vatAmount: hhrTickets.vatAmount,
+        totalAmount: hhrTickets.totalAmount,
+        createdAt: hhrTickets.createdAt,
+      })
+      .from(hhrTickets)
+      .orderBy(desc(hhrTickets.departureDate), desc(hhrTickets.id)),
+    db
       .select({ key: appSettings.key, value: appSettings.value })
       .from(appSettings)
-      .where(eq(appSettings.key, 'crm_party_segments')),
+      .where(inArray(appSettings.key, ['party_segments', 'companyProfile'])),
   ]);
 
   let partySegments: Record<string, string> | null = null;
-  const segRow = settingsRows.find((r) => r.key === 'crm_party_segments');
+  const segRow = settingsRows.find((r) => r.key === 'party_segments');
   if (segRow?.value) {
     try {
       partySegments = JSON.parse(segRow.value) as Record<string, string>;
@@ -344,17 +382,24 @@ async function loadManagementSourceData() {
   }
 
   let companyName = 'TAMIMA BUSINESS OPERATIONS';
-  try {
-    const [cp] = await db
-      .select({ value: appSettings.value })
-      .from(appSettings)
-      .where(eq(appSettings.key, 'company_profile'));
-    if (cp?.value) {
-      const parsed = JSON.parse(cp.value) as { name?: string };
-      if (parsed?.name) companyName = String(parsed.name);
+  let companyLegalName: string | null = null;
+  let companyTaxNumber: string | null = null;
+  const cpRow = settingsRows.find((r) => r.key === 'companyProfile');
+  if (cpRow?.value) {
+    try {
+      const parsed = JSON.parse(cpRow.value) as {
+        companyName?: string;
+        name?: string;
+        legalName?: string;
+        taxNumber?: string;
+      };
+      const resolved = String(parsed?.companyName || parsed?.name || '').trim();
+      if (resolved) companyName = resolved;
+      companyLegalName = String(parsed?.legalName || '').trim() || null;
+      companyTaxNumber = String(parsed?.taxNumber || '').trim() || null;
+    } catch {
+      // keep default
     }
-  } catch {
-    // keep default
   }
 
   return {
@@ -378,7 +423,10 @@ async function loadManagementSourceData() {
     visaApplications: allVisas,
     ziaratDepartures: allZiaratDeps,
     serviceVouchers: allVouchers,
+    hhrTickets: allHhrTickets,
     companyName,
+    companyLegalName,
+    companyTaxNumber,
   };
 }
 
@@ -507,5 +555,216 @@ managementReportsRouter.get('/export', async (req, res) => {
   } catch (err) {
     console.error('Management reports export error:', err);
     return res.status(500).json({ error: 'Unable to export management report.' });
+  }
+});
+
+const AUDIT_FETCH_CAP_PER_SOURCE = 5000;
+
+function parseAuditQuery(query: Record<string, unknown>): UnifiedAuditFilter & { source: AuditSourceFilter } {
+  const rawSource = String(query.source || 'ALL').trim().toUpperCase();
+  const source: AuditSourceFilter =
+    rawSource === 'ACCOUNTING' || rawSource === 'HHR' || rawSource === 'TRAVEL_DOCS'
+      ? rawSource
+      : 'ALL';
+  const fromRaw = String(query.from || '').trim();
+  const toRaw = String(query.to || '').trim();
+  return {
+    source,
+    fromDate: isIsoDate(fromRaw) ? fromRaw : '',
+    toDate: isIsoDate(toRaw) ? toRaw : '',
+    action: String(query.action || '').trim(),
+    entityType: String(query.entityType || '').trim(),
+    actor: String(query.actor || '').trim(),
+    search: String(query.search || '').trim(),
+    page: Number(query.page) || 1,
+    pageSize: Number(query.pageSize) || 25,
+  };
+}
+
+async function loadUnifiedAuditRows(filter: UnifiedAuditFilter & { source: AuditSourceFilter }) {
+  const fromTs = filter.fromDate ? new Date(`${filter.fromDate}T00:00:00.000Z`) : null;
+  const toTs = filter.toDate ? new Date(`${filter.toDate}T23:59:59.999Z`) : null;
+
+  const accConds = [];
+  const hhrConds = [];
+  const tvConds = [];
+  if (fromTs) {
+    accConds.push(gte(accountingAuditLogs.createdAt, fromTs));
+    hhrConds.push(gte(hhrAuditLog.createdAt, fromTs));
+    tvConds.push(gte(travelDocAuditLogs.createdAt, fromTs));
+  }
+  if (toTs) {
+    accConds.push(lte(accountingAuditLogs.createdAt, toTs));
+    hhrConds.push(lte(hhrAuditLog.createdAt, toTs));
+    tvConds.push(lte(travelDocAuditLogs.createdAt, toTs));
+  }
+
+  const [accRows, hhrRows, tvRows, cpRows] = await Promise.all([
+    filter.source === 'ALL' || filter.source === 'ACCOUNTING'
+      ? db
+          .select({
+            id: accountingAuditLogs.id,
+            entityType: accountingAuditLogs.entityType,
+            entityId: accountingAuditLogs.entityId,
+            action: accountingAuditLogs.action,
+            actorUid: accountingAuditLogs.actorUid,
+            actorEmail: accountingAuditLogs.actorEmail,
+            reason: accountingAuditLogs.reason,
+            afterJson: accountingAuditLogs.afterJson,
+            createdAt: accountingAuditLogs.createdAt,
+          })
+          .from(accountingAuditLogs)
+          .where(accConds.length ? and(...accConds) : undefined)
+          .orderBy(desc(accountingAuditLogs.createdAt), desc(accountingAuditLogs.id))
+          .limit(AUDIT_FETCH_CAP_PER_SOURCE)
+      : Promise.resolve([]),
+    filter.source === 'ALL' || filter.source === 'HHR'
+      ? db
+          .select({
+            id: hhrAuditLog.id,
+            event: hhrAuditLog.event,
+            entityType: hhrAuditLog.entityType,
+            entityId: hhrAuditLog.entityId,
+            bookingCode: hhrAuditLog.bookingCode,
+            ticketNumber: hhrAuditLog.ticketNumber,
+            passengerName: hhrAuditLog.passengerName,
+            actor: hhrAuditLog.actor,
+            gate: hhrAuditLog.gate,
+            result: hhrAuditLog.result,
+            detail: hhrAuditLog.detail,
+            createdAt: hhrAuditLog.createdAt,
+          })
+          .from(hhrAuditLog)
+          .where(hhrConds.length ? and(...hhrConds) : undefined)
+          .orderBy(desc(hhrAuditLog.createdAt), desc(hhrAuditLog.id))
+          .limit(AUDIT_FETCH_CAP_PER_SOURCE)
+      : Promise.resolve([]),
+    filter.source === 'ALL' || filter.source === 'TRAVEL_DOCS'
+      ? db
+          .select({
+            id: travelDocAuditLogs.id,
+            entityType: travelDocAuditLogs.entityType,
+            entityId: travelDocAuditLogs.entityId,
+            version: travelDocAuditLogs.version,
+            action: travelDocAuditLogs.action,
+            previousStatus: travelDocAuditLogs.previousStatus,
+            newStatus: travelDocAuditLogs.newStatus,
+            actorEmail: travelDocAuditLogs.actorEmail,
+            actorUid: travelDocAuditLogs.actorUid,
+            actorRole: travelDocAuditLogs.actorRole,
+            summary: travelDocAuditLogs.summary,
+            createdAt: travelDocAuditLogs.createdAt,
+          })
+          .from(travelDocAuditLogs)
+          .where(tvConds.length ? and(...tvConds) : undefined)
+          .orderBy(desc(travelDocAuditLogs.createdAt), desc(travelDocAuditLogs.id))
+          .limit(AUDIT_FETCH_CAP_PER_SOURCE)
+      : Promise.resolve([]),
+    db
+      .select({ value: appSettings.value })
+      .from(appSettings)
+      .where(inArray(appSettings.key, ['companyProfile']))
+      .limit(1),
+  ]);
+
+  let companyName = 'TAMIMA BUSINESS OPERATIONS';
+  if (cpRows[0]?.value) {
+    try {
+      const parsed = JSON.parse(cpRows[0].value) as { companyName?: string; name?: string };
+      const resolved = String(parsed?.companyName || parsed?.name || '').trim();
+      if (resolved) companyName = resolved;
+    } catch {
+      // keep default
+    }
+  }
+
+  const unified: UnifiedAuditRow[] = [
+    ...accRows.map(normalizeAccountingAuditRow),
+    ...hhrRows.map(normalizeHhrAuditRow),
+    ...tvRows.map(normalizeTravelDocAuditRow),
+  ];
+
+  return {
+    unified,
+    companyName,
+    truncatedSources: {
+      ACCOUNTING: accRows.length >= AUDIT_FETCH_CAP_PER_SOURCE,
+      HHR: hhrRows.length >= AUDIT_FETCH_CAP_PER_SOURCE,
+      TRAVEL_DOCS: tvRows.length >= AUDIT_FETCH_CAP_PER_SOURCE,
+    },
+  };
+}
+
+/**
+ * GET /api/management-reports/audit-logs (ADMIN ONLY)
+ */
+managementReportsRouter.get('/audit-logs', requireRole('admin'), async (req, res) => {
+  try {
+    const filter = parseAuditQuery(req.query as Record<string, unknown>);
+    const { unified, truncatedSources } = await loadUnifiedAuditRows(filter);
+    const result = filterAndPaginateUnifiedAudit(unified, filter);
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.json({
+      filter,
+      ...result,
+      truncatedSources,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error('Unified audit logs error:', err);
+    return res.status(500).json({ error: 'Unable to load unified audit logs.' });
+  }
+});
+
+/**
+ * GET /api/management-reports/audit-logs/export?format=csv|xlsx|pdf&... (ADMIN ONLY)
+ */
+managementReportsRouter.get('/audit-logs/export', requireRole('admin'), async (req, res) => {
+  try {
+    const format = String(req.query.format || 'csv').trim().toLowerCase();
+    if (format !== 'csv' && format !== 'xlsx' && format !== 'pdf') {
+      return res.status(400).json({ error: 'Invalid export format. Use csv, xlsx, or pdf.' });
+    }
+    const filter = parseAuditQuery(req.query as Record<string, unknown>);
+    const { unified, companyName } = await loadUnifiedAuditRows(filter);
+    const filtered = filterUnifiedAuditRows(unified, filter);
+
+    const actor = getVerifiedActor(req as AuthRequest);
+    logSecurityEvent({
+      level: 'info',
+      event: 'unified_audit_exported',
+      requestId: extractRequestId(req.headers),
+      actorUid: actor.uid,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      method: req.method,
+      path: req.originalUrl || req.path,
+      statusCode: 200,
+      detail: { format, source: filter.source, fromDate: filter.fromDate, toDate: filter.toDate, rows: filtered.length },
+    });
+
+    const filename = unifiedAuditExportFilename(format, filter.source);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+
+    if (format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      return res.send(buildUnifiedAuditCsv(filtered));
+    }
+
+    if (format === 'pdf') {
+      const pdfBytes = await buildUnifiedAuditPdfBuffer(filtered, filter, companyName);
+      res.setHeader('Content-Type', 'application/pdf');
+      return res.send(Buffer.from(pdfBytes));
+    }
+
+    const xlsxBuf = await buildUnifiedAuditXlsxBuffer(filtered, filter);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    return res.send(xlsxBuf);
+  } catch (err) {
+    console.error('Unified audit export error:', err);
+    return res.status(500).json({ error: 'Unable to export unified audit logs.' });
   }
 });

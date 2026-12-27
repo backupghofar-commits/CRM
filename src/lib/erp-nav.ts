@@ -29,6 +29,11 @@ import {
   Compass,
   type LucideIcon,
 } from "lucide-react";
+import {
+  DEFAULT_ACCESS_MATRIX,
+  type AccessMatrix,
+  type RoleModulePermission,
+} from "./admin-settings.ts";
 
 export type ErpGroupId =
   | "management"
@@ -96,6 +101,14 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
         icon: BarChart3,
         pages: ["analytics"],
         keywords: ["executive", "profitability", "aging", "fx", "remittance", "hotel", "visa", "operations", "kpi", "laporan manajemen"],
+      },
+      {
+        id: "approvals",
+        path: "/approvals",
+        label: "Approvals & AI/OCR",
+        icon: ShieldCheck,
+        pages: ["approvals"],
+        keywords: ["approval", "ocr", "qr", "passport", "invoice scan", "receipt scan", "assistant", "audit"],
       },
       {
         id: "reports",
@@ -506,7 +519,7 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
     shortLabel: "Settings",
     icon: Settings2,
     defaultPath: "/settings",
-    description: "Company profile, document design, hotels, visa rates, and backup.",
+    description: "Company profile, policies, security, users, access matrix, entitlements, and backup.",
     items: [
       {
         id: "settings",
@@ -514,7 +527,28 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
         label: "Workspace Settings",
         icon: Settings2,
         pages: ["settings"],
-        keywords: ["profil", "logo", "backup", "hotel master", "visa", "android", "pwa"],
+        keywords: [
+          "profil",
+          "logo",
+          "backup",
+          "hotel master",
+          "visa",
+          "android",
+          "pwa",
+          "finance settings",
+          "transaction settings",
+          "display",
+          "notifications",
+          "security",
+          "system",
+          "users",
+          "roles",
+          "permissions",
+          "access management",
+          "subscription",
+          "entitlements",
+          "audit log",
+        ],
       },
     ],
   },
@@ -583,3 +617,192 @@ export function getAllSearchableRoutes(): SearchableRouteEntry[] {
   }
   return entries;
 }
+
+export type AccessRoleKey = keyof AccessMatrix;
+
+/** Normalize arbitrary role string into a least-privilege AccessMatrix role key. */
+export function normalizeNavRole(role?: string | null): AccessRoleKey {
+  const r = String(role || "").trim().toLowerCase();
+  if (r === "admin" || r === "finance" || r === "staff" || r === "viewer") {
+    return r;
+  }
+  return "viewer";
+}
+
+/** Resolve effective module permissions for a role using live matrix or safe defaults. */
+export function resolvePermissionsForRole(
+  role?: string | null,
+  matrix?: AccessMatrix | null
+): RoleModulePermission {
+  const key = normalizeNavRole(role);
+  const candidate = matrix?.[key];
+  if (candidate) return candidate;
+  return DEFAULT_ACCESS_MATRIX[key];
+}
+
+/**
+ * Determine whether a role may see and navigate to a sidebar item.
+ * Mirrors DEFAULT_ACCESS_MATRIX and authoritative backend guards without
+ * weakening backend enforcement.
+ */
+export function canRoleAccessNavItem(
+  groupId: ErpGroupId,
+  itemId: string,
+  role?: string | null,
+  matrix?: AccessMatrix | null
+): boolean {
+  const r = normalizeNavRole(role);
+  const perms = resolvePermissionsForRole(r, matrix);
+
+  if (groupId === "management") {
+    if (itemId === "dashboard") return perms.dashboard;
+    if (itemId === "analytics") return perms.financeRead;
+    if (itemId === "reports") return perms.financeRead;
+    if (itemId === "storage") return perms.operationsRead;
+    if (itemId === "approvals") {
+      return perms.dashboard || perms.operationsRead || perms.financeRead || perms.approvalsDecide;
+    }
+    return perms.dashboard;
+  }
+
+  if (groupId === "crm-sales") {
+    if (itemId === "invoice") return perms.crmRead || perms.operationsRead;
+    return perms.crmRead;
+  }
+
+  if (groupId === "travel-ops" || groupId === "umrah" || groupId === "ziarat") {
+    return perms.operationsRead;
+  }
+
+  if (groupId === "cash-desk" || groupId === "accounting") {
+    return perms.financeRead;
+  }
+
+  if (groupId === "settings") {
+    // Admin always manages settings; finance may update standard workspace/finance sections.
+    return r === "admin" || perms.settingsManage || perms.financeWrite;
+  }
+
+  return false;
+}
+
+/** Filter the 8-domain sidebar structure to items the role may access. */
+export function filterNavGroupsForRole(
+  groups: ErpNavGroup[],
+  role?: string | null,
+  matrix?: AccessMatrix | null
+): ErpNavGroup[] {
+  const out: ErpNavGroup[] = [];
+  for (const group of groups) {
+    const items = group.items.filter((item) =>
+      canRoleAccessNavItem(group.id, item.id, role, matrix)
+    );
+    if (!items.length) continue;
+    const defaultAllowed = items.some((i) => i.path === group.defaultPath);
+    out.push({
+      ...group,
+      defaultPath: defaultAllowed ? group.defaultPath : items[0].path,
+      items,
+    });
+  }
+  return out;
+}
+
+/** Check direct-URL page access against the effective Access Matrix. */
+export function canRoleAccessPage(
+  page: string,
+  role?: string | null,
+  matrix?: AccessMatrix | null
+): boolean {
+  const normalized = page === "city-tour" ? "other" : page;
+  // Known aliases outside primary group paths
+  if (normalized === "reports") {
+    return canRoleAccessNavItem("management", "reports", role, matrix);
+  }
+  if (normalized === "accounts") {
+    return canRoleAccessNavItem("accounting", "accounts", role, matrix);
+  }
+  const loc = resolveActiveNav(normalized);
+  // If page didn't match any nav entry, fall back to dashboard visibility
+  const matched = loc.group.items.some(
+    (item) =>
+      item.pages.includes(normalized) ||
+      Boolean(item.subItems?.some((s) => s.pages.includes(normalized)))
+  );
+  if (!matched) {
+    return resolvePermissionsForRole(role, matrix).dashboard;
+  }
+  return canRoleAccessNavItem(loc.group.id, loc.item.id, role, matrix);
+}
+
+/** Role-filtered command search entries aligned with sidebar visibility. */
+export function getSearchableRoutesForRole(
+  role?: string | null,
+  matrix?: AccessMatrix | null
+): SearchableRouteEntry[] {
+  const groups = filterNavGroupsForRole(ERP_NAV_GROUPS, role, matrix);
+  const entries: SearchableRouteEntry[] = [];
+  for (const group of groups) {
+    for (const item of group.items) {
+      entries.push({
+        id: `route-${item.id}`,
+        groupLabel: group.label,
+        label: item.label,
+        path: item.path,
+        keywords: `${group.label} ${item.label} ${(item.keywords || []).join(" ")}`.toLowerCase(),
+        icon: item.icon,
+      });
+      if (item.subItems) {
+        for (const sub of item.subItems) {
+          entries.push({
+            id: `route-${sub.id}`,
+            groupLabel: `${group.label} / ${item.label}`,
+            label: sub.label,
+            path: sub.path,
+            keywords: `${group.label} ${item.label} ${sub.label} ${(sub.keywords || []).join(" ")}`.toLowerCase(),
+            icon: sub.icon,
+          });
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+/** Align individual /settings tabs with authoritative backend guards. */
+export function canRoleAccessSettingsTab(
+  tab: string,
+  role?: string | null,
+  matrix?: AccessMatrix | null
+): boolean {
+  const r = normalizeNavRole(role);
+  const perms = resolvePermissionsForRole(r, matrix);
+  if (tab === "new-company") return r === "admin";
+  if (tab === "access") return r === "admin" || perms.usersManage;
+  if (tab === "accounts") return perms.financeRead;
+  return r === "admin" || perms.settingsManage || perms.financeWrite;
+}
+
+export const VALID_TRAVEL_DOCS_TABS = [
+  "overview",
+  "packages",
+  "catalog",
+  "departures",
+  "visas",
+  "documents",
+  "providers",
+  "vouchers",
+  "audit",
+] as const;
+
+export type TravelDocsTabKey = (typeof VALID_TRAVEL_DOCS_TABS)[number];
+
+/** Safely validate ?tab= deep-link parameter for /travel-docs. */
+export function parseTravelDocsTab(raw?: string | null): TravelDocsTabKey {
+  const val = String(raw || "").trim().toLowerCase();
+  if ((VALID_TRAVEL_DOCS_TABS as readonly string[]).includes(val)) {
+    return val as TravelDocsTabKey;
+  }
+  return "overview";
+}
+

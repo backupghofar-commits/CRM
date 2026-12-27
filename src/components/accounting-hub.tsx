@@ -279,12 +279,14 @@ export function AccountingHub({
   companyName,
   onToast,
   onRefreshWorkspace,
+  onNavigate,
 }: {
   userUid?: string | null;
   userEmail?: string | null;
   companyName?: string;
   onToast?: (msg: string) => void;
   onRefreshWorkspace?: () => Promise<void> | void;
+  onNavigate?: (path: string) => void;
 }) {
   const [activeTab, setActiveTab] = useState<HubTab>("reports");
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
@@ -993,7 +995,26 @@ export function AccountingHub({
                                 fontWeight: col.key === "journalNumber" || col.key === "code" ? 600 : 400,
                               }}
                             >
-                              {fmtCell(row[col.key], col, row)}
+                              {col.key === "journalNumber" && row[col.key] ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const num = String(row[col.key]);
+                                    setJrnSearch(num);
+                                    setJrnSourceFilter("");
+                                    setJrnStatusFilter("");
+                                    setActiveTab("journals");
+                                    const matched = (overview?.journals || []).find((j) => j.journalNumber === num);
+                                    if (matched) setExpandedJournals((prev) => ({ ...prev, [matched.id]: true }));
+                                  }}
+                                  className="font-mono font-bold text-[#002B8F] hover:text-[#eb6c16] hover:underline"
+                                  title="Open journal entry details"
+                                >
+                                  {fmtCell(row[col.key], col, row)}
+                                </button>
+                              ) : (
+                                fmtCell(row[col.key], col, row)
+                              )}
                             </td>
                           ))}
                         </tr>
@@ -1114,7 +1135,28 @@ export function AccountingHub({
                           <td style={{ fontFamily: "monospace", fontWeight: 700, color: "#002B8F", whiteSpace: "nowrap" }}>
                             {j.journalNumber}
                           </td>
-                          <td style={{ fontSize: "11px", fontWeight: 600 }}>{j.sourceType}</td>
+                          <td style={{ fontSize: "11px", fontWeight: 600 }}>
+                            {onNavigate ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const st = String(j.sourceType || "").toUpperCase();
+                                  if (st.includes("PAY_IN") || st.includes("RECEIPT")) onNavigate("/payment/pay-in");
+                                  else if (st.includes("PAY_OUT") || st.includes("VENDOR")) onNavigate("/payment/pay-out");
+                                  else if (st.includes("REMIT")) onNavigate("/remittance");
+                                  else if (st.includes("BOOKING") || st.includes("AR_") || st.includes("AP_")) onNavigate("/bookings");
+                                  else if (st.includes("APPROV")) onNavigate("/approvals");
+                                  else onNavigate("/payment");
+                                }}
+                                className="text-left font-semibold text-[#002B8F] hover:text-[#eb6c16] hover:underline"
+                                title="Open source module"
+                              >
+                                {j.sourceType}
+                              </button>
+                            ) : (
+                              j.sourceType
+                            )}
+                          </td>
                           <td>{j.description}</td>
                           <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmtIdr(j.totalIdrDebit)}</td>
                           <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmtIdr(j.totalIdrCredit)}</td>
@@ -1210,7 +1252,23 @@ export function AccountingHub({
                                     <tr key={ln.id}>
                                       <td>{ln.lineNo}</td>
                                       <td><strong>{ln.accountCode}</strong> · {ln.accountName}</td>
-                                      <td>{ln.bookingReference || ln.partyName || "-"}</td>
+                                      <td>
+                                        {ln.bookingReference && onNavigate ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => onNavigate("/bookings")}
+                                            className="font-mono text-[#002B8F] hover:text-[#eb6c16] hover:underline"
+                                            title="Open Bookings module"
+                                          >
+                                            {ln.bookingReference}
+                                          </button>
+                                        ) : (
+                                          ln.bookingReference || ln.partyName || "-"
+                                        )}
+                                        {ln.bookingReference && ln.partyName ? (
+                                          <span className="ml-1 text-[10.5px] text-slate-500">· {ln.partyName}</span>
+                                        ) : null}
+                                      </td>
                                       <td>{ln.txCurrency}</td>
                                       <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{fmtNum(ln.txDebit, ln.txCurrency)}</td>
                                       <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{fmtNum(ln.txCredit, ln.txCurrency)}</td>
@@ -1312,6 +1370,17 @@ export function AccountingHub({
                   <div className="mt-0.5 text-[11px] text-slate-500">Harus 0 saat finalisasi</div>
                 </div>
               </div>
+
+              {(Number(activeStmt.summary.bookVsStmtVariance) !== 0 || activeStmt.summary.unmatchedCount > 0) && activeStmt.status !== "RECONCILED" && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong>Discrepancy requires review:</strong> Variance{" "}
+                    <span className="font-mono font-bold text-rose-700">{fmtNum(activeStmt.summary.bookVsStmtVariance, activeStmt.currency)}</span>
+                    {" · "}
+                    <strong>{activeStmt.summary.unmatchedCount}</strong> unmatched statement line{activeStmt.summary.unmatchedCount === 1 ? "" : "s"}. Match lines against GL entries or record bank charges to COA 5910 — no automatic adjustments are applied.
+                  </span>
+                </div>
+              )}
 
               <div className="table-wrap" style={{ margin: 0 }}>
                 <table>

@@ -63,6 +63,7 @@ import {
   ChevronDown,
   ChevronUp,
   Link2,
+  HardDrive,
 } from "lucide-react";
 import {
   SERVICE_KEYS,
@@ -3684,6 +3685,67 @@ function BookingDetailFullscreenModal({
                   </div>
                 </div>
 
+                {/* CONNECTED OPERATIONAL WORKFLOWS */}
+                <div className="mt-4 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mr-1">
+                    Alur Terkait:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onNavigate("/travel-docs?tab=visas");
+                      handleCloseDetail();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-[#002B8F] hover:border-[#002B8F] hover:bg-blue-50/60 transition"
+                  >
+                    <Stamp size={12} />
+                    <span>Visa Applications</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onNavigate("/travel-docs?tab=documents");
+                      handleCloseDetail();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-[#002B8F] hover:border-[#002B8F] hover:bg-blue-50/60 transition"
+                  >
+                    <FileText size={12} />
+                    <span>Document Versions &amp; Expiry</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onNavigate("/travel-docs?tab=vouchers");
+                      handleCloseDetail();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-[#002B8F] hover:border-[#002B8F] hover:bg-blue-50/60 transition"
+                  >
+                    <Layers size={12} />
+                    <span>Service Vouchers &amp; CL</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onNavigate("/umrah");
+                      handleCloseDetail();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-[#002B8F] hover:border-[#002B8F] hover:bg-blue-50/60 transition"
+                  >
+                    <Users size={12} />
+                    <span>Umrah Groups &amp; Jamaah</span>
+                  </button>
+                  {onOpenStorageVault && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenStorageVault(selectedBooking.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#E04E00]/30 bg-orange-50/70 px-2.5 py-1 text-[11px] font-semibold text-[#C2410C] hover:bg-orange-100/70 transition"
+                    >
+                      <HardDrive size={12} />
+                      <span>Document Vault</span>
+                    </button>
+                  )}
+                </div>
+
                 {/* SAVED DOCUMENTS FOR THIS BOOKING */}
                 <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
                   <div className="flex items-center justify-between gap-2 mb-2">
@@ -5968,23 +6030,58 @@ export function BookingModule({
 
             {!paginatedBookings.length && (
               <div className="p-8 text-center">
-                <AlertCircle size={28} className="mx-auto mb-2 text-slate-300" />
-                <h4 className="text-sm font-bold text-slate-700">
-                  Tidak ada booking yang cocok
-                </h4>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {statusFilter === "ACTIVE"
-                    ? "Semua booking yang cocok mungkin sudah expired. Coba aktifkan 'Semua Booking' atau sesuaikan kata kunci."
-                    : "Coba sesuaikan kata kunci atau reset filter pencarian."}
-                </p>
-                {isFilterActive && (
-                  <button
-                    type="button"
-                    onClick={resetFilters}
-                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#0D47C9] hover:bg-slate-50"
-                  >
-                    <RotateCcw size={13} /> Reset Filter
-                  </button>
+                {bookings.length === 0 ? (
+                  <div className="mx-auto max-w-md space-y-2">
+                    <Layers size={30} className="mx-auto text-slate-300" />
+                    <h4 className="text-sm font-bold text-slate-800">
+                      Belum ada data booking
+                    </h4>
+                    <p className="text-xs text-slate-500">
+                      Modul Bookings mencatat pesanan layanan, kalkulasi HPP &amp; margin, pembayaran multi-kurs, serta dokumen resmi (Invoice, CL, Kwitansi, Voucher).
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Prasyarat: siapkan master Client/Agent dan Vendor di direktori Partners sebelum membuat booking pertama.
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                      {onNewBooking && (
+                        <button
+                          type="button"
+                          onClick={onNewBooking}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#E04E00] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#c84400]"
+                        >
+                          <Plus size={13} /> Buat Booking Pertama
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onNavigate("/partners")}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#002B8F] hover:bg-slate-50"
+                      >
+                        <Users size={13} /> Kelola Partners
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <AlertCircle size={28} className="mx-auto mb-2 text-slate-300" />
+                    <h4 className="text-sm font-bold text-slate-700">
+                      Tidak ada booking yang cocok
+                    </h4>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {statusFilter === "ACTIVE"
+                        ? "Semua booking yang cocok mungkin sudah expired. Coba aktifkan 'Semua Booking' atau sesuaikan kata kunci."
+                        : "Coba sesuaikan kata kunci atau reset filter pencarian."}
+                    </p>
+                    {isFilterActive && (
+                      <button
+                        type="button"
+                        onClick={resetFilters}
+                        className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#0D47C9] hover:bg-slate-50"
+                      >
+                        <RotateCcw size={13} /> Reset Filter
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             )}

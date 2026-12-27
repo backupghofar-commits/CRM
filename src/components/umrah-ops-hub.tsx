@@ -49,6 +49,7 @@ import {
   type UmrahShirka,
 } from "@/lib/umrah-ops";
 import type { JamaahManifestEntry } from "@/lib/firebase";
+import { EmptyState, ErrorState, PageLoadingState } from "@/components/ui-states";
 
 interface UmrahOverviewPayload {
   shirkas: UmrahShirka[];
@@ -92,6 +93,7 @@ export interface UmrahOpsHubProps {
   jamaahManifests?: JamaahManifestEntry[];
   currentUserRole?: string;
   onNavigate: (path: string) => void;
+  onOpenBooking?: (bookingId: number) => void;
   onToast: (message: string) => void;
 }
 
@@ -159,8 +161,10 @@ export function UmrahOpsHub({
   jamaahManifests = [],
   currentUserRole,
   onNavigate,
+  onOpenBooking,
   onToast,
 }: UmrahOpsHubProps) {
+  const canWrite = currentUserRole !== "viewer";
   const canDelete = currentUserRole === "admin" || currentUserRole === "finance";
   const [tab, setTab] = useState<UmrahTab>("today");
   const [data, setData] = useState<UmrahOverviewPayload | null>(null);
@@ -418,10 +422,17 @@ export function UmrahOpsHub({
   };
 
   if (loading && !data) {
+    return <PageLoadingState label="Loading Umrah Operations..." />;
+  }
+
+  if (error && !data) {
     return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
-        Loading Umrah Operations...
-      </div>
+      <ErrorState
+        title="Umrah Operations unavailable"
+        detail={error}
+        onRetry={() => void loadData()}
+        retryLabel="Retry"
+      />
     );
   }
 
@@ -433,10 +444,10 @@ export function UmrahOpsHub({
           <div className="text-[11px] font-bold tracking-[0.14em] text-[#FF5A00] uppercase">
             Umrah / Integrated Operations
           </div>
-          <h1 className="mt-1 text-2xl font-extrabold tracking-tight text-[#0A1628]">
+          <h1 className="mt-1 text-2xl font-extrabold tracking-tight text-[#0A1628] dark:text-slate-100">
             Umrah Operations Console
           </h1>
-          <p className="mt-0.5 text-sm text-slate-500">
+          <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
             Groups, Jamaah manifest, airport handling, multi-hotel stays, room planner, buses, shirkas, and costs — integrated with bookings &amp; HHR.
           </p>
         </div>
@@ -444,16 +455,23 @@ export function UmrahOpsHub({
           <button
             type="button"
             onClick={() => onNavigate("/ticket/hhr")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-[#0F1E36] dark:text-slate-200"
           >
             <TrainFront size={14} /> HHR OCR &amp; QR
           </button>
           <button
             type="button"
             onClick={() => onNavigate("/visa")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-[#0F1E36] dark:text-slate-200"
           >
             Visa Processing
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate("/travel-docs?tab=visas")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-[#0F1E36] dark:text-slate-200"
+          >
+            Visa Apps &amp; Docs
           </button>
           <button
             type="button"
@@ -466,8 +484,9 @@ export function UmrahOpsHub({
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
-          <AlertCircle size={15} /> {error}
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+          <span className="flex items-center gap-2"><AlertCircle size={15} /> {error}</span>
+          <button type="button" onClick={() => void loadData()} className="font-semibold underline">Retry</button>
         </div>
       )}
 
@@ -604,9 +623,18 @@ export function UmrahOpsHub({
       {/* ================= TAB: GROUPS ================= */}
       {tab === "groups" && data && (
         <div className="space-y-4">
+          {canWrite && (
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              if (groupForm.groupCode.trim() === "" || groupForm.groupCode.trim().toUpperCase() === "UMR-") {
+                onToast("Please enter a complete group code (e.g. UMR-26A).");
+                return;
+              }
+              if (groupForm.returnDate < groupForm.departureDate) {
+                onToast("Return date cannot be earlier than departure date.");
+                return;
+              }
               const ok = await mutate("add-group", "/api/umrah/groups", "POST", groupForm, "Umrah group created.");
               if (ok) setGroupForm((f) => ({ ...f, groupCode: "UMR-", name: "", leaderName: "", leaderPhone: "" }));
             }}
@@ -636,6 +664,7 @@ export function UmrahOpsHub({
               <Plus size={14} /> Add Group
             </button>
           </form>
+          )}
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
             <table className="w-full min-w-[720px] text-left text-xs">
@@ -660,7 +689,15 @@ export function UmrahOpsHub({
                       </td>
                       <td className="px-4 py-3 tabular-nums text-slate-600">{g.departureDate} → {g.returnDate}</td>
                       <td className="px-4 py-3 text-[11px] text-slate-600">
-                        {g.bookingId ? `Booking ${bookingMap.get(g.bookingId)?.reference || g.bookingId}` : "No booking"}
+                        {g.bookingId ? (
+                          onOpenBooking ? (
+                            <button type="button" onClick={() => onOpenBooking(g.bookingId!)} className="font-semibold text-[#002B8F] hover:underline">
+                              Booking {bookingMap.get(g.bookingId)?.reference || g.bookingId}
+                            </button>
+                          ) : (
+                            `Booking ${bookingMap.get(g.bookingId)?.reference || g.bookingId}`
+                          )
+                        ) : "No booking"}
                         {g.hhrBookingId ? ` · HHR #${g.hhrBookingId}` : ""}
                       </td>
                       <td className="px-4 py-3 text-right font-bold tabular-nums text-[#0A1628]">{paxCount} / {g.paxTarget}</td>
@@ -672,6 +709,9 @@ export function UmrahOpsHub({
                           <button type="button" onClick={() => { setSelectedGroupFilter(String(g.id)); setTab("manifest"); }} className="rounded border border-slate-300 px-2 py-1 text-[10.5px] font-semibold text-[#0A1628] hover:border-[#FF5A00]">
                             Manifest
                           </button>
+                          <button type="button" onClick={() => { setSelectedGroupFilter(String(g.id)); setTab("people"); }} className="rounded border border-slate-300 px-2 py-1 text-[10.5px] font-semibold text-[#0A1628] hover:border-[#FF5A00]">
+                            Jamaah
+                          </button>
                           {canDelete && (
                             <button type="button" onClick={() => void mutate(`del-g-${g.id}`, `/api/umrah/groups/${g.id}`, "DELETE", undefined, "Group deleted.")} className="rounded border border-slate-200 p-1 text-rose-600 hover:bg-rose-50" aria-label="Delete group">
                               <Trash2 size={13} />
@@ -682,7 +722,22 @@ export function UmrahOpsHub({
                     </tr>
                   );
                 })}
-                {data.groups.length === 0 && <tr><td colSpan={6} className="px-4 py-10 text-center text-slate-400">No Umrah groups yet.</td></tr>}
+                {data.groups.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6">
+                      <EmptyState
+                        title="No Umrah groups created yet"
+                        detail="Groups organize departures, link bookings and shirkas, and drive rooming, buses, and manifests. Optionally add a booking or shirka first."
+                        action={
+                          <div className="flex flex-wrap justify-center gap-2">
+                            <button type="button" onClick={() => setTab("shirkas")} className="btn btn-outline">Add Shirka</button>
+                            <button type="button" onClick={() => onNavigate("/bookings")} className="btn btn-outline">Open Bookings</button>
+                          </div>
+                        }
+                      />
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -703,6 +758,7 @@ export function UmrahOpsHub({
                 {data.groups.map((g) => <option key={g.id} value={g.id}>{g.groupCode} · {g.name}</option>)}
               </select>
             </div>
+            {canWrite && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -721,8 +777,10 @@ export function UmrahOpsHub({
                 <RefreshCw size={13} /> Import Manifest ({jamaahManifests.length})
               </button>
             </div>
+            )}
           </div>
 
+          {canWrite && (
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -751,6 +809,7 @@ export function UmrahOpsHub({
               <Plus size={14} /> Add Jamaah
             </button>
           </form>
+          )}
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
             <table className="w-full min-w-[760px] text-left text-xs">
@@ -776,9 +835,10 @@ export function UmrahOpsHub({
                     </td>
                     <td className="px-4 py-2.5">
                       <select
+                        disabled={!canWrite}
                         value={p.groupId ?? ""}
                         onChange={(e) => void mutate(`grp-${p.id}`, `/api/umrah/passengers/${p.id}`, "PATCH", { groupId: e.target.value ? Number(e.target.value) : null }, "Group assignment updated.")}
-                        className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                        className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] disabled:opacity-60"
                       >
                         <option value="">Unassigned</option>
                         {data.groups.map((g) => <option key={g.id} value={g.id}>{g.groupCode} · {g.name}</option>)}
@@ -792,7 +852,31 @@ export function UmrahOpsHub({
                     </td>
                   </tr>
                 ))}
-                {filteredPassengers.length === 0 && <tr><td colSpan={5} className="px-4 py-10 text-center text-slate-400">No Jamaah found. Add manually or import from HHR / Manifests.</td></tr>}
+                {filteredPassengers.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-6">
+                      <EmptyState
+                        title={search.trim() || selectedGroupFilter !== "ALL" ? "No Jamaah match the active filter" : "No Jamaah registered yet"}
+                        detail={search.trim() || selectedGroupFilter !== "ALL" ? "Try clearing your search term or switching back to All Groups." : "Register passengers manually or import existing records from HHR Rail or Document Vault manifests."}
+                        action={
+                          search.trim() || selectedGroupFilter !== "ALL" ? (
+                            <button type="button" onClick={() => { setSearch(""); setSelectedGroupFilter("ALL"); }} className="btn btn-outline">Reset Filters</button>
+                          ) : canWrite && data.hhrPassengersRef.length > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => void mutate("sync-hhr", "/api/umrah/passengers/import-sources", "POST", { source: "hhr", groupId: null }, "Synced passengers from HHR module.")}
+                              className="btn btn-primary"
+                            >
+                              Import {data.hhrPassengersRef.length} from HHR
+                            </button>
+                          ) : (
+                            <button type="button" onClick={() => onNavigate("/ticket/hhr")} className="btn btn-outline">Open HHR Import</button>
+                          )
+                        }
+                      />
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -840,7 +924,24 @@ export function UmrahOpsHub({
                     <td className="px-3 py-2 text-slate-600">{r.hhrInfo}</td>
                   </tr>
                 ))}
-                {manifestRows.length === 0 && <tr><td colSpan={7} className="px-4 py-10 text-center text-slate-400">No passengers in this manifest view.</td></tr>}
+                {manifestRows.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-6">
+                      <EmptyState
+                        title="No passengers in this manifest view"
+                        detail="The consolidated manifest combines each Jamaah with their group, hotel room, bus seat, flights, and HHR ticket. Add Jamaah in People or switch group filter."
+                        action={
+                          <div className="flex flex-wrap justify-center gap-2">
+                            {selectedGroupFilter !== "ALL" && (
+                              <button type="button" onClick={() => setSelectedGroupFilter("ALL")} className="btn btn-outline">Show All Groups</button>
+                            )}
+                            <button type="button" onClick={() => setTab("people")} className="btn btn-primary">Open People / Jamaah</button>
+                          </div>
+                        }
+                      />
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -850,6 +951,7 @@ export function UmrahOpsHub({
       {/* ================= TAB: AIRPORT HANDLING ================= */}
       {tab === "airport" && data && (
         <div className="space-y-4">
+          {canWrite && (
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -879,6 +981,7 @@ export function UmrahOpsHub({
               <Plus size={14} /> Schedule Flight
             </button>
           </form>
+          )}
 
           <div className="space-y-2">
             {data.flights.map((f) => (
@@ -897,8 +1000,9 @@ export function UmrahOpsHub({
                 <div className="flex items-center gap-2">
                   <select
                     value={f.status}
+                    disabled={!canWrite}
                     onChange={(e) => void mutate(`flt-${f.id}`, `/api/umrah/flights/${f.id}`, "PATCH", { status: e.target.value }, "Flight status updated.")}
-                    className={`rounded border px-2 py-1 text-[11px] font-semibold ${statusPill(f.status)}`}
+                    className={`rounded border px-2 py-1 text-[11px] font-semibold disabled:opacity-60 ${statusPill(f.status)}`}
                   >
                     {["SCHEDULED", "DELAYED", "LANDED", "BOARDING", "DEPARTED", "COMPLETED", "CANCELLED"].map((st) => (
                       <option key={st} value={st}>{st}</option>
@@ -907,7 +1011,21 @@ export function UmrahOpsHub({
                 </div>
               </div>
             ))}
-            {data.flights.length === 0 && <div className="rounded-xl border border-slate-200 bg-white py-10 text-center text-xs text-slate-400">No flight handling records yet.</div>}
+            {data.flights.length === 0 && (
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <EmptyState
+                  title="No flight handling records yet"
+                  detail="Schedule arrival and departure handling with airport terminal, gate, pax count, and ground handler details. Prerequisite: create at least one Umrah Group first."
+                  action={
+                    data.groups.length === 0 ? (
+                      <button type="button" onClick={() => setTab("groups")} className="btn btn-primary">
+                        Open Groups Tab
+                      </button>
+                    ) : undefined
+                  }
+                />
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -915,9 +1033,14 @@ export function UmrahOpsHub({
       {/* ================= TAB: HOTEL DESK (MULTI-HOTEL STAYS + CHECK-IN/OUT) ================= */}
       {tab === "hotel-desk" && data && (
         <div className="space-y-4">
+          {canWrite && (
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              if (stayForm.checkOutDate <= stayForm.checkInDate) {
+                setError("Check-out date must be after check-in date.");
+                return;
+              }
               await mutate("add-stay", "/api/umrah/stays", "POST", stayForm, "Hotel stay added.");
             }}
             className="grid grid-cols-1 gap-2.5 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-6"
@@ -937,6 +1060,7 @@ export function UmrahOpsHub({
               <Plus size={14} /> Add Stay
             </button>
           </form>
+          )}
 
           <div className="space-y-2">
             {data.stays.map((s) => (
@@ -954,12 +1078,12 @@ export function UmrahOpsHub({
                 </div>
                 <div className="flex items-center gap-2">
                   <span className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${statusPill(s.status)}`}>{s.status}</span>
-                  {s.status !== "CHECKED_IN" && s.status !== "CHECKED_OUT" && (
+                  {canWrite && s.status !== "CHECKED_IN" && s.status !== "CHECKED_OUT" && (
                     <button type="button" onClick={() => void mutate(`ci-${s.id}`, `/api/umrah/stays/${s.id}/check-in`, "POST", {}, "Checked in.")} className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white">
                       <LogIn size={12} /> Check In
                     </button>
                   )}
-                  {s.status === "CHECKED_IN" && (
+                  {canWrite && s.status === "CHECKED_IN" && (
                     <button type="button" onClick={() => void mutate(`co-${s.id}`, `/api/umrah/stays/${s.id}/check-out`, "POST", {}, "Checked out.")} className="inline-flex items-center gap-1 rounded bg-[#0A1628] px-2.5 py-1 text-[11px] font-semibold text-white">
                       <LogOut size={12} /> Check Out
                     </button>
@@ -967,7 +1091,25 @@ export function UmrahOpsHub({
                 </div>
               </div>
             ))}
-            {data.stays.length === 0 && <div className="rounded-xl border border-slate-200 bg-white py-10 text-center text-xs text-slate-400">No hotel stays scheduled yet.</div>}
+            {data.stays.length === 0 && (
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <EmptyState
+                  title="No hotel stays scheduled yet"
+                  detail={`Assign Makkah, Madinah, or Jeddah stays per group to track check-in/out and room allocations (${data.hotels.length} hotels available in catalog). Prerequisite: create an Umrah Group first.`}
+                  action={
+                    data.groups.length === 0 ? (
+                      <button type="button" onClick={() => setTab("groups")} className="btn btn-primary">
+                        Open Groups Tab
+                      </button>
+                    ) : (
+                      <button type="button" onClick={() => setTab("hotels")} className="btn btn-outline">
+                        Browse Hotel Catalog
+                      </button>
+                    )
+                  }
+                />
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -975,6 +1117,7 @@ export function UmrahOpsHub({
       {/* ================= TAB: HOTELS CATALOG ================= */}
       {tab === "hotels" && data && (
         <div className="space-y-4">
+          {canWrite && (
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -996,6 +1139,7 @@ export function UmrahOpsHub({
               <Plus size={14} /> Add Hotel
             </button>
           </form>
+          )}
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {data.hotels.map((h) => {
@@ -1021,6 +1165,7 @@ export function UmrahOpsHub({
       {/* ================= TAB: ROOM PLANNER ================= */}
       {tab === "rooms" && data && (
         <div className="space-y-4">
+          {canWrite && (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <form
               onSubmit={async (e) => {
@@ -1055,6 +1200,10 @@ export function UmrahOpsHub({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (assignRoomForm.checkInDate && assignRoomForm.checkOutDate && assignRoomForm.checkOutDate <= assignRoomForm.checkInDate) {
+                  setError("Room check-out date must be after check-in date.");
+                  return;
+                }
                 await mutate("assign-room", "/api/umrah/room-assignments", "POST", assignRoomForm, "Passenger assigned to room.");
               }}
               className="grid grid-cols-2 gap-2.5 rounded-xl border border-slate-200 bg-white p-4"
@@ -1097,6 +1246,7 @@ export function UmrahOpsHub({
               </button>
             </form>
           </div>
+          )}
 
           <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4">
             <h3 className="text-sm font-bold text-[#0A1628]">Active Room Assignments ({data.roomAssignments.length})</h3>
@@ -1113,18 +1263,35 @@ export function UmrahOpsHub({
                   </div>
                   <div className="flex items-center gap-1.5">
                     <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${statusPill(a.status)}`}>{a.status}</span>
-                    {a.status === "ASSIGNED" && (
+                    {canWrite && a.status === "ASSIGNED" && (
                       <button type="button" onClick={() => void mutate(`rci-${a.id}`, `/api/umrah/room-assignments/${a.id}/check-in`, "POST", {}, "Passenger checked in.")} className="rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white">In</button>
                     )}
-                    {a.status === "CHECKED_IN" && (
+                    {canWrite && a.status === "CHECKED_IN" && (
                       <button type="button" onClick={() => void mutate(`rco-${a.id}`, `/api/umrah/room-assignments/${a.id}/check-out`, "POST", {}, "Passenger checked out.")} className="rounded bg-[#0A1628] px-2 py-0.5 text-[10px] font-semibold text-white">Out</button>
                     )}
-                    <button type="button" onClick={() => void mutate(`rdel-${a.id}`, `/api/umrah/room-assignments/${a.id}`, "DELETE", undefined, "Assignment removed.")} className="rounded border border-slate-200 p-1 text-rose-600" aria-label="Remove assignment"><Trash2 size={12} /></button>
+                    {canWrite && (
+                      <button type="button" onClick={() => void mutate(`rdel-${a.id}`, `/api/umrah/room-assignments/${a.id}`, "DELETE", undefined, "Assignment removed.")} className="rounded border border-slate-200 p-1 text-rose-600" aria-label="Remove assignment"><Trash2 size={12} /></button>
+                    )}
                   </div>
                 </div>
               );
             })}
-            {data.roomAssignments.length === 0 && <p className="py-6 text-center text-xs text-slate-400">No room assignments yet.</p>}
+            {data.roomAssignments.length === 0 && (
+              <EmptyState
+                title="No room assignments yet"
+                detail="Room assignments prevent overlapping dates and enforce room capacity (e.g. Quad = 4 pax). Prerequisites: add rooms to a hotel, schedule a Hotel Stay, and register Jamaah passengers."
+                action={
+                  <div className="flex flex-wrap justify-center gap-2">
+                    {data.stays.length === 0 && (
+                      <button type="button" onClick={() => setTab("hotel-desk")} className="btn btn-primary">Schedule Hotel Stay</button>
+                    )}
+                    {data.passengers.length === 0 && (
+                      <button type="button" onClick={() => setTab("people")} className="btn btn-outline">Add / Import Jamaah</button>
+                    )}
+                  </div>
+                }
+              />
+            )}
           </div>
         </div>
       )}
@@ -1132,6 +1299,7 @@ export function UmrahOpsHub({
       {/* ================= TAB: BUSES (CAPACITY GUARD) ================= */}
       {tab === "buses" && data && (
         <div className="space-y-4">
+          {canWrite && (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <form
               onSubmit={async (e) => {
@@ -1184,6 +1352,7 @@ export function UmrahOpsHub({
               </button>
             </form>
           </div>
+          )}
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {data.buses.map((b) => {
@@ -1205,6 +1374,14 @@ export function UmrahOpsHub({
                 </div>
               );
             })}
+            {data.buses.length === 0 && (
+              <div className="md:col-span-2 rounded-xl border border-slate-200 bg-white p-4">
+                <EmptyState
+                  title="No buses registered yet"
+                  detail="Register buses with operator, plate number, driver contact, and hard seat capacity before assigning group blocks or individual Jamaah seats."
+                />
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1212,6 +1389,7 @@ export function UmrahOpsHub({
       {/* ================= TAB: SHIRKAS ================= */}
       {tab === "shirkas" && data && (
         <div className="space-y-4">
+          {canWrite && (
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -1231,6 +1409,7 @@ export function UmrahOpsHub({
             <input placeholder="Contact Phone" value={shirkaForm.contactPhone} onChange={(e) => setShirkaForm({ ...shirkaForm, contactPhone: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-xs" />
             <button type="submit" disabled={busyKey === "add-shirka"} className="rounded-lg bg-[#FF5A00] px-4 py-2 text-xs font-semibold text-white">+ Add Shirka</button>
           </form>
+          )}
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {data.shirkas.map((s) => (
@@ -1245,7 +1424,19 @@ export function UmrahOpsHub({
                 </div>
               </div>
             ))}
-            {data.shirkas.length === 0 && <div className="md:col-span-2 rounded-xl border border-slate-200 bg-white py-10 text-center text-xs text-slate-400">No Shirkas registered yet.</div>}
+            {data.shirkas.length === 0 && (
+              <div className="md:col-span-2 rounded-xl border border-slate-200 bg-white p-4">
+                <EmptyState
+                  title="No Shirkas registered yet"
+                  detail="Shirkas link Saudi visa/Umrah ground providers to groups, Ziarat packages, and visa applications. Optional prerequisite: link an existing vendor record from Partners."
+                  action={
+                    <button type="button" onClick={() => onNavigate("/partners")} className="btn btn-outline">
+                      View Vendor Partners
+                    </button>
+                  }
+                />
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1253,6 +1444,15 @@ export function UmrahOpsHub({
       {/* ================= TAB: OPERATIONAL REPORTS & COSTS ================= */}
       {tab === "reports" && data && summary && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3">
+            <h2 className="flex items-center gap-2 text-sm font-bold text-[#0A1628]">
+              <Wallet size={15} className="text-[#FF5A00]" /> Operational &amp; Vendor Cost Reports
+            </h2>
+            <button type="button" onClick={exportCostReport} disabled={data.costs.length === 0} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-[#0A1628] disabled:opacity-50">
+              <Download size={12} /> Export CSV
+            </button>
+          </div>
+          {canWrite && (
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -1262,10 +1462,7 @@ export function UmrahOpsHub({
             className="grid grid-cols-1 gap-2.5 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-5"
           >
             <div className="flex items-center justify-between sm:col-span-5">
-              <h2 className="flex items-center gap-2 text-sm font-bold text-[#0A1628]"><Wallet size={15} className="text-[#FF5A00]" /> Track Operational / Vendor Cost</h2>
-              <button type="button" onClick={exportCostReport} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-[#0A1628]">
-                <Download size={12} /> Export CSV
-              </button>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">Record New Operational / Vendor Cost</h3>
             </div>
             <select required value={costForm.groupId} onChange={(e) => setCostForm({ ...costForm, groupId: e.target.value })} className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs">
               <option value="">Group *</option>
@@ -1291,6 +1488,7 @@ export function UmrahOpsHub({
               + Record Cost
             </button>
           </form>
+          )}
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -1339,7 +1537,23 @@ export function UmrahOpsHub({
                     </td>
                   </tr>
                 ))}
-                {data.costs.length === 0 && <tr><td colSpan={5} className="px-4 py-10 text-center text-slate-400">No operational costs recorded yet.</td></tr>}
+                {data.costs.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-6">
+                      <EmptyState
+                        title="No operational costs recorded yet"
+                        detail="Track vendor and ground operational costs in SAR, USD, or IDR alongside their exact IDR base rate per group. Prerequisite: create an Umrah Group first."
+                        action={
+                          data.groups.length === 0 ? (
+                            <button type="button" onClick={() => setTab("groups")} className="btn btn-primary">
+                              Open Groups Tab
+                            </button>
+                          ) : undefined
+                        }
+                      />
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

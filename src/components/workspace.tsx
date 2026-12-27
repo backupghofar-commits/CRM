@@ -3,6 +3,7 @@
 import { apiFetch } from "@/lib/api-auth";
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import { EmptyState, ErrorState, FeedbackToast, PageLoadingState, ThemeToggleButton, useTamimaTheme } from "@/components/ui-states";
 import { Activity, Archive, ArrowDownLeft, ArrowRight, ArrowUpRight, BarChart3, Building2, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, Clock, CreditCard, Download, Eye, EyeOff, FileBarChart2, FileSpreadsheet, FileText, Filter, HardDrive, LayoutDashboard, LayoutGrid, Menu, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Plus, Printer, RotateCcw, Search, Settings2, Target, Users, Wallet, X, Plane, Hotel, Stamp, TrainFront, BusFront, QrCode, Paperclip, ReceiptText, Bot, Send, ArrowLeftRight, ScanLine, UsersIcon, Upload, TrendingUp, TrendingDown, DollarSign, Layers, ShieldCheck, AlertCircle, AlertTriangle, MessageSquareText, Copy, MessageCircle, Mail, ExternalLink, Sparkles, Smartphone } from "lucide-react";
 import {
   SERVICE_FORMULAS,
@@ -181,8 +182,20 @@ const UmrahOpsHub = lazy(() => import("@/components/umrah-ops-hub").then((m) => 
 const TravelDocsHub = lazy(() => import("@/components/travel-docs-hub").then((m) => ({ default: m.TravelDocsHub })));
 const CashDeskHub = lazy(() => import("@/components/cash-desk-hub").then((m) => ({ default: m.CashDeskHub })));
 const ManagementReportsHub = lazy(() => import("@/components/management-reports-hub").then((m) => ({ default: m.ManagementReportsHub })));
+const ApprovalsOcrHub = lazy(() => import("@/components/approvals-ocr-hub").then((m) => ({ default: m.ApprovalsOcrHub })));
+const SettingsAdminHub = lazy(() => import("@/components/settings-admin-hub").then((m) => ({ default: m.SettingsAdminHub })));
 import { findDuplicateParties, type BookingSeedFromPackage } from "@/lib/crm-consolidation";
-import { ERP_NAV_GROUPS, resolveActiveNav, type ErpGroupId } from "@/lib/erp-nav";
+import {
+  ERP_NAV_GROUPS,
+  canRoleAccessPage,
+  canRoleAccessSettingsTab,
+  filterNavGroupsForRole,
+  parseTravelDocsTab,
+  resolveActiveNav,
+  resolvePermissionsForRole,
+  type ErpGroupId,
+} from "@/lib/erp-nav";
+import { DEFAULT_ACCESS_MATRIX, type AccessMatrix } from "@/lib/admin-settings";
 import { ErpUserMenu } from "@/components/erp-user-menu";
 import { LaB2bLinkField, type LaB2bLinkFieldValue } from "@/components/la-b2b-link-field";
 
@@ -654,7 +667,7 @@ function formulaBreakdown(b: Booking, side: "sell" | "hpp"): string | null {
   return `${parts.join(" × ")} × ${money(rate, cur)}`;
 }
 function Badge({ children, tone = "neutral" }: { children: ReactNode; tone?: string }) { return <span className={`badge badge-${tone}`}>{children}</span>; }
-function Empty({ title, detail }: { title: string; detail?: string }) { return <div className="empty"><div className="empty-icon"><ReceiptText size={21} /></div><strong>{title}</strong><span>{detail || "There is nothing to show here yet."}</span></div>; }
+function Empty({ title, detail }: { title: string; detail?: string }) { return <EmptyState title={title} detail={detail} />; }
 
 function makeReceiptFromPayment(p: Payment, data: Data): CashReceiptSnapshot {
   const b = data.bookings.find((x) => x.id === p.bookingId) || null;
@@ -738,6 +751,8 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           : section;
   const [data, setData] = useState<Data | null>(workspaceCache);
   const [loading, setLoading] = useState(!workspaceCache);
+  const [loadError, setLoadError] = useState<string>("");
+  const { theme, toggleTheme } = useTamimaTheme();
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try { return window.localStorage.getItem("tamima_sidebar_collapsed") === "1"; } catch { return false; }
@@ -746,6 +761,28 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
     try { return window.localStorage.getItem("tamima_dashboard_mode") === "classic" ? "classic" : "analytics"; } catch { return "analytics"; }
   });
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [accessMatrix, setAccessMatrix] = useState<AccessMatrix>(DEFAULT_ACCESS_MATRIX);
+  const rolePerms = useMemo(
+    () => resolvePermissionsForRole(currentUser?.role, accessMatrix),
+    [currentUser?.role, accessMatrix]
+  );
+  const visibleNavGroups = useMemo(
+    () => filterNavGroupsForRole(ERP_NAV_GROUPS, currentUser?.role, accessMatrix),
+    [currentUser?.role, accessMatrix]
+  );
+  const canAccessCurrentPage = useMemo(
+    () => canRoleAccessPage(page, currentUser?.role, accessMatrix),
+    [page, currentUser?.role, accessMatrix]
+  );
+  const canCreateBooking = Boolean(currentUser && currentUser.role !== "viewer");
+  const canRecordPayment = Boolean(
+    currentUser && currentUser.role !== "viewer" && (currentUser.role === "admin" || rolePerms.financeWrite)
+  );
+  const canManageRemittance =
+    currentUser?.role === "admin" || (currentUser?.role === "finance" && rolePerms.financeWrite);
+  const canManageAccounts =
+    currentUser?.role === "admin" || (currentUser?.role === "finance" && rolePerms.financeWrite);
+  const canOpenSettings = canRoleAccessPage("settings", currentUser?.role, accessMatrix);
   const activeNavLoc = useMemo(() => resolveActiveNav(page), [page]);
   const [expandedGroups, setExpandedGroups] = useState<Record<ErpGroupId, boolean>>({
     management: true,
@@ -757,6 +794,25 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
     accounting: false,
     settings: false,
   });
+  useEffect(() => {
+    if (!currentUser) return;
+    let active = true;
+    void apiFetch("/api/admin-settings", { cache: "no-store" })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const json = await res.json();
+        const next = json?.settings?.accessMatrix as AccessMatrix | undefined;
+        if (active && next && next.admin && next.finance && next.staff && next.viewer) {
+          setAccessMatrix(next);
+        }
+      })
+      .catch(() => {
+        /* fallback safely to DEFAULT_ACCESS_MATRIX */
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser]);
   useEffect(() => {
     setExpandedGroups((prev) => (prev[activeNavLoc.group.id] ? prev : { ...prev, [activeNavLoc.group.id]: true }));
   }, [activeNavLoc.group.id]);
@@ -859,7 +915,12 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
   } | null>(null);
 
   // Settings sub-navigation tab: profile, new-company, visa, hotels, data-master, accounts
-  const [settingsTab, setSettingsTab] = useState<"profile" | "new-company" | "visa" | "hotels" | "data-master" | "accounts">("profile");
+  const [settingsTab, setSettingsTab] = useState<"profile" | "policies" | "access" | "entitlements" | "new-company" | "visa" | "hotels" | "data-master" | "accounts">("profile");
+  useEffect(() => {
+    if (!canRoleAccessSettingsTab(settingsTab, currentUser?.role, accessMatrix)) {
+      setSettingsTab("profile");
+    }
+  }, [settingsTab, currentUser?.role, accessMatrix]);
 
   // Statement of Account (SOA) filters & document preview modal state
   const [statementFilter, setStatementFilter] = useState<StatementFilterState>({
@@ -1019,6 +1080,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       const result: Data = await r.json();
       workspaceCache = result;
       setData(result);
+      setLoadError("");
       const saved = saveWorkspaceOfflineSnapshot(result);
       if (saved) setOfflineSnapshotSavedAt(saved.savedAt);
     } catch {
@@ -1026,9 +1088,11 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       if (cached?.data) {
         workspaceCache = cached.data;
         setData(cached.data);
+        setLoadError("");
         setOfflineSnapshotSavedAt(cached.savedAt);
         setToast("Menampilkan data tersimpan offline. Sambungkan internet untuk sinkronisasi terbaru.");
       } else {
+        setLoadError("Could not load workspace data. Check your connection and try again.");
         setToast("Could not load workspace data. Please refresh.");
       }
     } finally {
@@ -1552,9 +1616,13 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
             {draftTextToggle ? "ON" : "OFF"}
           </span>
         </button>
-        <button className="btn btn-outline" onClick={() => setPaymentModal({ direction: "out", adminFeeOnlyMode: true })} title="Catat Biaya Admin Booking / Pembayaran"><Plus size={16} /> Biaya Admin</button>
-        <button className="btn btn-primary" onClick={() => openPayment("in")}><Plus size={16} /> Pay In</button>
-        <button className="btn btn-outline" onClick={() => openPayment("out")}><Plus size={16} /> Pay Out</button>
+        {canRecordPayment && (
+          <>
+            <button className="btn btn-outline" onClick={() => setPaymentModal({ direction: "out", adminFeeOnlyMode: true })} title="Catat Biaya Admin Booking / Pembayaran"><Plus size={16} /> Biaya Admin</button>
+            <button className="btn btn-primary" onClick={() => openPayment("in")}><Plus size={16} /> Pay In</button>
+            <button className="btn btn-outline" onClick={() => openPayment("out")}><Plus size={16} /> Pay Out</button>
+          </>
+        )}
       </div>
     );
   }
@@ -2159,7 +2227,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       )}
 
       <nav className="nav-scroll erp-nav-scroll" aria-label="Main ERP navigation">
-        {ERP_NAV_GROUPS.map((group) => {
+        {visibleNavGroups.map((group) => {
           const GroupIcon = group.icon;
           const isGroupActive = activeNavLoc.group.id === group.id;
           const isExpanded = Boolean(expandedGroups[group.id]);
@@ -2171,6 +2239,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 key={group.id}
                 type="button"
                 className={`erp-rail-btn${isGroupActive ? " active" : ""}`}
+                aria-current={isGroupActive ? "page" : undefined}
                 title={group.label}
                 aria-label={group.label}
                 onClick={() => {
@@ -2195,6 +2264,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 <button
                   type="button"
                   onClick={() => navigate(only.path)}
+                  aria-current={isGroupActive ? "page" : undefined}
                   className={`erp-group-btn${isGroupActive ? " active" : ""}`}
                 >
                   <GroupIcon size={16} strokeWidth={1.85} />
@@ -2232,6 +2302,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                         <button
                           type="button"
                           onClick={() => navigate(item.path)}
+                          aria-current={itemActive || (parentHighlighted && !item.subItems) ? "page" : undefined}
                           className={`erp-child-btn${itemActive || (parentHighlighted && !item.subItems) ? " active" : parentHighlighted ? " parent-active" : ""}`}
                         >
                           <ItemIcon size={14} strokeWidth={1.8} />
@@ -2247,6 +2318,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                                   key={sub.id}
                                   type="button"
                                   onClick={() => navigate(sub.path)}
+                                  aria-current={subActive ? "page" : undefined}
                                   className={`erp-sub-btn${subActive ? " active" : ""}`}
                                 >
                                   <SubIcon size={13} strokeWidth={1.8} />
@@ -2282,7 +2354,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       </div>
     </aside>
 
-    <div className="main-area"><header className={`topbar erp-topbar${topbarScrolled ? " is-scrolled" : ""}`}><div className="topbar-left"><button className="icon-btn menu-trigger" onClick={() => { if (mobile) setSidebarOpen(x => !x); else setSidebarCollapsed(c => !c); }} aria-label="Toggle navigation"><Menu size={19} /></button><span className="topbar-divider" /><span className="breadcrumb">{activeNavLoc.group.label}</span><ChevronRight size={14} className="breadcrumb-chevron" /><strong>{title}</strong></div><div className="topbar-right">
+    <div className="main-area"><header className={`topbar erp-topbar${topbarScrolled ? " is-scrolled" : ""}`}><div className="topbar-left"><button className="icon-btn menu-trigger" onClick={() => { if (mobile) setSidebarOpen(x => !x); else setSidebarCollapsed(c => !c); }} aria-label="Toggle navigation"><Menu size={19} /></button><span className="topbar-divider" /><nav aria-label="Breadcrumb" className="topbar-breadcrumb"><span className="breadcrumb">{activeNavLoc.group.label}</span><ChevronRight size={14} className="breadcrumb-chevron" aria-hidden="true" /><strong>{title}</strong></nav></div><div className="topbar-right">
       <button
         type="button"
         className="erp-search-trigger"
@@ -2357,14 +2429,18 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         onOpenApprovals={() => navigate("/payment/assistant")}
         onOpenLeads={() => navigate("/leads")}
       />
+      <ThemeToggleButton theme={theme} onToggle={toggleTheme} />
       <ErpUserMenu
         currentUser={currentUser}
         companyName={data?.settings.companyProfile.companyName || "Tamima Travel"}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        canOpenSettings={canOpenSettings}
         onOpenSettings={() => navigate("/settings")}
         onSignOut={() => void handleErpSignOut()}
       />
     </div></header>
-      <main className="content">{loading || !data ? <div className="loading-state"><div className="skeleton sk-title"/><div className="skeleton sk-block"/><div className="skeleton sk-block"/></div> : <div key={page} className="page-transition-stage">
+      <main className="content">{loading ? <PageLoadingState /> : !data ? <ErrorState title="Workspace unavailable" detail={loadError || "Could not load workspace data. Please try again."} onRetry={() => { setLoading(true); setLoadError(""); void refresh(true); }} /> : !canAccessCurrentPage ? <ErrorState title="Access restricted" detail={`Your current role (${(currentUser?.role || "viewer").toUpperCase()}) does not have permission to access this module. Contact an administrator if you need access.`} onRetry={() => navigate("/dashboard")} retryLabel="Back to Dashboard" /> : <div key={page} className="page-transition-stage">
         {page === "dashboard" && <div ref={dashboardAnimRef}>
           <div className="page-heading erp-dashboard-head">
             <div>
@@ -2389,7 +2465,9 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                   Classic
                 </button>
               </div>
-              <button className="btn btn-primary" onClick={() => setBookingModal(true)}><Plus size={16}/> New Booking</button>
+              {canCreateBooking && (
+                <button className="btn btn-primary" onClick={() => setBookingModal(true)}><Plus size={16}/> New Booking</button>
+              )}
             </div>
           </div>
 
@@ -2420,6 +2498,10 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 onNewBooking={() => setBookingModal(true)}
                 onOpenPayment={(dir) => openPayment(dir)}
                 onOpenBooking={(id) => openBookingDrawer(id, dashboardStatusBookings)}
+                userRole={currentUser?.role}
+                accessMatrix={accessMatrix}
+                canCreateBooking={canCreateBooking}
+                canRecordPayment={canRecordPayment}
               />
             </Suspense>
           ) : (
@@ -2458,7 +2540,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 statusFilter={dashboardBookingStatus}
                 onStatusFilterChange={setDashboardBookingStatus}
               />
-              <div className="dashboard-columns"><section className="panel"><div className="panel-heading"><div><h2>Recent bookings</h2><p>{dashboardBookingStatus !== "ALL" ? `${dashboardBookingStatus} bookings${globalDateRange.isFiltered ? ` in ${globalDateRange.label}` : ""} (${dashboardStatusBookings.length})` : globalDateRange.isFiltered ? `Bookings in ${globalDateRange.label} (${dashboardStatusBookings.length})` : "Latest bookings and their payment progress"}</p></div><div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}><select aria-label="Filter Booking Status" className={`filter-search-select compact ${dashboardBookingStatus !== "ALL" ? "is-active-filter" : ""}`} value={dashboardBookingStatus} onChange={(e) => setDashboardBookingStatus(e.target.value)}>{dashboardStatusOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.value === "ALL" ? `All Statuses (${opt.count})` : `${opt.label} (${opt.count})`}</option>)}</select><button className="text-link" onClick={() => navigate("/bookings")}>View all <ArrowRight size={15}/></button>{renderHideBtn("dashboard-recent-bookings", "Recent Bookings")}</div></div>{!hiddenSections["dashboard-recent-bookings"] && (<div className="compact-bookings">{dashboardStatusBookings.length ? dashboardStatusBookings.slice(0, 5).map(b => { const inProg = computeBookingSideProgress(b, allPayments, "in"); const outProg = computeBookingSideProgress(b, allPayments, "out"); return <button className="compact-booking" key={b.id} onClick={() => openBookingDrawer(b.id, dashboardStatusBookings)}><span className="service-tile"><ServiceIcon service={b.service}/></span><span className="booking-text"><strong>{b.description}</strong><small>{b.reference} · {partyName(b.clientId)}</small></span><span className="booking-end" style={{ fontVariantNumeric: "tabular-nums" }}><strong>{money(b.sell, sellCur(b))}</strong><span className="booking-badges"><Badge tone={getBookingStatusBadgeTone(b.status)}>{b.status}</Badge><Badge tone={inProg.isPaid ? "success" : inProg.isPartial ? "warning" : "neutral"}>{inProg.isPaid ? "Agent 100%" : `Agent ${formatPaymentPct(inProg.percentage)}`}</Badge><Badge tone={outProg.isPaid ? "success" : outProg.isPartial ? "warning" : "neutral"}>Vendor {formatPaymentPct(outProg.percentage)}</Badge></span></span></button>; }) : <div style={{ paddingBottom: "18px" }}><Empty title={dashboardBookingStatus !== "ALL" ? `No ${dashboardBookingStatus} bookings` : "No bookings in selected range"} detail={dashboardBookingStatus !== "ALL" && globalDateRange.isFiltered ? `No ${dashboardBookingStatus} bookings found within ${globalDateRange.label}.` : dashboardBookingStatus !== "ALL" ? "Try selecting another booking status or resetting the filter." : "Adjust or reset the global date range in the top toolbar."} />{(dashboardBookingStatus !== "ALL" || globalDateRange.isFiltered) && <div style={{ display: "flex", justifyContent: "center", gap: "8px" }}>{dashboardBookingStatus !== "ALL" && <button type="button" className="btn-reset-filters" onClick={() => setDashboardBookingStatus("ALL")}><RotateCcw size={12} /> Show All Statuses</button>}{globalDateRange.isFiltered && <button type="button" className="btn-reset-filters" onClick={() => applyGlobalDateRange("ALL")}><RotateCcw size={12} /> Reset Date Range</button>}</div>}</div>}</div>)}</section><section className="panel quick-panel"><div className="panel-heading"><div><h2>Quick actions</h2><p>Keep your operations moving</p></div>{renderHideBtn("dashboard-quick-actions", "Quick Actions")}</div>{!hiddenSections["dashboard-quick-actions"] && (<><button className="quick-action" onClick={() => setBookingModal(true)}><span className="quick-icon blue"><Plus size={18}/></span><span><strong>Create a booking</strong><small>Add a new service booking</small></span><ArrowRight size={16}/></button><button className="quick-action" onClick={() => openPayment("in")}><span className="quick-icon green"><ArrowDownLeft size={18}/></span><span><strong>Record Pay In</strong><small>Receive a client payment</small></span><ArrowRight size={16}/></button><button className="quick-action" onClick={() => openPayment("out")}><span className="quick-icon orange"><ArrowUpRight size={18}/></span><span><strong>Record Pay Out</strong><small>Pay a vendor or supplier</small></span><ArrowRight size={16}/></button><button className="quick-action" onClick={() => navigate("/leads")}><span className="quick-icon blue"><Target size={18}/></span><span><strong>Business Lead Tracker</strong><small>{leadSummary.countedRecords} counted leads · {leadSummary.actionRequiredCount} follow-up alert{leadSummary.actionRequiredCount === 1 ? "" : "s"}</small></span><ArrowRight size={16}/></button><div className="quick-summary"><div><span>{dashboardBookingStatus !== "ALL" ? `${dashboardBookingStatus} bookings` : globalDateRange.isFiltered ? "Bookings in range" : "Active bookings"}</span><strong>{dashboardStatusBookings.length}</strong></div><div><span>{globalDateRange.isFiltered ? "Transactions in range" : "Transactions"}</span><strong>{dashboardPayments.length}</strong></div></div></>)}</section></div>
+              <div className="dashboard-columns"><section className="panel"><div className="panel-heading"><div><h2>Recent bookings</h2><p>{dashboardBookingStatus !== "ALL" ? `${dashboardBookingStatus} bookings${globalDateRange.isFiltered ? ` in ${globalDateRange.label}` : ""} (${dashboardStatusBookings.length})` : globalDateRange.isFiltered ? `Bookings in ${globalDateRange.label} (${dashboardStatusBookings.length})` : "Latest bookings and their payment progress"}</p></div><div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}><select aria-label="Filter Booking Status" className={`filter-search-select compact ${dashboardBookingStatus !== "ALL" ? "is-active-filter" : ""}`} value={dashboardBookingStatus} onChange={(e) => setDashboardBookingStatus(e.target.value)}>{dashboardStatusOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.value === "ALL" ? `All Statuses (${opt.count})` : `${opt.label} (${opt.count})`}</option>)}</select><button className="text-link" onClick={() => navigate("/bookings")}>View all <ArrowRight size={15}/></button>{renderHideBtn("dashboard-recent-bookings", "Recent Bookings")}</div></div>{!hiddenSections["dashboard-recent-bookings"] && (<div className="compact-bookings">{dashboardStatusBookings.length ? dashboardStatusBookings.slice(0, 5).map(b => { const inProg = computeBookingSideProgress(b, allPayments, "in"); const outProg = computeBookingSideProgress(b, allPayments, "out"); return <button className="compact-booking" key={b.id} onClick={() => openBookingDrawer(b.id, dashboardStatusBookings)}><span className="service-tile"><ServiceIcon service={b.service}/></span><span className="booking-text"><strong>{b.description}</strong><small>{b.reference} · {partyName(b.clientId)}</small></span><span className="booking-end" style={{ fontVariantNumeric: "tabular-nums" }}><strong>{money(b.sell, sellCur(b))}</strong><span className="booking-badges"><Badge tone={getBookingStatusBadgeTone(b.status)}>{b.status}</Badge><Badge tone={inProg.isPaid ? "success" : inProg.isPartial ? "warning" : "neutral"}>{inProg.isPaid ? "Agent 100%" : `Agent ${formatPaymentPct(inProg.percentage)}`}</Badge><Badge tone={outProg.isPaid ? "success" : outProg.isPartial ? "warning" : "neutral"}>Vendor {formatPaymentPct(outProg.percentage)}</Badge></span></span></button>; }) : <div style={{ paddingBottom: "18px" }}><Empty title={dashboardBookingStatus !== "ALL" ? `No ${dashboardBookingStatus} bookings` : "No bookings in selected range"} detail={dashboardBookingStatus !== "ALL" && globalDateRange.isFiltered ? `No ${dashboardBookingStatus} bookings found within ${globalDateRange.label}.` : dashboardBookingStatus !== "ALL" ? "Try selecting another booking status or resetting the filter." : "Adjust or reset the global date range in the top toolbar."} />{(dashboardBookingStatus !== "ALL" || globalDateRange.isFiltered) && <div style={{ display: "flex", justifyContent: "center", gap: "8px" }}>{dashboardBookingStatus !== "ALL" && <button type="button" className="btn-reset-filters" onClick={() => setDashboardBookingStatus("ALL")}><RotateCcw size={12} /> Show All Statuses</button>}{globalDateRange.isFiltered && <button type="button" className="btn-reset-filters" onClick={() => applyGlobalDateRange("ALL")}><RotateCcw size={12} /> Reset Date Range</button>}</div>}</div>}</div>)}</section><section className="panel quick-panel"><div className="panel-heading"><div><h2>Quick actions</h2><p>Keep your operations moving</p></div>{renderHideBtn("dashboard-quick-actions", "Quick Actions")}</div>{!hiddenSections["dashboard-quick-actions"] && (<>{canCreateBooking && <button className="quick-action" onClick={() => setBookingModal(true)}><span className="quick-icon blue"><Plus size={18}/></span><span><strong>Create a booking</strong><small>Add a new service booking</small></span><ArrowRight size={16}/></button>}{canRecordPayment && <button className="quick-action" onClick={() => openPayment("in")}><span className="quick-icon green"><ArrowDownLeft size={18}/></span><span><strong>Record Pay In</strong><small>Receive a client payment</small></span><ArrowRight size={16}/></button>}{canRecordPayment && <button className="quick-action" onClick={() => openPayment("out")}><span className="quick-icon orange"><ArrowUpRight size={18}/></span><span><strong>Record Pay Out</strong><small>Pay a vendor or supplier</small></span><ArrowRight size={16}/></button>}{rolePerms.crmRead && <button className="quick-action" onClick={() => navigate("/leads")}><span className="quick-icon blue"><Target size={18}/></span><span><strong>Business Lead Tracker</strong><small>{leadSummary.countedRecords} counted leads · {leadSummary.actionRequiredCount} follow-up alert{leadSummary.actionRequiredCount === 1 ? "" : "s"}</small></span><ArrowRight size={16}/></button>}<div className="quick-summary"><div><span>{dashboardBookingStatus !== "ALL" ? `${dashboardBookingStatus} bookings` : globalDateRange.isFiltered ? "Bookings in range" : "Active bookings"}</span><strong>{dashboardStatusBookings.length}</strong></div><div><span>{globalDateRange.isFiltered ? "Transactions in range" : "Transactions"}</span><strong>{dashboardPayments.length}</strong></div></div></>)}</section></div>
             </>
           )}
         </div>}
@@ -2471,7 +2553,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           const dir = page === "pay-in" ? "in" : "out";
           const dirArchivedPayments = archivedVoidPayments.filter((p) => p.direction === dir);
           return <>
-          <div className="page-heading"><div><div className="eyebrow">PAYMENT / {page === "pay-in" ? "PAY IN" : "PAY OUT"}</div><h1>{page === "pay-in" ? "Pay In" : "Pay Out"}</h1><p>{page === "pay-in" ? "Record money received from clients and agents." : "Record payments made to vendors and suppliers."}</p></div><div className="action-row"><button type="button" className="btn btn-outline" onClick={() => setPaymentModal({ direction: "out", adminFeeOnlyMode: true })}><Plus size={15} /> Biaya Admin</button><Badge tone={page === "pay-in" ? "success" : "warning"}>{page === "pay-in" ? "Money received" : "Money paid"}</Badge></div></div><div className="form-layout"><section className="panel form-panel"><div className="panel-heading"><div><h2>New {page === "pay-in" ? "Pay In" : "Pay Out"}</h2><p>Amounts are converted to IDR using the actual rate you enter.</p></div>{renderHideBtn(`payment-form-${dir}`, `Form ${page === "pay-in" ? "Pay In" : "Pay Out"}`)}</div>{!hiddenSections[`payment-form-${dir}`] && <PaymentForm key={page} direction={dir} data={data} onSaved={onSaved}/>}</section><aside className="panel help-panel">{hiddenSections[`payment-help-${dir}`] ? (<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}><strong style={{ fontSize: "12.5px", color: "var(--navy)" }}>How it works</strong>{renderHideBtn(`payment-help-${dir}`, "Panduan Pembayaran", false)}</div>) : (<><div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "8px" }}><span className="help-icon"><CircleHelp size={20}/></span>{renderHideBtn(`payment-help-${dir}`, "Panduan Pembayaran", false)}</div><h3>How it works</h3><p>Link a payment to a booking to update its balance and status automatically.</p><div className="help-step"><span>01</span><div><strong>Choose a party & booking</strong><small>Only matching bookings are shown.</small></div></div><div className="help-step"><span>02</span><div><strong>Enter the actual rate</strong><small>Saved permanently with this payment.</small></div></div><div className="help-step"><span>03</span><div><strong>Centang &amp; note biaya admin</strong><small>History, account, booking and reports stay in sync.</small></div></div></>)}</aside></div><section className="panel table-panel"><div className="panel-heading"><div><h2>{page === "pay-in" ? "Pay In" : "Pay Out"} history</h2><p>All recorded {page === "pay-in" ? "receipts" : "disbursements"} · Mata uang fleksibel &amp; balance asal booking</p></div><div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}><button type="button" className={`btn ${draftTextToggle ? "btn-primary" : "btn-outline"}`} onClick={() => setDraftTextToggle(v => !v)} style={{ height: "32px", fontSize: "11px", padding: "0 10px", display: "inline-flex", alignItems: "center", gap: "5px" }} title="Toggle mode tombol Draft Text"><MessageSquareText size={14} /><span>Draft Text</span><span style={{ fontSize: "8.5px", fontWeight: 800, padding: "1px 4px", borderRadius: "8px", background: draftTextToggle ? "rgba(255,255,255,.22)" : "var(--navy-tint)", color: draftTextToggle ? "#FFFFFF" : "var(--navy)" }}>{draftTextToggle ? "ON" : "OFF"}</span></button><select aria-label="Filter Metode" className="filter-search-select" value={paymentMethodFilter} onChange={e => { setPaymentMethodFilter(e.target.value); setTablePage(1); }}><option value="ALL">Semua Metode</option><option value="Bank Transfer">Bank Transfer</option><option value="Cash">Cash</option><option value="Remittance">Remittance</option><option value="Card">Card</option><option value="Other">Other</option></select><SearchBox value={search} onChange={v => {setSearch(v); setTablePage(1);}} placeholder="Cari transaksi, deskripsi..." /><TableExportButton size="xs" disabled={!visiblePayments.length} getData={() => { const totalAdmDirIdr = dir === "out" ? visiblePayments.reduce((s, p) => s + (isRemittanceAdminFeePayment(p) ? num(p.baseAmount) : computePaymentAdminFeeBaseIdr(p)), 0) : 0; const totalBaseDirIdr = visiblePayments.filter(p => !isAgentAdminFeeChargePayment(p)).reduce((s, p) => s + num(p.baseAmount), 0); const totalNetDirIdr = visiblePayments.reduce((s, p) => s + computePaymentCashDeltaIdr(p), 0); const byCur = new Map<string, { amt: number; idr: number }>(); visiblePayments.forEach((p) => { if (isAgentAdminFeeChargePayment(p)) return; const c = (p.currency || "IDR").toUpperCase(); const slot = byCur.get(c) || { amt: 0, idr: 0 }; slot.amt += num(p.amount); slot.idr += num(p.baseAmount); byCur.set(c, slot); }); return { filename: `tamima-${page}-${today()}`, sheetName: page === "pay-in" ? "Pay In" : "Pay Out", title: page === "pay-in" ? "Riwayat Pay In (Multi-Kurs)" : "Riwayat Pay Out (Multi-Kurs)", subtitle: `${visiblePayments.length} transaksi · Total Biaya Admin: ${money(totalAdmDirIdr)}`, headers: ["No. Transaksi", "Tanggal", "Client / Vendor", "Booking Ref", "Akun Kas", "Sumber Dana", "Akun Tujuan", "Metode", "Mata Uang Bayar", "Nominal Bayar", "Kurs Transaksi", "Base IDR", "Mata Uang Asal Booking", "Nominal Tertagih (Asal)", "Ekuivalen Booking (Asal)", "Kurs Mata Uang Asal", "Sisa Balance (Asal)", "Biaya Admin (IDR)", "Note Biaya Admin", "Net Transaksi (IDR)", "Akun Penerima Biaya Admin", "Status", "Deskripsi"], rows: [...visiblePayments.map(p => { const isOut = p.direction === "out"; const isAgentCharge = isAgentAdminFeeChargePayment(p); const isChargedAgent = isOut && isPaymentAdminFeeChargedToAgent(p); const signMul = isAgentCharge ? -1 : 1; const b = p.bookingId != null ? bookingById.get(p.bookingId) : undefined; const isAdm = isRemittanceAdminFeePayment(p); const originCur = b && !isAdm ? (dir === "in" ? sellCur(b) : costCur(b)) : p.currency; const targetBill = b && !isAdm ? num(dir === "in" ? b.sell : b.hpp) : 0; const bookingPays = b && !isAdm ? allPayments.filter(x => x.bookingId === b.id) : undefined; const origRate = b && !isAdm ? resolveBookingOriginRate(b, dir, bookingPays) : num(p.actualRate || 1); const conv = b && !isAdm ? convertPaymentToOriginCurrency(p, originCur, origRate, targetBill) : null; const sideProg = b && !isAdm ? computeBookingSideProgress(b, allPayments, dir) : null; const feeIdr = isAdm ? num(p.baseAmount) : isOut ? computePaymentAdminFeeBaseIdr(p) : 0; const netIdr = computePaymentCashDeltaIdr(p); return [p.number, p.transactionDate, partyName(p.partyId), isAdm ? (String(p.notes || "").match(/\|REF:([^|\]]+)/)?.[1] ? `Ref ${String(p.notes || "").match(/\|REF:([^|\]]+)/)?.[1]} (Non-Tagihan)` : "Non-Booking") : bookingRef(p.bookingId), accountName(p.accountId), resolvePaymentSourceLabel(p, data?.parties || [], data?.accounts || []), resolvePaymentDestinationLabel(p, data?.parties || [], data?.accounts || []), p.method, p.currency, signMul * num(p.amount), num(p.actualRate), signMul * num(p.baseAmount), originCur, b && !isAdm ? targetBill : "", conv ? signMul * conv.convertedAmount : signMul * num(p.amount), conv ? conv.originRate : num(p.actualRate), sideProg ? sideProg.remainingOriginal : "", feeIdr, extractPaymentAdminFeeNote(p.notes) || "", netIdr, isAgentCharge ? "Potongan Pay In Agen" : isChargedAgent ? "Dibebankan ke Agen" : isOut && p.adminFeeAllocationAccountId ? accountName(p.adminFeeAllocationAccountId) : "", approvalBadge(p).label, p.description]; }), ...Array.from(byCur.entries()).map(([cur, v]) => [`RINGKASAN ${cur}`, "", "", "", "", "", "", "", cur, Math.round(v.amt * 100) / 100, "", Math.round(v.idr * 100) / 100, "", "", "", "", "", "", "", "", "", "SUMMARY", `Total ${page === "pay-in" ? "Pay In" : "Pay Out"} mata uang ${cur}`]), ["TOTAL BIAYA ADMIN (IDR)", "", "", "", "", "", "", "", "IDR", "", "", totalBaseDirIdr, "IDR", "", "", "", "", totalAdmDirIdr, "Centang & Note Tersinkron", totalNetDirIdr, dir === "out" ? "Akun Penerima Biaya Admin" : "Pay In Dihitung Utuh", "SUMMARY", dir === "out" ? "Total Biaya Admin Pay Out mengurangi net kas transaksi" : "Total Pay In dihitung penuh tanpa potongan biaya admin"]] }; }} />{renderHideBtn(`payment-history-${dir}`, `Riwayat ${page === "pay-in" ? "Pay In" : "Pay Out"}`)}</div></div>{!hiddenSections[`payment-history-${dir}`] && <>{transactionsTable()}{tablePagination()}</>}</section>
+          <div className="page-heading"><div><div className="eyebrow">PAYMENT / {page === "pay-in" ? "PAY IN" : "PAY OUT"}</div><h1>{page === "pay-in" ? "Pay In" : "Pay Out"}</h1><p>{page === "pay-in" ? "Record money received from clients and agents." : "Record payments made to vendors and suppliers."}</p></div><div className="action-row">{canRecordPayment && <button type="button" className="btn btn-outline" onClick={() => setPaymentModal({ direction: "out", adminFeeOnlyMode: true })}><Plus size={15} /> Biaya Admin</button>}<Badge tone={page === "pay-in" ? "success" : "warning"}>{page === "pay-in" ? "Money received" : "Money paid"}</Badge></div></div>{canRecordPayment && <div className="form-layout"><section className="panel form-panel"><div className="panel-heading"><div><h2>New {page === "pay-in" ? "Pay In" : "Pay Out"}</h2><p>Amounts are converted to IDR using the actual rate you enter.</p></div>{renderHideBtn(`payment-form-${dir}`, `Form ${page === "pay-in" ? "Pay In" : "Pay Out"}`)}</div>{!hiddenSections[`payment-form-${dir}`] && <PaymentForm key={page} direction={dir} data={data} onSaved={onSaved}/>}</section><aside className="panel help-panel">{hiddenSections[`payment-help-${dir}`] ? (<div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}><strong style={{ fontSize: "12.5px", color: "var(--navy)" }}>How it works</strong>{renderHideBtn(`payment-help-${dir}`, "Panduan Pembayaran", false)}</div>) : (<><div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "8px" }}><span className="help-icon"><CircleHelp size={20}/></span>{renderHideBtn(`payment-help-${dir}`, "Panduan Pembayaran", false)}</div><h3>How it works</h3><p>Link a payment to a booking to update its balance and status automatically.</p><div className="help-step"><span>01</span><div><strong>Choose a party & booking</strong><small>Only matching bookings are shown.</small></div></div><div className="help-step"><span>02</span><div><strong>Enter the actual rate</strong><small>Saved permanently with this payment.</small></div></div><div className="help-step"><span>03</span><div><strong>Centang &amp; note biaya admin</strong><small>History, account, booking and reports stay in sync.</small></div></div></>)}</aside></div>}<section className="panel table-panel"><div className="panel-heading"><div><h2>{page === "pay-in" ? "Pay In" : "Pay Out"} history</h2><p>All recorded {page === "pay-in" ? "receipts" : "disbursements"} · Mata uang fleksibel &amp; balance asal booking</p></div><div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}><button type="button" className={`btn ${draftTextToggle ? "btn-primary" : "btn-outline"}`} onClick={() => setDraftTextToggle(v => !v)} style={{ height: "32px", fontSize: "11px", padding: "0 10px", display: "inline-flex", alignItems: "center", gap: "5px" }} title="Toggle mode tombol Draft Text"><MessageSquareText size={14} /><span>Draft Text</span><span style={{ fontSize: "8.5px", fontWeight: 800, padding: "1px 4px", borderRadius: "8px", background: draftTextToggle ? "rgba(255,255,255,.22)" : "var(--navy-tint)", color: draftTextToggle ? "#FFFFFF" : "var(--navy)" }}>{draftTextToggle ? "ON" : "OFF"}</span></button><select aria-label="Filter Metode" className="filter-search-select" value={paymentMethodFilter} onChange={e => { setPaymentMethodFilter(e.target.value); setTablePage(1); }}><option value="ALL">Semua Metode</option><option value="Bank Transfer">Bank Transfer</option><option value="Cash">Cash</option><option value="Remittance">Remittance</option><option value="Card">Card</option><option value="Other">Other</option></select><SearchBox value={search} onChange={v => {setSearch(v); setTablePage(1);}} placeholder="Cari transaksi, deskripsi..." /><TableExportButton size="xs" disabled={!visiblePayments.length} getData={() => { const totalAdmDirIdr = dir === "out" ? visiblePayments.reduce((s, p) => s + (isRemittanceAdminFeePayment(p) ? num(p.baseAmount) : computePaymentAdminFeeBaseIdr(p)), 0) : 0; const totalBaseDirIdr = visiblePayments.filter(p => !isAgentAdminFeeChargePayment(p)).reduce((s, p) => s + num(p.baseAmount), 0); const totalNetDirIdr = visiblePayments.reduce((s, p) => s + computePaymentCashDeltaIdr(p), 0); const byCur = new Map<string, { amt: number; idr: number }>(); visiblePayments.forEach((p) => { if (isAgentAdminFeeChargePayment(p)) return; const c = (p.currency || "IDR").toUpperCase(); const slot = byCur.get(c) || { amt: 0, idr: 0 }; slot.amt += num(p.amount); slot.idr += num(p.baseAmount); byCur.set(c, slot); }); return { filename: `tamima-${page}-${today()}`, sheetName: page === "pay-in" ? "Pay In" : "Pay Out", title: page === "pay-in" ? "Riwayat Pay In (Multi-Kurs)" : "Riwayat Pay Out (Multi-Kurs)", subtitle: `${visiblePayments.length} transaksi · Total Biaya Admin: ${money(totalAdmDirIdr)}`, headers: ["No. Transaksi", "Tanggal", "Client / Vendor", "Booking Ref", "Akun Kas", "Sumber Dana", "Akun Tujuan", "Metode", "Mata Uang Bayar", "Nominal Bayar", "Kurs Transaksi", "Base IDR", "Mata Uang Asal Booking", "Nominal Tertagih (Asal)", "Ekuivalen Booking (Asal)", "Kurs Mata Uang Asal", "Sisa Balance (Asal)", "Biaya Admin (IDR)", "Note Biaya Admin", "Net Transaksi (IDR)", "Akun Penerima Biaya Admin", "Status", "Deskripsi"], rows: [...visiblePayments.map(p => { const isOut = p.direction === "out"; const isAgentCharge = isAgentAdminFeeChargePayment(p); const isChargedAgent = isOut && isPaymentAdminFeeChargedToAgent(p); const signMul = isAgentCharge ? -1 : 1; const b = p.bookingId != null ? bookingById.get(p.bookingId) : undefined; const isAdm = isRemittanceAdminFeePayment(p); const originCur = b && !isAdm ? (dir === "in" ? sellCur(b) : costCur(b)) : p.currency; const targetBill = b && !isAdm ? num(dir === "in" ? b.sell : b.hpp) : 0; const bookingPays = b && !isAdm ? allPayments.filter(x => x.bookingId === b.id) : undefined; const origRate = b && !isAdm ? resolveBookingOriginRate(b, dir, bookingPays) : num(p.actualRate || 1); const conv = b && !isAdm ? convertPaymentToOriginCurrency(p, originCur, origRate, targetBill) : null; const sideProg = b && !isAdm ? computeBookingSideProgress(b, allPayments, dir) : null; const feeIdr = isAdm ? num(p.baseAmount) : isOut ? computePaymentAdminFeeBaseIdr(p) : 0; const netIdr = computePaymentCashDeltaIdr(p); return [p.number, p.transactionDate, partyName(p.partyId), isAdm ? (String(p.notes || "").match(/\|REF:([^|\]]+)/)?.[1] ? `Ref ${String(p.notes || "").match(/\|REF:([^|\]]+)/)?.[1]} (Non-Tagihan)` : "Non-Booking") : bookingRef(p.bookingId), accountName(p.accountId), resolvePaymentSourceLabel(p, data?.parties || [], data?.accounts || []), resolvePaymentDestinationLabel(p, data?.parties || [], data?.accounts || []), p.method, p.currency, signMul * num(p.amount), num(p.actualRate), signMul * num(p.baseAmount), originCur, b && !isAdm ? targetBill : "", conv ? signMul * conv.convertedAmount : signMul * num(p.amount), conv ? conv.originRate : num(p.actualRate), sideProg ? sideProg.remainingOriginal : "", feeIdr, extractPaymentAdminFeeNote(p.notes) || "", netIdr, isAgentCharge ? "Potongan Pay In Agen" : isChargedAgent ? "Dibebankan ke Agen" : isOut && p.adminFeeAllocationAccountId ? accountName(p.adminFeeAllocationAccountId) : "", approvalBadge(p).label, p.description]; }), ...Array.from(byCur.entries()).map(([cur, v]) => [`RINGKASAN ${cur}`, "", "", "", "", "", "", "", cur, Math.round((v.amt * 100)) / 100, "", Math.round((v.idr * 100)) / 100, "", "", "", "", "", "", "", "", "", "SUMMARY", `Total ${page === "pay-in" ? "Pay In" : "Pay Out"} mata uang ${cur}`]), ["TOTAL BIAYA ADMIN (IDR)", "", "", "", "", "", "", "", "IDR", "", "", totalBaseDirIdr, "IDR", "", "", "", "", totalAdmDirIdr, "Centang & Note Tersinkron", totalNetDirIdr, dir === "out" ? "Akun Penerima Biaya Admin" : "Pay In Dihitung Utuh", "SUMMARY", dir === "out" ? "Total Biaya Admin Pay Out mengurangi net kas transaksi" : "Total Pay In dihitung penuh tanpa potongan biaya admin"]] }; }} />{renderHideBtn(`payment-history-${dir}`, `Riwayat ${page === "pay-in" ? "Pay In" : "Pay Out"}`)}</div></div>{!hiddenSections[`payment-history-${dir}`] && <>{transactionsTable()}{tablePagination()}</>}</section>
           {dirArchivedPayments.length > 0 && (
             <section className="panel table-panel" style={{ borderColor: "var(--line)", background: "var(--surface)" }}>
               <div className="panel-heading" style={{ cursor: "pointer" }} onClick={() => setShowPaymentArchive((v) => !v)}>
@@ -2552,7 +2634,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
               accountName={accountName}
               openPayment={openPayment}
               onNavigate={navigate}
-              onNewBooking={() => setBookingModal(true)}
+              onNewBooking={canCreateBooking ? () => setBookingModal(true) : undefined}
               initialBookingId={selectedBooking}
               initialDetailTab={selectedDetailTab}
               onSelectBooking={(id) => {
@@ -2616,10 +2698,12 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
               <h1>Remittance &amp; Penukaran Cash Riyal</h1>
               <p>Skema penukaran &amp; antar cash Riyal di Saudi: bayar langsung ke akun Remittance (kurs berlaku + biaya admin minimal), kirim detail billing &amp; invoice vendor, dan tagihan vendor otomatis berkurang tersinkron.</p>
             </div>
-            <div className="action-row">
-              <button className="btn btn-outline" onClick={()=>setRemitModal("new")}><Plus size={16}/> Add Remittance</button>
-              <button className="btn btn-primary" onClick={()=>setPaymentModal({ direction: "out", defaultMethod: "Remittance" })}><Plus size={16}/> Req Penukaran &amp; Antar Cash</button>
-            </div>
+            {canManageRemittance && (
+              <div className="action-row">
+                <button className="btn btn-outline" onClick={()=>setRemitModal("new")}><Plus size={16}/> Add Remittance</button>
+                <button className="btn btn-primary" onClick={()=>setPaymentModal({ direction: "out", defaultMethod: "Remittance" })}><Plus size={16}/> Req Penukaran &amp; Antar Cash</button>
+              </div>
+            )}
           </div>
           <section className="panel">
             <div className="panel-heading"><div><h2>Remittance partners</h2><p>{data.remittances.length} registered cash-delivery intermediaries</p></div>{renderHideBtn("remittance-partners", "Remittance Partners")}</div>
@@ -2642,7 +2726,9 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                         <span>Min Adm: {minAdm > 0 ? money(minAdm, r.adminFeeCurrency || "IDR") : "Tanpa minimum"} · Min Cash: {minSar > 0 ? `SAR ${minSar.toLocaleString("en-US")}` : "Bebas"}</span>
                         <span>{data.transfers.filter(t=>t.remittanceId===r.id).length} delivery legs (Auto-Sync Vendor)</span>
                       </div>
-                      <button className="icon-btn" aria-label={`Edit ${r.name}`} onClick={()=>setRemitModal(r)}><Settings2 size={15}/></button>
+                      {canManageRemittance && (
+                        <button className="icon-btn" aria-label={`Edit ${r.name}`} onClick={()=>setRemitModal(r)}><Settings2 size={15}/></button>
+                      )}
                     </div>
                   );
                 })}
@@ -2662,6 +2748,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
               jamaahManifests={jamaahManifests}
               currentUserRole={currentUser?.role}
               onNavigate={navigate}
+              onOpenBooking={(bookingId) => openBookingDrawer(bookingId, allBookings)}
               onToast={setToast}
             />
           </Suspense>
@@ -2669,6 +2756,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         {page === "travel-docs" && (
           <Suspense fallback={<LazyModuleFallback />}>
             <TravelDocsHub
+              initialTab={typeof window !== "undefined" ? parseTravelDocsTab(new URLSearchParams(window.location.search).get("tab")) : "overview"}
               currentUserRole={currentUser?.role}
               onNavigate={navigate}
               onOpenBooking={(bookingId) => openBookingDrawer(bookingId, allBookings)}
@@ -2710,6 +2798,15 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
             />
           </Suspense>
         )}
+        {page === "approvals" && (
+          <Suspense fallback={<LazyModuleFallback />}>
+            <ApprovalsOcrHub
+              currentUserRole={currentUser?.role}
+              onNavigate={navigate}
+              onToast={setToast}
+            />
+          </Suspense>
+        )}
         {page === "visa" && (
           <>
             <div className="page-heading">
@@ -2719,30 +2816,42 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 <p>Service bookings, client payments, vendor obligations, dan manajemen paket info Umroh.</p>
               </div>
               <div className="action-row" style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className={`btn ${visaPackageInfoToggle ? "btn-primary" : "btn-outline"}`}
-                  onClick={() => setVisaPackageInfoToggle(v => !v)}
-                  style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-                  title="Toggle form dan brosur paket info Umroh"
-                >
-                  <Sparkles size={15} />
-                  <span>Tambahkan Paket Info</span>
-                  <span style={{ fontSize: "9px", fontWeight: 800, padding: "1px 5px", borderRadius: "8px", background: visaPackageInfoToggle ? "#22c55e" : "#e2e8f0", color: visaPackageInfoToggle ? "#ffffff" : "#64748b" }}>
-                    {visaPackageInfoToggle ? "ON" : "OFF"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-outline"
-                  onClick={() => navigate("/travel-docs")}
-                >
-                  <FileText size={15} /> Visa Docs &amp; Vouchers
-                </button>
-                <button className="btn btn-primary" onClick={() => setBookingModal(true)}>
-                  <Plus size={16}/> New Booking
-                </button>
+                {canCreateBooking && (
+                  <button
+                    type="button"
+                    className={`btn ${visaPackageInfoToggle ? "btn-primary" : "btn-outline"}`}
+                    onClick={() => setVisaPackageInfoToggle(v => !v)}
+                    style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                    title="Toggle form dan brosur paket info Umroh"
+                  >
+                    <Sparkles size={15} />
+                    <span>Tambahkan Paket Info</span>
+                    <span style={{ fontSize: "9px", fontWeight: 800, padding: "1px 5px", borderRadius: "8px", background: visaPackageInfoToggle ? "#22c55e" : "#e2e8f0", color: visaPackageInfoToggle ? "#ffffff" : "#64748b" }}>
+                      {visaPackageInfoToggle ? "ON" : "OFF"}
+                    </span>
+                  </button>
+                )}
+                {canCreateBooking && (
+                  <button className="btn btn-primary" onClick={() => setBookingModal(true)}>
+                    <Plus size={16}/> New Booking
+                  </button>
+                )}
               </div>
+            </div>
+            <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700/80 dark:bg-[#0F1E36]">
+              <span className="font-semibold text-slate-500 dark:text-slate-400">Related workflows:</span>
+              <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/travel-docs?tab=visas")}>
+                <Stamp size={13} /> Visa Applications
+              </button>
+              <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/travel-docs?tab=documents")}>
+                <FileText size={13} /> Document Versions &amp; Expiry
+              </button>
+              <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/umrah")}>
+                <Users size={13} /> Umrah Ops
+              </button>
+              <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/storage")}>
+                <HardDrive size={13} /> Document Vault
+              </button>
             </div>
 
             {visaPackageInfoToggle && (
@@ -2761,8 +2870,19 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
               onSelect={(b, list) => openBookingDrawer(b.id, list || dashboardBookings.filter(x => x.service.toLowerCase() === "visa"))}
               openPayment={openPayment}
               onOpenVoucher={(b) => openBookingDocumentViewer("VOUCHER", b)}
+              onOpenDocs={(b) => openBookingDrawer(b.id, dashboardBookings.filter(x => x.service.toLowerCase() === "visa"), "parties-docs")}
               onRefresh={() => refresh(true)}
               onToast={setToast}
+              canCreateBooking={canCreateBooking}
+              canRecordPayment={canRecordPayment}
+              onNewBooking={() => setBookingModal(true)}
+              onNavigate={navigate}
+              emptyMeta={{
+                purpose: "Manage visa bookings, client billing, vendor obligations, and Umrah package info in one ledger.",
+                prerequisites: "Ensure Client/Agent and Visa Vendor records exist in Partners before creating a visa booking.",
+                relatedPath: "/travel-docs?tab=visas",
+                relatedLabel: "Open Visa Applications",
+              }}
             />
           </>
         )}
@@ -2793,21 +2913,60 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                     <FileText size={15} /> Ziarat Packages &amp; Vouchers
                   </button>
                 )}
-                <button className="btn btn-primary" onClick={() => setBookingModal(true)}>
-                  <Plus size={16}/> New Booking
-                </button>
+                {canCreateBooking && (
+                  <button className="btn btn-primary" onClick={() => setBookingModal(true)}>
+                    <Plus size={16}/> New Booking
+                  </button>
+                )}
               </div>
             </div>
+            {page === "other" && (
+              <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700/80 dark:bg-[#0F1E36]">
+                <span className="font-semibold text-slate-500 dark:text-slate-400">Related workflows:</span>
+                <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/travel-docs?tab=packages")}>
+                  <Layers size={13} /> Ziarat Packages
+                </button>
+                <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/travel-docs?tab=departures")}>
+                  <CalendarDays size={13} /> Departures
+                </button>
+                <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/travel-docs?tab=vouchers")}>
+                  <FileText size={13} /> Vouchers &amp; CL
+                </button>
+                <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/bookings")}>
+                  <ArrowRight size={13} /> All Bookings
+                </button>
+              </div>
+            )}
             <ServicePage
               bookings={dashboardBookings.filter(b => normalizeServiceKey(b.service) === SERVICE_PAGE_TO_KEY[page])}
               data={data}
               partyName={partyName}
-              onSelect={(b, list) => openBookingDrawer(b.id, list || dashboardBookings.filter(x => normalizeServiceKey(x.service) === SERVICE_PAGE_TO_KEY[page]))}
+              onSelect={(b, list) => openBookingDrawer(b.id, list || dashboardBookings.filter(x => normalizeServiceKey(b.service) === SERVICE_PAGE_TO_KEY[page]))}
               openPayment={openPayment}
               onOpenVoucher={(b) => openBookingDocumentViewer("VOUCHER", b)}
               onOpenMobilePass={(b) => setMobilePassBooking(b)}
+              onOpenDocs={(b) => openBookingDrawer(b.id, dashboardBookings.filter(x => normalizeServiceKey(x.service) === SERVICE_PAGE_TO_KEY[page]), "parties-docs")}
               onRefresh={() => refresh(true)}
               onToast={setToast}
+              canCreateBooking={canCreateBooking}
+              canRecordPayment={canRecordPayment}
+              onNewBooking={() => setBookingModal(true)}
+              onNavigate={navigate}
+              emptyMeta={
+                page === "other"
+                  ? {
+                      purpose: "Track handling, catering, city tour, lounge, and custom component bookings alongside client and vendor balances.",
+                      prerequisites: "Prepare Client/Agent and Vendor partners, or configure reusable templates in Ziarat Packages.",
+                      relatedPath: "/travel-docs?tab=packages",
+                      relatedLabel: "Open Ziarat Packages",
+                    }
+                  : {
+                      purpose: `Manage ${labels[page]} bookings, HPP & sell calculations, client receivables, and vendor payouts.`,
+                      prerequisites: "Ensure Client/Agent and Vendor records exist in Partners before adding a booking.",
+                      relatedPath: "/bookings",
+                      relatedLabel: "View All Bookings",
+                    }
+              }
             />
           </>
         )}
@@ -2867,7 +3026,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 <h1>Settings & Konfigurasi Sistem</h1>
                 <p>Identitas perusahaan, template invoice, parameter visa, chart of account, atau mulai dari awal dengan perusahaan baru.</p>
               </div>
-              {settingsTab === "accounts" && (
+              {settingsTab === "accounts" && canManageAccounts && (
                 <button className="btn btn-primary" onClick={() => setAccountModal("new")}><Plus size={16}/> Add account</button>
               )}
             </div>
@@ -2881,33 +3040,35 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 <Building2 size={15} />
                 <span>Profil & Branding</span>
               </button>
-              <button
-                type="button"
-                className={settingsTab === "new-company" ? "selected" : ""}
-                onClick={() => setSettingsTab("new-company")}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  fontWeight: 700,
-                  color: settingsTab === "new-company" ? "#ffffff" : "#dc2626",
-                }}
-              >
-                <Sparkles size={15} />
-                <span>Set as New Company (Mulai dari Awal)</span>
-                <span
+              {canRoleAccessSettingsTab("new-company", currentUser?.role, accessMatrix) && (
+                <button
+                  type="button"
+                  className={settingsTab === "new-company" ? "selected" : ""}
+                  onClick={() => setSettingsTab("new-company")}
                   style={{
-                    fontSize: "9px",
-                    padding: "1px 6px",
-                    borderRadius: "8px",
-                    background: settingsTab === "new-company" ? "rgba(255,255,255,0.25)" : "#fee2e2",
-                    color: settingsTab === "new-company" ? "#ffffff" : "#b91c1c",
-                    fontWeight: 800,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    fontWeight: 700,
+                    color: settingsTab === "new-company" ? "#ffffff" : "#dc2626",
                   }}
                 >
-                  NEW
-                </span>
-              </button>
+                  <Sparkles size={15} />
+                  <span>Set as New Company (Mulai dari Awal)</span>
+                  <span
+                    style={{
+                      fontSize: "9px",
+                      padding: "1px 6px",
+                      borderRadius: "8px",
+                      background: settingsTab === "new-company" ? "rgba(255,255,255,0.25)" : "#fee2e2",
+                      color: settingsTab === "new-company" ? "#ffffff" : "#b91c1c",
+                      fontWeight: 800,
+                    }}
+                  >
+                    NEW
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 className={settingsTab === "visa" ? "selected" : ""}
@@ -2944,6 +3105,35 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 <Wallet size={15} />
                 <span>Chart of Account</span>
               </button>
+              <button
+                type="button"
+                className={settingsTab === "policies" ? "selected" : ""}
+                onClick={() => setSettingsTab("policies")}
+                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+              >
+                <Settings2 size={15} />
+                <span>System & Policies</span>
+              </button>
+              {canRoleAccessSettingsTab("access", currentUser?.role, accessMatrix) && (
+                <button
+                  type="button"
+                  className={settingsTab === "access" ? "selected" : ""}
+                  onClick={() => setSettingsTab("access")}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                >
+                  <Users size={15} />
+                  <span>Users & Access</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={settingsTab === "entitlements" ? "selected" : ""}
+                onClick={() => setSettingsTab("entitlements")}
+                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+              >
+                <ShieldCheck size={15} />
+                <span>Subscription & Audit</span>
+              </button>
             </div>
             {settingsTab === "profile" && (
               <>
@@ -2964,7 +3154,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 />
               </>
             )}
-            {settingsTab === "new-company" && (
+            {settingsTab === "new-company" && canRoleAccessSettingsTab("new-company", currentUser?.role, accessMatrix) && (
               <SetAsNewCompanyPanel data={data} onSaved={onSaved} />
             )}
             {settingsTab === "visa" && (
@@ -2983,6 +3173,15 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 onNavigate={navigate}
               />
             )}
+            {(settingsTab === "policies" || settingsTab === "access" || settingsTab === "entitlements") && (
+              <Suspense fallback={<LazyModuleFallback />}>
+                <SettingsAdminHub
+                  mode={settingsTab}
+                  userRole={currentUser?.role || "viewer"}
+                  onToast={setToast}
+                />
+              </Suspense>
+            )}
             {settingsTab === "accounts" && (
               <div className="account-grid">
                 {["ASSET","INCOME","EXPENSE","LIABILITY"].map(type=>(
@@ -2998,10 +3197,10 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                       const assetBal = a.type === "ASSET" ? num(a.openingBalance) + allPayments.filter(p=>p.accountId===a.id).reduce((s,p)=>s+computePaymentCashDeltaIdr(p),0) : 0;
                       const expenseAlloc = a.type === "EXPENSE" ? allPayments.filter(p=>p.adminFeeAllocationAccountId===a.id).reduce((s,p)=>s+computeCompanyExpenseAdminFeeBaseIdr(p),0) : 0;
                       return (
-                      <button key={a.id} className="account-row" onClick={()=>setAccountModal(a)}>
+                      <button key={a.id} className="account-row" disabled={!canManageAccounts} onClick={()=>{ if (canManageAccounts) setAccountModal(a); }}>
                         <span className="account-code">{a.code}</span>
                         <span>{a.name}<small>{a.currency}{a.type === "ASSET" ? ` · ${money(assetBal)} base balance` : a.type === "EXPENSE" && (expenseAlloc !== 0 || isAdminFeeExpenseAccountCode(a.code)) ? ` · ${money(expenseAlloc)} admin ter-alokasi` : ""}</small></span>
-                        <Settings2 size={15}/>
+                        {canManageAccounts && <Settings2 size={15}/>}
                       </button>
                     );})}
                   </section>
@@ -3018,7 +3217,9 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 <h1>Chart of Account</h1>
                 <p>Simple accounts to organize where money comes from and where it goes.</p>
               </div>
-              <button className="btn btn-primary" onClick={() => setAccountModal("new")}><Plus size={16}/> Add account</button>
+              {canManageAccounts && (
+                <button className="btn btn-primary" onClick={() => setAccountModal("new")}><Plus size={16}/> Add account</button>
+              )}
             </div>
             <div className="account-grid">
               {["ASSET","INCOME","EXPENSE","LIABILITY"].map(type=>(
@@ -3034,10 +3235,10 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                     const assetBal = a.type === "ASSET" ? num(a.openingBalance) + allPayments.filter(p=>p.accountId===a.id).reduce((s,p)=>s+computePaymentCashDeltaIdr(p),0) : 0;
                     const expenseAlloc = a.type === "EXPENSE" ? allPayments.filter(p=>p.adminFeeAllocationAccountId===a.id).reduce((s,p)=>s+computeCompanyExpenseAdminFeeBaseIdr(p),0) : 0;
                     return (
-                    <button key={a.id} className="account-row" onClick={()=>setAccountModal(a)}>
+                    <button key={a.id} className="account-row" disabled={!canManageAccounts} onClick={()=>{ if (canManageAccounts) setAccountModal(a); }}>
                       <span className="account-code">{a.code}</span>
                       <span>{a.name}<small>{a.currency}{a.type === "ASSET" ? ` · ${money(assetBal)} base balance` : a.type === "EXPENSE" && (expenseAlloc !== 0 || isAdminFeeExpenseAccountCode(a.code)) ? ` · ${money(expenseAlloc)} admin ter-alokasi` : ""}</small></span>
-                      <Settings2 size={15}/>
+                      {canManageAccounts && <Settings2 size={15}/>}
                     </button>
                   );})}
                 </section>
@@ -3478,6 +3679,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 companyName={data.settings?.companyProfile?.companyName || "TAMIMA"}
                 onToast={setToast}
                 onRefreshWorkspace={() => refresh(true)}
+                onNavigate={navigate}
               />
             </Suspense>
           </>
@@ -3493,10 +3695,17 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         <CalendarDays size={18} />
         <span>Ops</span>
       </button>
-      <button type="button" className={`mobile-nav-btn ${activeNavLoc.group.id === "cash-desk" ? "active" : ""}`} onClick={() => navigate("/payment")}>
-        <Wallet size={18} />
-        <span>Cash Desk</span>
-      </button>
+      {rolePerms.financeRead ? (
+        <button type="button" className={`mobile-nav-btn ${activeNavLoc.group.id === "cash-desk" ? "active" : ""}`} onClick={() => navigate("/payment")}>
+          <Wallet size={18} />
+          <span>Cash Desk</span>
+        </button>
+      ) : (
+        <button type="button" className={`mobile-nav-btn ${page === "umrah" ? "active" : ""}`} onClick={() => navigate("/umrah")}>
+          <Stamp size={18} />
+          <span>Umrah</span>
+        </button>
+      )}
       <button type="button" className={`mobile-nav-btn ${page === "invoice" ? "active" : ""}`} onClick={() => navigate("/invoice")}>
         <FileText size={18} />
         <span>Invoice</span>
@@ -3517,6 +3726,8 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         leads={allLeads}
         partyName={partyName}
         formatMoney={money}
+        userRole={currentUser?.role}
+        accessMatrix={accessMatrix}
         onNavigate={navigate}
         onOpenBooking={(id) => openBookingDrawer(id, allBookings)}
       />
@@ -3804,7 +4015,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         />
       </Suspense>
     )}
-    {toast && <div role="status" className="toast"><Check size={17}/>{toast}<button onClick={()=>setToast("")} aria-label="Dismiss"><X size={15}/></button></div>}
+    {toast && <FeedbackToast message={toast} onDismiss={() => setToast("")} />}
   </div></MotionProvider>;
 }
 
@@ -11205,7 +11416,7 @@ function ServiceInlineHcnCell({booking,onSaved,onToast}:{booking:Booking;onSaved
   );
 }
 
-function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher,onOpenMobilePass,onRefresh,onToast}:{bookings:Booking[];data:Data;partyName:(id:number|null)=>string;onSelect:(b:Booking,list?:Booking[])=>void;openPayment:(d:"in"|"out",b?:Booking)=>void;onOpenVoucher?:(b:Booking)=>void;onOpenMobilePass?:(b:Booking)=>void;onRefresh?:()=>Promise<void>|void;onToast?:(m:string)=>void}) {
+function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher,onOpenMobilePass,onOpenDocs,onRefresh,onToast,canCreateBooking=true,canRecordPayment=true,onNewBooking,onNavigate,emptyMeta}:{bookings:Booking[];data:Data;partyName:(id:number|null)=>string;onSelect:(b:Booking,list?:Booking[])=>void;openPayment:(d:"in"|"out",b?:Booking)=>void;onOpenVoucher?:(b:Booking)=>void;onOpenMobilePass?:(b:Booking)=>void;onOpenDocs?:(b:Booking)=>void;onRefresh?:()=>Promise<void>|void;onToast?:(m:string)=>void;canCreateBooking?:boolean;canRecordPayment?:boolean;onNewBooking?:()=>void;onNavigate?:(path:string)=>void;emptyMeta?:{purpose:string;prerequisites:string;relatedPath?:string;relatedLabel?:string}}) {
   const [search, setSearch] = useState("");
   const [paymentStatus, setPaymentStatus] = useState("ALL");
   const [clientFilter, setClientFilter] = useState("ALL");
@@ -11456,12 +11667,17 @@ function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher
                   </td>
                   <td>
                     <div className="inline-actions">
+                      {onOpenDocs && (
+                        <button onClick={() => onOpenDocs(b)} title="Open booking documents & workflow links" style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                          <FileText size={12} /> Docs
+                        </button>
+                      )}
                       {onOpenMobilePass && isRouteRelevantForBooking(b) && (
                         <button onClick={() => onOpenMobilePass(b)} title="View Boarding Pass Mobile" style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}><Smartphone size={12} /> Mobile Pass</button>
                       )}
                       {onOpenVoucher && <button onClick={() => onOpenVoucher(b)} title="Cetak Voucher Reservasi tanpa informasi harga">Voucher</button>}
-                      <button onClick={() => openPayment("in", b)}>Pay In</button>
-                      <button onClick={() => openPayment("out", b)}>Pay Out</button>
+                      {canRecordPayment && <button onClick={() => openPayment("in", b)}>Pay In</button>}
+                      {canRecordPayment && <button onClick={() => openPayment("out", b)}>Pay Out</button>}
                     </div>
                   </td>
                 </tr>
@@ -11471,16 +11687,41 @@ function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher
           </table>
         </div>
       ) : (
-        <div style={{ padding: "30px 20px", textAlign: "center" }}>
-          <Empty
-            title={bookings.length ? "Tidak ada booking yang cocok" : "No bookings yet"}
-            detail={isFilterActive ? "Coba ubah kata kunci atau reset filter pencarian." : "Create a booking to start tracking this service."}
+        <div style={{ padding: "24px 16px" }}>
+          <EmptyState
+            icon={bookings.length ? <Search size={22} /> : <Layers size={22} />}
+            title={bookings.length ? "No matching bookings found" : "No bookings in this service yet"}
+            detail={
+              bookings.length
+                ? "Try adjusting your search keyword, payment status, or client filter."
+                : [
+                    emptyMeta?.purpose || "Create a booking to start tracking HPP, client payments, and vendor obligations for this service.",
+                    emptyMeta?.prerequisites,
+                  ]
+                    .filter(Boolean)
+                    .join(" ")
+            }
+            action={
+              isFilterActive ? (
+                <button type="button" onClick={resetFilters} className="btn btn-outline" style={{ fontSize: "12px" }}>
+                  <RotateCcw size={13} /> Reset Filter
+                </button>
+              ) : (
+                <>
+                  {canCreateBooking && onNewBooking && (
+                    <button type="button" onClick={onNewBooking} className="btn btn-primary" style={{ fontSize: "12px" }}>
+                      <Plus size={14} /> New Booking
+                    </button>
+                  )}
+                  {emptyMeta?.relatedPath && onNavigate && (
+                    <button type="button" onClick={() => onNavigate(emptyMeta.relatedPath!)} className="btn btn-outline" style={{ fontSize: "12px" }}>
+                      <ArrowRight size={13} /> {emptyMeta.relatedLabel || "Open related module"}
+                    </button>
+                  )}
+                </>
+              )
+            }
           />
-          {isFilterActive && (
-            <button type="button" onClick={resetFilters} className="btn btn-outline" style={{ margin: "12px auto 0", fontSize: "11px" }}>
-              <RotateCcw size={13} /> Reset Filter
-            </button>
-          )}
         </div>
       )}
     </section>

@@ -455,7 +455,7 @@ test("5. Remittance Pay Out defaults to 5920 when omitted, and honors explicit 5
       bookingId: bk.id,
       partyId: vendorId,
       currency: "SAR",
-      amount: 1000,
+      amount: 1100,
       actualRate: 4650,
       method: "Remittance",
       remittanceId,

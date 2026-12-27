@@ -41,7 +41,7 @@ function monthStartIso(): string {
  * remittance_transfers, fee_ledger, journal_entries, and accounting_audit_logs.
  * Zero duplicate payment or ledger tables.
  */
-cashDeskRouter.get('/overview', async (req, res) => {
+cashDeskRouter.get('/overview', requireRole('admin', 'finance'), async (req, res) => {
   try {
     const today = todayIso();
     const rawFrom = String(req.query.from || '').trim();

@@ -2,6 +2,7 @@ import { db } from "@/db";
 import {
   accountingAuditLogs,
   accounts,
+  approvalRequests,
   appSettings,
   bankStatementLines,
   bankStatements,
@@ -24,11 +25,30 @@ import {
   hhrTickets,
   journalEntries,
   journalLines,
+  ocrDocumentIntakes,
   parties,
   payments,
   remittances,
   remittanceTransfers,
+  serviceVouchers,
+  travelDocAuditLogs,
+  travelDocuments,
+  travelServiceCatalog,
+  umrahBusAssignments,
+  umrahBuses,
+  umrahFlights,
+  umrahGroups,
+  umrahHotelStays,
+  umrahHotels,
+  umrahOperationalCosts,
+  umrahPassengers,
+  umrahRoomAssignments,
+  umrahRooms,
+  umrahShirkas,
   users,
+  visaApplications,
+  ziaratDepartures,
+  ziaratPackages,
 } from "@/db/schema";
 import { asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
@@ -870,9 +890,52 @@ export async function getCompanyFullBackup() {
     db.select().from(hhrScanLog),
     db.select().from(hhrAuditLog),
   ]);
-  return {
-    backupVersion: 4,
-    timestamp: new Date().toISOString(),
+
+  const [
+    umShirkas,
+    umGroups,
+    umPassengers,
+    umHotels,
+    umStays,
+    umRooms,
+    umRoomAssigns,
+    umFlights,
+    umBuses,
+    umBusAssigns,
+    umCosts,
+    tvCatalog,
+    zrPackages,
+    zrDepartures,
+    vsApps,
+    tvDocs,
+    svcVouchers,
+    tvAuditLogs,
+    ocrIntakes,
+    aprRequests,
+  ] = await Promise.all([
+    db.select().from(umrahShirkas),
+    db.select().from(umrahGroups),
+    db.select().from(umrahPassengers),
+    db.select().from(umrahHotels),
+    db.select().from(umrahHotelStays),
+    db.select().from(umrahRooms),
+    db.select().from(umrahRoomAssignments),
+    db.select().from(umrahFlights),
+    db.select().from(umrahBuses),
+    db.select().from(umrahBusAssignments),
+    db.select().from(umrahOperationalCosts),
+    db.select().from(travelServiceCatalog),
+    db.select().from(ziaratPackages),
+    db.select().from(ziaratDepartures),
+    db.select().from(visaApplications),
+    db.select().from(travelDocuments),
+    db.select().from(serviceVouchers),
+    db.select().from(travelDocAuditLogs),
+    db.select().from(ocrDocumentIntakes),
+    db.select().from(approvalRequests),
+  ]);
+
+  const payload = {
     users: usrs,
     parties: pts,
     leads: leadsList,
@@ -902,6 +965,153 @@ export async function getCompanyFullBackup() {
     hhrOcrResults: hhrOcrs,
     hhrScanLog: hhrScans,
     hhrAuditLog: hhrAudits,
+    umrahShirkas: umShirkas,
+    umrahGroups: umGroups,
+    umrahPassengers: umPassengers,
+    umrahHotels: umHotels,
+    umrahHotelStays: umStays,
+    umrahRooms: umRooms,
+    umrahRoomAssignments: umRoomAssigns,
+    umrahFlights: umFlights,
+    umrahBuses: umBuses,
+    umrahBusAssignments: umBusAssigns,
+    umrahOperationalCosts: umCosts,
+    travelServiceCatalog: tvCatalog,
+    ziaratPackages: zrPackages,
+    ziaratDepartures: zrDepartures,
+    visaApplications: vsApps,
+    travelDocuments: tvDocs,
+    serviceVouchers: svcVouchers,
+    travelDocAuditLogs: tvAuditLogs,
+    ocrDocumentIntakes: ocrIntakes,
+    approvalRequests: aprRequests,
+  };
+
+  const tableCounts: Record<string, number> = Object.fromEntries(
+    Object.entries(payload).map(([k, rows]) => [k, Array.isArray(rows) ? rows.length : 0])
+  );
+  const checksumSha256 = createHash("sha256")
+    .update(JSON.stringify(payload))
+    .digest("hex");
+
+  return {
+    backupVersion: 5,
+    timestamp: new Date().toISOString(),
+    tableCount: Object.keys(payload).length,
+    tableCounts,
+    checksumSha256,
+    ...payload,
   };
 }
+
+export const REQUIRED_BACKUP_TABLES = [
+  "users",
+  "parties",
+  "leads",
+  "accounts",
+  "bookings",
+  "payments",
+  "documents",
+  "remittances",
+  "remittanceTransfers",
+  "settings",
+  "fxRates",
+  "fiscalPeriods",
+  "journalEntries",
+  "journalLines",
+  "feeLedger",
+  "fxRevaluations",
+  "bankStatements",
+  "bankStatementLines",
+  "accountingAuditLogs",
+  "hhrBookings",
+  "hhrPassengers",
+  "hhrTickets",
+  "hhrSourceDocuments",
+  "hhrQrAssets",
+  "hhrReconciliations",
+  "hhrReconciliationLog",
+  "hhrOcrResults",
+  "hhrScanLog",
+  "hhrAuditLog",
+  "umrahShirkas",
+  "umrahGroups",
+  "umrahPassengers",
+  "umrahHotels",
+  "umrahHotelStays",
+  "umrahRooms",
+  "umrahRoomAssignments",
+  "umrahFlights",
+  "umrahBuses",
+  "umrahBusAssignments",
+  "umrahOperationalCosts",
+  "travelServiceCatalog",
+  "ziaratPackages",
+  "ziaratDepartures",
+  "visaApplications",
+  "travelDocuments",
+  "serviceVouchers",
+  "travelDocAuditLogs",
+  "ocrDocumentIntakes",
+  "approvalRequests",
+] as const;
+
+export function verifyBackupPayloadIntegrity(backup: Record<string, unknown>): {
+  ok: boolean;
+  missingTables: string[];
+  checksumValid: boolean | null;
+  unbalancedPostedJournals: number[];
+  tableCounts: Record<string, number>;
+} {
+  const missingTables: string[] = [];
+  const tableCounts: Record<string, number> = {};
+  const payloadOnly: Record<string, unknown> = {};
+
+  for (const key of REQUIRED_BACKUP_TABLES) {
+    const val = backup[key];
+    if (!Array.isArray(val)) {
+      missingTables.push(key);
+    } else {
+      tableCounts[key] = val.length;
+      payloadOnly[key] = val;
+    }
+  }
+
+  let checksumValid: boolean | null = null;
+  if (typeof backup.checksumSha256 === "string" && missingTables.length === 0) {
+    const computed = createHash("sha256")
+      .update(JSON.stringify(payloadOnly))
+      .digest("hex");
+    checksumValid = computed === backup.checksumSha256;
+  }
+
+  const unbalancedPostedJournals: number[] = [];
+  if (Array.isArray(backup.journalEntries) && Array.isArray(backup.journalLines)) {
+    const totals = new Map<number, { dr: number; cr: number }>();
+    for (const line of backup.journalLines as Array<{ journalEntryId?: number; idrDebit?: string | number; idrCredit?: string | number }>) {
+      const jeId = Number(line.journalEntryId);
+      if (!Number.isFinite(jeId)) continue;
+      const cur = totals.get(jeId) || { dr: 0, cr: 0 };
+      cur.dr += Number(line.idrDebit || 0);
+      cur.cr += Number(line.idrCredit || 0);
+      totals.set(jeId, cur);
+    }
+    for (const je of backup.journalEntries as Array<{ id?: number; status?: string }>) {
+      if (String(je.status || "").toUpperCase() !== "POSTED") continue;
+      const jeId = Number(je.id);
+      const t = totals.get(jeId) || { dr: 0, cr: 0 };
+      if (Math.abs(t.dr - t.cr) >= 0.01) {
+        unbalancedPostedJournals.push(jeId);
+      }
+    }
+  }
+
+  const ok =
+    missingTables.length === 0 &&
+    checksumValid !== false &&
+    unbalancedPostedJournals.length === 0;
+
+  return { ok, missingTables, checksumValid, unbalancedPostedJournals, tableCounts };
+}
+
 

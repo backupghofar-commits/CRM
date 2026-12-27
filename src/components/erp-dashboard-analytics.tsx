@@ -18,7 +18,12 @@ import {
   normalizeServiceKey,
   getServiceDisplayLabel,
 } from "@/lib/calc";
-import { ERP_NAV_GROUPS } from "@/lib/erp-nav";
+import {
+  ERP_NAV_GROUPS,
+  filterNavGroupsForRole,
+  resolvePermissionsForRole,
+} from "@/lib/erp-nav";
+import type { AccessMatrix } from "@/lib/admin-settings";
 import type { GlobalDateRange } from "@/lib/date-range";
 
 export interface AnalyticsBookingLike {
@@ -73,6 +78,10 @@ interface ErpDashboardAnalyticsProps {
   assetBalance: number;
   formatMoney: (value: string | number, currency?: string) => string;
   partyName: (id: number | null) => string;
+  userRole?: string | null;
+  accessMatrix?: AccessMatrix | null;
+  canCreateBooking?: boolean;
+  canRecordPayment?: boolean;
   onNavigate: (path: string) => void;
   onNewBooking: () => void;
   onOpenPayment: (direction: "in" | "out") => void;
@@ -132,12 +141,24 @@ export function ErpDashboardAnalytics({
   assetBalance,
   formatMoney,
   partyName,
+  userRole,
+  accessMatrix,
+  canCreateBooking = true,
+  canRecordPayment = true,
   onNavigate,
   onNewBooking,
   onOpenPayment,
   onOpenBooking,
 }: ErpDashboardAnalyticsProps) {
   const [hoveredBucket, setHoveredBucket] = useState<string | null>(null);
+  const perms = useMemo(
+    () => resolvePermissionsForRole(userRole, accessMatrix),
+    [userRole, accessMatrix]
+  );
+  const visibleGroups = useMemo(
+    () => filterNavGroupsForRole(ERP_NAV_GROUPS, userRole, accessMatrix),
+    [userRole, accessMatrix]
+  );
 
   const netCashFlow = dashboardInTotal - dashboardOutTotal;
 
@@ -283,101 +304,123 @@ export function ErpDashboardAnalytics({
 
   return (
     <div className="space-y-5">
-      {/* Primary KPI row */}
+      {/* Primary KPI row (clickable drill-downs aligned to role permissions) */}
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500">
+        <button
+          type="button"
+          onClick={() => onNavigate(perms.financeRead ? "/payment/pay-in" : "/bookings")}
+          className="rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-emerald-400 dark:border-slate-700/80 dark:bg-[#0F1E36] dark:hover:border-emerald-500"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Total Pay In</span>
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
               <ArrowDownLeft size={16} />
             </span>
           </div>
-          <p className="mt-2 truncate font-mono text-xl font-bold text-slate-900 tabular-nums">
+          <p className="mt-2 truncate font-mono text-xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
             {formatMoney(dashboardInTotal)}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {globalDateRange.isFiltered ? `In ${globalDateRange.label}` : "All recorded receipts (IDR base)"}
+          <p className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span>{globalDateRange.isFiltered ? `In ${globalDateRange.label}` : "All recorded receipts (IDR base)"}</span>
+            <ArrowRight size={13} className="shrink-0 opacity-60" />
           </p>
-        </div>
+        </button>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500">
+        <button
+          type="button"
+          onClick={() => onNavigate(perms.financeRead ? "/payment/pay-out" : "/bookings")}
+          className="rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-[#FF5A00] dark:border-slate-700/80 dark:bg-[#0F1E36] dark:hover:border-[#FF7A1A]"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Total Pay Out</span>
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-orange-50 text-[#E04E00]">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-orange-50 text-[#E04E00] dark:bg-orange-950/60 dark:text-orange-300">
               <ArrowUpRight size={16} />
             </span>
           </div>
-          <p className="mt-2 truncate font-mono text-xl font-bold text-slate-900 tabular-nums">
+          <p className="mt-2 truncate font-mono text-xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
             {formatMoney(dashboardOutTotal)}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {globalDateRange.isFiltered ? `In ${globalDateRange.label}` : "All recorded disbursements (IDR base)"}
+          <p className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span>{globalDateRange.isFiltered ? `In ${globalDateRange.label}` : "All recorded disbursements (IDR base)"}</span>
+            <ArrowRight size={13} className="shrink-0 opacity-60" />
           </p>
-        </div>
+        </button>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500">
+        <button
+          type="button"
+          onClick={() => onNavigate(perms.financeRead ? "/cash-desk" : "/bookings")}
+          className="rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-[#002B8F] dark:border-slate-700/80 dark:bg-[#0F1E36] dark:hover:border-blue-400"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Cash &amp; Bank Balance</span>
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#EBF1FD] text-[#002B8F]">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#EBF1FD] text-[#002B8F] dark:bg-blue-950/60 dark:text-blue-300">
               <Wallet size={16} />
             </span>
           </div>
-          <p className="mt-2 truncate font-mono text-xl font-bold text-slate-900 tabular-nums">
+          <p className="mt-2 truncate font-mono text-xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
             {formatMoney(assetBalance)}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Net flow: <span className={`font-mono font-semibold ${netCashFlow >= 0 ? "text-emerald-700" : "text-rose-700"}`}>{netCashFlow >= 0 ? "+" : ""}{shortIdr(netCashFlow)}</span>
+          <p className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span>
+              Net flow: <span className={`font-mono font-semibold ${netCashFlow >= 0 ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400"}`}>{netCashFlow >= 0 ? "+" : ""}{shortIdr(netCashFlow)}</span>
+            </span>
+            <ArrowRight size={13} className="shrink-0 opacity-60" />
           </p>
-        </div>
+        </button>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500">
+        <button
+          type="button"
+          onClick={() => onNavigate(pendingApprovals > 0 ? "/approvals" : docAlertsCount > 0 ? "/storage" : "/leads")}
+          className="rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-slate-400 dark:border-slate-700/80 dark:bg-[#0F1E36] dark:hover:border-slate-500"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Action Queue</span>
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
               <FileText size={16} />
             </span>
           </div>
-          <p className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums">
+          <p className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
             {docAlertsCount + pendingApprovals + leadsActionCount}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {docCriticalCount} critical docs · {pendingApprovals} approvals · {leadsActionCount} leads
+          <p className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span>{docCriticalCount} critical docs · {pendingApprovals} approvals · {leadsActionCount} leads</span>
+            <ArrowRight size={13} className="shrink-0 opacity-60" />
           </p>
-        </div>
+        </button>
       </div>
 
       {/* Outstanding balances strip */}
       <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
         <button
           type="button"
-          onClick={() => onNavigate("/payment/pay-in")}
-          className="flex items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-left transition-colors hover:border-[#002B8F]"
+          onClick={() => onNavigate(perms.financeRead ? "/payment/pay-in" : "/bookings")}
+          className="flex items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-left transition-colors hover:border-[#002B8F] dark:border-slate-700/80 dark:bg-[#0F1E36] dark:hover:border-blue-400"
         >
           <div className="min-w-0">
-            <span className="text-xs font-medium text-slate-500">Client Outstanding (AR)</span>
-            <p className="mt-1 truncate font-mono text-base font-bold text-[#002B8F] tabular-nums">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Client Outstanding (AR)</span>
+            <p className="mt-1 truncate font-mono text-base font-bold text-[#002B8F] tabular-nums dark:text-blue-300">
               {dashboardReceivable}
             </p>
           </div>
-          <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-[#002B8F]">
-            <span>Collect</span>
+          <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-[#002B8F] dark:text-blue-300">
+            <span>{perms.financeRead ? "Collect" : "Bookings"}</span>
             <ArrowRight size={14} />
           </span>
         </button>
 
         <button
           type="button"
-          onClick={() => onNavigate("/payment/pay-out")}
-          className="flex items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-left transition-colors hover:border-[#FF5A00]"
+          onClick={() => onNavigate(perms.financeRead ? "/payment/pay-out" : "/bookings")}
+          className="flex items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-left transition-colors hover:border-[#FF5A00] dark:border-slate-700/80 dark:bg-[#0F1E36] dark:hover:border-[#FF7A1A]"
         >
           <div className="min-w-0">
-            <span className="text-xs font-medium text-slate-500">Vendor Outstanding (AP)</span>
-            <p className="mt-1 truncate font-mono text-base font-bold text-[#E04E00] tabular-nums">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Vendor Outstanding (AP)</span>
+            <p className="mt-1 truncate font-mono text-base font-bold text-[#E04E00] tabular-nums dark:text-orange-300">
               {dashboardPayable}
             </p>
           </div>
-          <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-[#E04E00]">
-            <span>Settle</span>
+          <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-[#E04E00] dark:text-orange-300">
+            <span>{perms.financeRead ? "Settle" : "Bookings"}</span>
             <ArrowRight size={14} />
           </span>
         </button>
@@ -385,15 +428,15 @@ export function ErpDashboardAnalytics({
 
       {/* Charts row: real cash flow bar comparison + collection status */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <section className="rounded-xl border border-slate-200 bg-white p-5 xl:col-span-8">
+        <section className="rounded-xl border border-slate-200 bg-white p-5 xl:col-span-8 dark:border-slate-700/80 dark:bg-[#0F1E36]">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 className="text-sm font-bold text-[#0A1628]">Cash Flow Movement</h2>
-              <p className="mt-0.5 text-xs text-slate-500">
+              <h2 className="text-sm font-bold text-[#0A1628] dark:text-slate-100">Cash Flow Movement</h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 Real Pay In vs Pay Out aggregated by {cashFlowSeries.mode === "day" ? "day" : "month"} (IDR base)
               </p>
             </div>
-            <div className="flex items-center gap-4 text-xs font-medium text-slate-600">
+            <div className="flex items-center gap-4 text-xs font-medium text-slate-600 dark:text-slate-300">
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-sm bg-[#002B8F]" />
                 Pay In
@@ -406,17 +449,21 @@ export function ErpDashboardAnalytics({
           </div>
 
           {cashFlowSeries.points.length === 0 ? (
-            <div className="mt-6 flex h-52 flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 text-center">
-              <p className="text-sm font-semibold text-slate-700">No payments in selected period</p>
-              <p className="mt-1 text-xs text-slate-500">Record a Pay In or Pay Out to populate cash flow analytics.</p>
-              <button
-                type="button"
-                onClick={() => onOpenPayment("in")}
-                className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#E04E00]"
-              >
-                <ArrowDownLeft size={14} />
-                <span>Record Pay In</span>
-              </button>
+            <div className="mt-6 flex h-52 flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 text-center dark:border-slate-700 dark:bg-[#0A1628]">
+              <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">No payments in selected period</p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {canRecordPayment ? "Record a Pay In or Pay Out to populate cash flow analytics." : "Adjust the global date filter to inspect recorded payment activity."}
+              </p>
+              {canRecordPayment && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPayment("in")}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#E04E00]"
+                >
+                  <ArrowDownLeft size={14} />
+                  <span>Record Pay In</span>
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -534,23 +581,27 @@ export function ErpDashboardAnalytics({
               </p>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5 border-t border-slate-100 pt-4">
-              <button
-                type="button"
-                onClick={onNewBooking}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#FF5A00] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#E04E00]"
-              >
-                <CalendarDays size={14} />
-                <span>New Booking</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenPayment("out")}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50"
-              >
-                <CreditCard size={14} />
-                <span>Pay Out</span>
-              </button>
+            <div className="grid grid-cols-2 gap-2.5 border-t border-slate-100 pt-4 dark:border-slate-700/80">
+              {canCreateBooking && (
+                <button
+                  type="button"
+                  onClick={onNewBooking}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#FF5A00] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#E04E00]"
+                >
+                  <CalendarDays size={14} />
+                  <span>New Booking</span>
+                </button>
+              )}
+              {canRecordPayment && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPayment("out")}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                >
+                  <CreditCard size={14} />
+                  <span>Pay Out</span>
+                </button>
+              )}
             </div>
           </div>
         </section>
@@ -558,19 +609,21 @@ export function ErpDashboardAnalytics({
 
       {/* Service Line Breakdown + Recent Bookings */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <section className="rounded-xl border border-slate-200 bg-white p-5 xl:col-span-5">
+        <section className="rounded-xl border border-slate-200 bg-white p-5 xl:col-span-5 dark:border-slate-700/80 dark:bg-[#0F1E36]">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <h2 className="text-sm font-bold text-[#0A1628]">Bookings by Service</h2>
-              <p className="mt-0.5 text-xs text-slate-500">Contract value estimate (IDR base)</p>
+              <h2 className="text-sm font-bold text-[#0A1628] dark:text-slate-100">Bookings by Service</h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">Contract value estimate (IDR base)</p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate("/payment/profit-loss")}
-              className="text-xs font-semibold text-[#002B8F] hover:underline"
-            >
-              P&amp;L Report
-            </button>
+            {perms.financeRead && (
+              <button
+                type="button"
+                onClick={() => onNavigate("/payment/profit-loss")}
+                className="text-xs font-semibold text-[#002B8F] hover:underline dark:text-blue-300"
+              >
+                P&amp;L Report
+              </button>
+            )}
           </div>
 
           {serviceStats.length === 0 ? (
@@ -623,14 +676,24 @@ export function ErpDashboardAnalytics({
           </div>
 
           {bookings.length === 0 ? (
-            <div className="mt-5 rounded-lg border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
-              No bookings recorded in the selected date filter.
+            <div className="mt-5 rounded-lg border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-[#0A1628] dark:text-slate-400">
+              <p className="font-semibold text-slate-700 dark:text-slate-200">No bookings recorded in the selected date filter.</p>
+              <p className="mt-1">Create a new booking or widen the global date range to see operational activity.</p>
+              {canCreateBooking && (
+                <button
+                  type="button"
+                  onClick={onNewBooking}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#E04E00]"
+                >
+                  <CalendarDays size={13} /> New Booking
+                </button>
+              )}
             </div>
           ) : (
             <div className="mt-3 overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead>
-                  <tr className="border-b border-slate-200 text-[11px] font-semibold text-slate-500">
+                  <tr className="border-b border-slate-200 text-[11px] font-semibold text-slate-500 dark:border-slate-700 dark:text-slate-400">
                     <th className="py-2 pr-3">Reference</th>
                     <th className="py-2 pr-3">Service</th>
                     <th className="py-2 pr-3">Client</th>
@@ -638,26 +701,26 @@ export function ErpDashboardAnalytics({
                     <th className="py-2 text-right">Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {bookings.slice(0, 6).map((b) => (
                     <tr
                       key={b.id}
                       onClick={() => onOpenBooking(b.id)}
-                      className="cursor-pointer transition-colors hover:bg-slate-50"
+                      className="cursor-pointer transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/60"
                     >
-                      <td className="py-2.5 pr-3 font-mono font-semibold text-[#002B8F] whitespace-nowrap">
+                      <td className="py-2.5 pr-3 font-mono font-semibold text-[#002B8F] whitespace-nowrap dark:text-blue-300">
                         {b.reference}
                       </td>
-                      <td className="py-2.5 pr-3 text-slate-700 whitespace-nowrap">
+                      <td className="py-2.5 pr-3 text-slate-700 whitespace-nowrap dark:text-slate-200">
                         {getServiceDisplayLabel(b.service)}
                       </td>
-                      <td className="max-w-[180px] truncate py-2.5 pr-3 text-slate-600">
+                      <td className="max-w-[180px] truncate py-2.5 pr-3 text-slate-600 dark:text-slate-300">
                         {partyName(b.clientId)}
                       </td>
-                      <td className="py-2.5 pr-3 text-right font-mono font-semibold text-slate-900 whitespace-nowrap tabular-nums">
+                      <td className="py-2.5 pr-3 text-right font-mono font-semibold text-slate-900 whitespace-nowrap tabular-nums dark:text-slate-100">
                         {formatMoney(b.sell, b.clientCurrency || b.currency || "IDR")}
                       </td>
-                      <td className="py-2.5 text-right text-slate-600 whitespace-nowrap">
+                      <td className="py-2.5 text-right text-slate-600 whitespace-nowrap dark:text-slate-300">
                         {b.status}
                       </td>
                     </tr>
@@ -669,23 +732,23 @@ export function ErpDashboardAnalytics({
         </section>
       </div>
 
-      {/* Reusable ERP Module Cards */}
+      {/* Reusable ERP Module Cards (filtered by role permissions) */}
       <section>
         <div className="mb-3 flex items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-bold text-[#0A1628]">ERP Modules</h2>
-            <p className="text-xs text-slate-500">Jump directly into any operational or financial workspace</p>
+            <h2 className="text-sm font-bold text-[#0A1628] dark:text-slate-100">ERP Modules</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Jump directly into any authorized operational or financial workspace</p>
           </div>
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {ERP_NAV_GROUPS.map((group) => {
+          {visibleGroups.map((group) => {
             const Icon = group.icon;
             return (
               <button
                 key={group.id}
                 type="button"
                 onClick={() => onNavigate(group.defaultPath)}
-                className="group flex h-full flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-[#FF5A00] hover:bg-[#FFFBF8]"
+                className="group flex h-full flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-[#FF5A00] hover:bg-[#FFFBF8] dark:border-slate-700/80 dark:bg-[#0F1E36] dark:hover:border-[#FF7A1A] dark:hover:bg-[#162947]"
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
@@ -694,10 +757,10 @@ export function ErpDashboardAnalytics({
                     </span>
                     <ArrowRight size={14} className="text-slate-300 transition-colors group-hover:text-[#FF5A00]" />
                   </div>
-                  <h3 className="mt-3 text-sm font-bold text-slate-900">{group.label}</h3>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-500">{group.description}</p>
+                  <h3 className="mt-3 text-sm font-bold text-slate-900 dark:text-slate-100">{group.label}</h3>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">{group.description}</p>
                 </div>
-                <p className="mt-3 border-t border-slate-100 pt-2.5 font-mono text-[11px] font-medium text-slate-600 tabular-nums">
+                <p className="mt-3 border-t border-slate-100 pt-2.5 font-mono text-[11px] font-medium text-slate-600 tabular-nums dark:border-slate-700/80 dark:text-slate-300">
                   {moduleMeta[group.id] || `${group.items.length} views`}
                 </p>
               </button>

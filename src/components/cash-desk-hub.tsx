@@ -20,6 +20,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api-auth";
+import { EmptyState, ErrorState, PageLoadingState } from "@/components/ui-states";
 import {
   safeCashDeskCsvCell,
   type AgingSummaryBuckets,
@@ -361,7 +362,22 @@ export function CashDeskHub({
                   <td className="px-3 py-2">{r.accountName}</td>
                   <td className="px-3 py-2">
                     <div className="font-semibold text-slate-900">{r.partyName}</div>
-                    <div className="text-[11px] text-slate-500">{r.bookingRef || "Non-booking"} · {r.method}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {r.bookingRef || "Non-booking"} · {r.method}
+                      {r.journalEntryId ? (
+                        <>
+                          {" · "}
+                          <button
+                            type="button"
+                            onClick={() => onNavigate("/payment/accounting")}
+                            className="font-mono font-semibold text-[#0f2547] hover:text-[#eb6c16] hover:underline"
+                            title="Inspect journal entry in Accounting & GL"
+                          >
+                            JE #{r.journalEntryId}
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
                   </td>
                   <td className="px-3 py-2 whitespace-nowrap">
                     <div>{fmtMoney(r.amount, r.currency)}</div>
@@ -473,10 +489,16 @@ export function CashDeskHub({
         </select>
       </div>
 
-      {error && <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">{error}</div>}
+      {error && (
+        <ErrorState
+          title="Unable to load Cash Desk data"
+          detail={error}
+          onRetry={() => void load()}
+        />
+      )}
 
       {loading && !data ? (
-        <div className="panel p-8 text-center text-xs text-slate-500">Loading Cash Desk ledger…</div>
+        <PageLoadingState label="Loading Cash Desk ledger..." />
       ) : !data ? null : (
         <>
           {tab === "cashbook" && renderLedgerTable(data.cashbook)}
@@ -563,7 +585,18 @@ export function CashDeskHub({
                             {r.feeBaseIdr > 0 && <div className="mt-0.5 text-[10px] text-slate-500">{fmtIdr(r.feeBaseIdr)}</div>}
                           </td>
                           <td className="px-3 py-2 text-[11px] text-slate-600">
-                            {r.journalNumber || (r.journalEntryId ? `JE #${r.journalEntryId}` : "—")}
+                            {r.journalNumber || r.journalEntryId ? (
+                              <button
+                                type="button"
+                                onClick={() => onNavigate("/payment/accounting")}
+                                className="font-mono font-semibold text-[#0f2547] hover:text-[#eb6c16] hover:underline"
+                                title="Inspect journal entry in Accounting & GL"
+                              >
+                                {r.journalNumber || `JE #${r.journalEntryId}`}
+                              </button>
+                            ) : (
+                              "—"
+                            )}
                             {(r.voidedByPaymentId || r.reversesPaymentId) && <div className="text-[10px] font-semibold text-rose-600">Void/Reversal</div>}
                           </td>
                         </tr>
@@ -666,7 +699,13 @@ export function CashDeskHub({
                           </td>
                           <td className="px-3 py-2">
                             <div className="font-semibold">{r.partyName}</div>
-                            <div className="text-[11px] text-slate-500">{r.bookingRef} · {r.service}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {onOpenBooking ? (
+                                <button type="button" onClick={() => onOpenBooking(r.bookingId)} className="font-mono font-semibold text-[#eb6c16] hover:underline">
+                                  {r.bookingRef}
+                                </button>
+                              ) : r.bookingRef} · {r.service}
+                            </div>
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap">
                             <div className="font-semibold">{r.daysOutstanding} days</div>
@@ -678,9 +717,11 @@ export function CashDeskHub({
                           </td>
                           <td className="px-3 py-2 text-slate-700">{r.recommendedAction}</td>
                           <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
-                            <button type="button" onClick={() => onNavigate("/payment/pay-in")} className="rounded bg-[#0f2547] px-2 py-1 text-[10px] font-semibold text-white hover:bg-[#1a3a6b]">
-                              Record Pay In
-                            </button>
+                            {currentUserRole !== "viewer" && (
+                              <button type="button" onClick={() => onNavigate("/payment/pay-in")} className="rounded bg-[#0f2547] px-2 py-1 text-[10px] font-semibold text-white hover:bg-[#1a3a6b]">
+                                Record Pay In
+                              </button>
+                            )}
                             {r.partyId && onOpenStatement && (
                               <button type="button" onClick={() => onOpenStatement(r.partyId!, "client")} className="rounded border border-slate-200 px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-100">
                                 Statement
@@ -698,14 +739,47 @@ export function CashDeskHub({
             </div>
           )}
 
-          {tab === "remittance-clearing" && (
+          {tab === "remittance-clearing" && (() => {
+            const discrepancies = data.remittanceClearing.filter((r) => !r.reconciled);
+            return (
             <div className="space-y-3">
               <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  <ShieldCheck size={14} className="mr-1 inline text-emerald-600" />
-                  Reconciles <strong>Gross</strong>, <strong>Admin Fee</strong>, and <strong>Net Remittance</strong> with explicit fee bearer. Vendor remittance fees are never automatically charged to clients.
-                </span>
-                <button type="button" className={btnOutline} onClick={() => onNavigate("/remittance")}>Open Remittance Center</button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    <ShieldCheck size={14} className="mr-1 inline text-emerald-600" />
+                    Reconciles <strong>Gross</strong>, <strong>Admin Fee</strong>, and <strong>Net Remittance</strong> with explicit fee bearer. Vendor remittance fees are never automatically charged to clients.
+                  </span>
+                  {discrepancies.length > 0 ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[10px] font-bold text-rose-700">
+                      <AlertTriangle size={11} /> {discrepancies.length} discrepancy item{discrepancies.length === 1 ? "" : "s"}
+                    </span>
+                  ) : data.remittanceClearing.length > 0 ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                      <CheckCircle2 size={11} /> All {data.remittanceClearing.length} legs reconciled
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className={btnOutline}
+                    disabled={data.remittanceClearing.length === 0}
+                    onClick={() =>
+                      exportCsv(
+                        `tamima-remittance-clearing-${toDate}.csv`,
+                        ["Payment No", "Sent Date", "Remittance", "Vendor", "Invoice Ref", "Gross IDR", "Admin Fee IDR", "Net Remit IDR", "Fee Bearer", "Reconciled", "Discrepancy Note", "Stage"],
+                        data.remittanceClearing.map((r) => [
+                          r.paymentNumber, r.sentDate, r.remittanceName, r.vendorName, r.invoiceReference || "",
+                          r.grossAmountIdr, r.adminFeeIdr, r.netRemittanceIdr, r.feeBearer, r.reconciled ? "YES" : "NO",
+                          r.discrepancyNote || "", r.workflowStage,
+                        ])
+                      )
+                    }
+                  >
+                    <Download size={13} /> Export CSV
+                  </button>
+                  <button type="button" className={btnOutline} onClick={() => onNavigate("/remittance")}>Open Remittance Center</button>
+                </div>
               </div>
               <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
                 <table className="w-full text-left text-xs">
@@ -762,13 +836,26 @@ export function CashDeskHub({
                         </tr>
                       ))}
                     {data.remittanceClearing.length === 0 && (
-                      <tr><td colSpan={7} className="px-4 py-6 text-center text-slate-400">No remittance transfer legs recorded yet.</td></tr>
+                      <tr>
+                        <td colSpan={7} className="px-4 py-6">
+                          <EmptyState
+                            title="No remittance transfer legs recorded yet"
+                            detail="Record a Pay Out using the Remittance method to track gross transfer, admin fee bearer, cash Riyal delivery to Saudi vendors, and clearing status."
+                            action={
+                              <button type="button" className={btnOutline} onClick={() => onNavigate("/remittance")}>
+                                Open Remittance Center
+                              </button>
+                            }
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
               </div>
             </div>
-          )}
+            );
+          })()}
         </>
       )}
     </div>

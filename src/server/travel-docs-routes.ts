@@ -1095,7 +1095,7 @@ travelDocsRouter.get('/vouchers/:id/pdf', async (req, res) => {
   }
 });
 
-travelDocsRouter.get('/audit-logs', async (req, res) => {
+travelDocsRouter.get('/audit-logs', requireRole('admin', 'finance'), async (req, res) => {
   try {
     await ensureTravelDocsSchema();
     const limit = Math.min(500, Math.max(20, Number(req.query.limit) || 200));

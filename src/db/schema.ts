@@ -1295,4 +1295,86 @@ export const travelDocAuditLogs = pgTable(
   ]
 );
 
+/* ==========================================================================
+   TAMIMA CENTRALIZED APPROVAL WORKFLOWS & AI/OCR INTAKE (MIGRATION 0004)
+   --------------------------------------------------------------------------
+   Preserves original uploaded documents immutably and enforces human review
+   before financial approval/posting. AI can never independently authorize.
+   ========================================================================== */
+
+export const ocrDocumentIntakes = pgTable(
+  "ocr_document_intakes",
+  {
+    id: serial("id").primaryKey(),
+    intakeCode: varchar("intake_code", { length: 48 }).notNull().unique(),
+    fileSha256: varchar("file_sha256", { length: 64 }).notNull(),
+    originalFileName: varchar("original_file_name", { length: 255 }).notNull(),
+    mimeType: varchar("mime_type", { length: 120 }).notNull(),
+    fileSizeBytes: integer("file_size_bytes").notNull(),
+    originalDataBase64: text("original_data_base64").notNull(),
+    pgDocumentId: integer("pg_document_id").references(() => documents.id, { onDelete: "set null" }),
+    linkedBookingId: integer("linked_booking_id").references(() => bookings.id, { onDelete: "set null" }),
+    documentClass: varchar("document_class", { length: 32 }).notNull().default("UNKNOWN"),
+    classificationConfidence: numeric("classification_confidence", { precision: 5, scale: 2 }).notNull().default("0"),
+    ocrEngine: varchar("ocr_engine", { length: 48 }).notNull().default("TESSERACT"),
+    meanConfidence: numeric("mean_confidence", { precision: 5, scale: 2 }),
+    rawText: text("raw_text").notNull().default(""),
+    qrPayloadsJson: text("qr_payloads_json").notNull().default("[]"),
+    extractedFieldsJson: text("extracted_fields_json").notNull().default("{}"),
+    correctedFieldsJson: text("corrected_fields_json"),
+    validationIssuesJson: text("validation_issues_json").notNull().default("[]"),
+    duplicateMatchJson: text("duplicate_match_json").notNull().default("[]"),
+    reviewStatus: varchar("review_status", { length: 32 }).notNull().default("NEEDS_REVIEW"),
+    reviewedByUid: varchar("reviewed_by_uid", { length: 128 }),
+    reviewedByEmail: varchar("reviewed_by_email", { length: 160 }),
+    reviewedAt: timestamp("reviewed_at"),
+    approvalRequestId: integer("approval_request_id"),
+    uploadedByUid: varchar("uploaded_by_uid", { length: 128 }),
+    uploadedByEmail: varchar("uploaded_by_email", { length: 160 }),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_ocr_intake_sha256").on(t.fileSha256),
+    index("idx_ocr_intake_status").on(t.reviewStatus),
+    index("idx_ocr_intake_class").on(t.documentClass),
+  ]
+);
+
+export const approvalRequests = pgTable(
+  "approval_requests",
+  {
+    id: serial("id").primaryKey(),
+    requestCode: varchar("request_code", { length: 48 }).notNull().unique(),
+    requestType: varchar("request_type", { length: 40 }).notNull(),
+    entityType: varchar("entity_type", { length: 32 }).notNull(),
+    entityId: integer("entity_id"),
+    referenceLabel: varchar("reference_label", { length: 120 }),
+    amountIdr: numeric("amount_idr", { precision: 20, scale: 2 }).notNull().default("0"),
+    currency: varchar("currency", { length: 10 }).notNull().default("IDR"),
+    title: varchar("title", { length: 220 }).notNull(),
+    summary: text("summary").notNull().default(""),
+    payloadJson: text("payload_json").notNull().default("{}"),
+    sourceOrigin: varchar("source_origin", { length: 24 }).notNull().default("MANUAL"),
+    ocrIntakeId: integer("ocr_intake_id").references(() => ocrDocumentIntakes.id, { onDelete: "set null" }),
+    requiredRole: varchar("required_role", { length: 24 }).notNull().default("finance"),
+    status: varchar("status", { length: 24 }).notNull().default("PENDING"),
+    requestedByUid: varchar("requested_by_uid", { length: 128 }).notNull(),
+    requestedByEmail: varchar("requested_by_email", { length: 160 }),
+    requestedAt: timestamp("requested_at").defaultNow().notNull(),
+    reviewedByUid: varchar("reviewed_by_uid", { length: 128 }),
+    reviewedByEmail: varchar("reviewed_by_email", { length: 160 }),
+    reviewedAt: timestamp("reviewed_at"),
+    decisionNote: text("decision_note"),
+    auditTrailJson: text("audit_trail_json").notNull().default("[]"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_approval_requests_status").on(t.status),
+    index("idx_approval_requests_type").on(t.requestType),
+    index("idx_approval_requests_entity").on(t.entityType, t.entityId),
+  ]
+);
+
 

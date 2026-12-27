@@ -89,6 +89,7 @@ import {
   saveSettings,
   setAsNewCompany,
   today,
+  verifyBackupPayloadIntegrity,
   type BrandingAssetKind,
   type CompanyProfile,
   type NewCompanyOptions,
@@ -170,6 +171,8 @@ import { travelDocsRouter } from './travel-docs-routes.ts';
 import { cashDeskRouter } from './cash-desk-routes.ts';
 import { accountingStatementsRouter } from './accounting-statements-routes.ts';
 import { managementReportsRouter } from './management-reports-routes.ts';
+import { approvalsOcrRouter } from './approvals-ocr-routes.ts';
+import { adminSettingsRouter } from './admin-settings-routes.ts';
 import { detectDuplicatePaymentAllocation } from '../lib/cash-desk.ts';
 import {
   buildClFromBooking,
@@ -396,6 +399,8 @@ apiRouter.use('/travel-docs', travelDocsRouter);
 apiRouter.use('/cash-desk', cashDeskRouter);
 apiRouter.use('/accounting/statements', accountingStatementsRouter);
 apiRouter.use('/management-reports', managementReportsRouter);
+apiRouter.use('/approvals', approvalsOcrRouter);
+apiRouter.use('/admin-settings', adminSettingsRouter);
 
 // Authenticated user session & RBAC administration
 apiRouter.get('/auth/me', (req, res) => {
@@ -6729,7 +6734,38 @@ apiRouter.post('/settings', requireRole('admin', 'finance'), async (req, res) =>
       }
       patch.hotelMaster = cleanedHotels;
     }
-    res.json({ settings: await saveSettings(patch, { assetMode: 'url' }) });
+    const savedSettings = await saveSettings(patch, { assetMode: 'url' });
+    const actor = getVerifiedActor(req);
+    const modifiedKeys = Object.keys(patch);
+    if (modifiedKeys.length > 0) {
+      try {
+        await db.insert(accountingAuditLogs).values({
+          entityType: 'SYSTEM_SETTINGS',
+          entityId: null,
+          action: 'LEGACY_SETTINGS_UPDATED',
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          beforeJson: null,
+          afterJson: JSON.stringify({ modifiedKeys }),
+          reason: `Updated settings: ${modifiedKeys.join(', ')}`,
+        });
+      } catch {
+        // Non-blocking audit log fallback to structured log below
+      }
+      logSecurityEvent({
+        level: 'info',
+        event: 'company_settings_updated',
+        requestId: extractRequestId(req.headers),
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        method: req.method,
+        path: req.originalUrl || req.path,
+        statusCode: 200,
+        detail: { modifiedKeys: modifiedKeys.join(',') },
+      });
+    }
+    res.json({ settings: savedSettings });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Unable to save settings.' });
@@ -6768,6 +6804,72 @@ apiRouter.get('/settings/backup', requireRole('admin'), async (req, res) => {
       detail: { err: sanitizeErrorMessage(error) },
     });
     res.status(500).json({ error: 'Gagal membuat file backup database.' });
+  }
+});
+
+// Read-only full backup integrity & GL balance verification (admin only)
+apiRouter.get('/settings/backup/verify', requireRole('admin'), async (req, res) => {
+  try {
+    const actor = getVerifiedActor(req);
+    const backup = await getCompanyFullBackup();
+    const report = verifyBackupPayloadIntegrity(backup as unknown as Record<string, unknown>);
+    const totalRows = Object.values(report.tableCounts).reduce(
+      (sum, count) => sum + Number(count || 0),
+      0
+    );
+    logSecurityEvent({
+      event: 'company_backup_verified',
+      requestId: extractRequestId(req.headers),
+      actorUid: actor.uid,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      method: req.method,
+      path: req.originalUrl || req.path,
+      statusCode: 200,
+      detail: {
+        backupVersion: backup.backupVersion,
+        tableCount: backup.tableCount,
+        totalRows,
+        ok: report.ok,
+        checksumValid: report.checksumValid,
+        missingTablesCount: report.missingTables.length,
+        unbalancedCount: report.unbalancedPostedJournals.length,
+      },
+    });
+    try {
+      await db.insert(accountingAuditLogs).values({
+        entityType: 'SYSTEM_SETTINGS',
+        entityId: null,
+        action: report.ok ? 'BACKUP_VERIFIED' : 'BACKUP_VERIFY_ATTENTION',
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+        beforeJson: null,
+        afterJson: JSON.stringify({
+          backupVersion: backup.backupVersion,
+          tableCount: backup.tableCount,
+          totalRows,
+          ok: report.ok,
+          checksumValid: report.checksumValid,
+          missingTablesCount: report.missingTables.length,
+          unbalancedCount: report.unbalancedPostedJournals.length,
+        }),
+        reason: report.ok
+          ? `Read-only backup integrity check passed (${backup.tableCount} tables, ${totalRows} rows, GL balanced)`
+          : `Read-only backup integrity check flagged issues (${report.missingTables.length} missing tables, ${report.unbalancedPostedJournals.length} unbalanced posted journals)`,
+      });
+    } catch (auditErr) {
+      console.error('Backup verify audit insert warning:', auditErr);
+    }
+    res.json({
+      backupVersion: backup.backupVersion,
+      timestamp: backup.timestamp,
+      tableCount: backup.tableCount,
+      checksumSha256: backup.checksumSha256,
+      ...report,
+    });
+  } catch (error) {
+    console.error('Backup verify error:', error);
+    res.status(500).json({ error: 'Unable to verify backup integrity.' });
   }
 });
 
@@ -9965,7 +10067,7 @@ apiRouter.post('/accounting/bank-reconciliations/:id/finalize', requireRole('adm
 });
 
 // 10 Financial Reports Endpoints (JSON + XLSX Export)
-apiRouter.get('/accounting/reports/:reportType/export.xlsx', async (req, res) => {
+apiRouter.get('/accounting/reports/:reportType/export.xlsx', requireRole('admin', 'finance'), async (req, res) => {
   try {
     await ensureSeed();
     const reportType = String(req.params.reportType || '').toLowerCase() as Phase5ReportType;
@@ -9998,7 +10100,7 @@ apiRouter.get('/accounting/reports/:reportType/export.xlsx', async (req, res) =>
   }
 });
 
-apiRouter.get('/accounting/reports/:reportType', async (req, res) => {
+apiRouter.get('/accounting/reports/:reportType', requireRole('admin', 'finance'), async (req, res) => {
   try {
     await ensureSeed();
     const reportType = String(req.params.reportType || '').toLowerCase() as Phase5ReportType;

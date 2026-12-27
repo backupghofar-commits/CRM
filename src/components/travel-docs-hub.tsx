@@ -46,6 +46,8 @@ import {
   type ZiaratDepartureItem,
   type ZiaratPackageItem,
 } from "@/lib/travel-docs";
+import { parseTravelDocsTab } from "@/lib/erp-nav";
+import { EmptyState, ErrorState, PageLoadingState } from "@/components/ui-states";
 
 type HubTab =
   | "overview"
@@ -202,7 +204,20 @@ export function TravelDocsHub({
   onOpenLegacyDoc,
   onToast,
 }: TravelDocsHubProps) {
-  const [tab, setTab] = useState<HubTab>(initialTab);
+  const [tab, setTab] = useState<HubTab>(() => {
+    if (typeof window !== "undefined") {
+      const qs = new URLSearchParams(window.location.search).get("tab");
+      if (qs) return parseTravelDocsTab(qs);
+    }
+    return initialTab;
+  });
+  const selectTab = useCallback((next: HubTab) => {
+    setTab(next);
+    if (typeof window !== "undefined" && window.location.pathname === "/travel-docs") {
+      const url = next === "overview" ? "/travel-docs" : `/travel-docs?tab=${encodeURIComponent(next)}`;
+      window.history.replaceState({}, "", url);
+    }
+  }, []);
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -233,8 +248,30 @@ export function TravelDocsHub({
   }, [load]);
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      const qs = new URLSearchParams(window.location.search).get("tab");
+      if (qs) {
+        setTab(parseTravelDocsTab(qs));
+        return;
+      }
+    }
     if (initialTab) setTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncFromUrl = () => {
+      if (window.location.pathname !== "/travel-docs") return;
+      const qs = new URLSearchParams(window.location.search).get("tab");
+      setTab(parseTravelDocsTab(qs));
+    };
+    window.addEventListener("popstate", syncFromUrl);
+    window.addEventListener("ais:navigate", syncFromUrl);
+    return () => {
+      window.removeEventListener("popstate", syncFromUrl);
+      window.removeEventListener("ais:navigate", syncFromUrl);
+    };
+  }, []);
 
   // Forms state
   const [pkgForm, setPkgForm] = useState({
@@ -383,13 +420,22 @@ export function TravelDocsHub({
         </div>
         <div className="action-row flex flex-wrap items-center gap-2">
           <button type="button" className={btnOutline} onClick={() => onNavigate("/visa")}>
-            <Stamp size={14} /> Visa Bookings &amp; Paket Info
+            <Stamp size={14} /> Visa Bookings
           </button>
-          <button type="button" className={btnOutline} onClick={() => onNavigate("/invoice")}>
-            <FileText size={14} /> Invoices &amp; Legacy Docs
+          <button type="button" className={btnOutline} onClick={() => onNavigate("/other")}>
+            <MapPin size={14} /> Ziarat &amp; City Tour
           </button>
           <button type="button" className={btnOutline} onClick={() => onNavigate("/umrah")}>
             <PackageCheck size={14} /> Umrah Ops
+          </button>
+          <button type="button" className={btnOutline} onClick={() => onNavigate("/storage")}>
+            <FileText size={14} /> Document Vault
+          </button>
+          <button type="button" className={btnOutline} onClick={() => onNavigate("/bookings")}>
+            <CalendarDays size={14} /> All Bookings
+          </button>
+          <button type="button" className={btnOutline} onClick={() => onNavigate("/invoice")}>
+            <FileText size={14} /> Invoices &amp; Legacy Docs
           </button>
           <button type="button" className={btnOutline} onClick={() => void load()} disabled={loading}>
             <RefreshCw size={14} className={loading ? "animate-spin" : ""} /> Refresh
@@ -406,7 +452,7 @@ export function TravelDocsHub({
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
+              onClick={() => selectTab(item.id)}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
                 active ? "bg-[#0f2547] text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
               }`}
@@ -442,14 +488,22 @@ export function TravelDocsHub({
         </div>
       )}
 
-      {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
-          {error}
+      {error && data && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+          <span>{error}</span>
+          <button type="button" onClick={() => void load()} className="font-semibold underline">Retry</button>
         </div>
       )}
 
       {loading && !data ? (
-        <div className="panel p-8 text-center text-xs text-slate-500">Loading Ziarat, Visa &amp; Travel Documents…</div>
+        <PageLoadingState label="Loading Ziarat, Visa & Travel Documents…" />
+      ) : error && !data ? (
+        <ErrorState
+          title="Travel Docs unavailable"
+          detail={error}
+          onRetry={() => void load()}
+          retryLabel="Retry"
+        />
       ) : !data || !summary ? null : (
         <>
           {/* ================= OVERVIEW TAB ================= */}
@@ -632,7 +686,19 @@ export function TravelDocsHub({
                         );
                       })}
                     {data.packages.length === 0 && (
-                      <tr><td colSpan={8} className="px-4 py-6 text-center text-slate-400">No Ziarat packages created yet.</td></tr>
+                      <tr>
+                        <td colSpan={8} className="px-4 py-6">
+                          <EmptyState
+                            title="No Ziarat packages created yet"
+                            detail="Packages define city itineraries, provider costs (HPP), and customer sell prices separately before scheduling departures."
+                            action={
+                              <button type="button" className={btnOutline} onClick={() => onNavigate("/umrah")}>
+                                Manage Shirkas &amp; Providers
+                              </button>
+                            }
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -718,7 +784,14 @@ export function TravelDocsHub({
                         </tr>
                       ))}
                     {data.catalog.length === 0 && (
-                      <tr><td colSpan={7} className="px-4 py-6 text-center text-slate-400">No service catalog items yet.</td></tr>
+                      <tr>
+                        <td colSpan={7} className="px-4 py-6">
+                          <EmptyState
+                            title="No service catalog items yet"
+                            detail="Catalog entries standardize required documents, validity days, HPP, and sell rates for Ziarat, visas, and add-on services."
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -734,6 +807,10 @@ export function TravelDocsHub({
                   className="rounded-xl border border-slate-200 bg-white p-4 space-y-3"
                   onSubmit={(e) => {
                     e.preventDefault();
+                    if (depForm.returnDate < depForm.departureDate) {
+                      onToast("Return date cannot be earlier than departure date.");
+                      return;
+                    }
                     void submitJson(
                       "/api/travel-docs/departures",
                       "POST",
@@ -818,7 +895,21 @@ export function TravelDocsHub({
                         );
                       })}
                     {data.departures.length === 0 && (
-                      <tr><td colSpan={6} className="px-4 py-6 text-center text-slate-400">No departures scheduled yet.</td></tr>
+                      <tr>
+                        <td colSpan={6} className="px-4 py-6">
+                          <EmptyState
+                            title="No departures scheduled yet"
+                            detail="Schedule a Ziarat departure by selecting an existing package, date range, pax quota, and optional booking link."
+                            action={
+                              data.packages.length === 0 ? (
+                                <button type="button" className={btnPrimary} onClick={() => selectTab("packages")}>
+                                  Create Ziarat Package First
+                                </button>
+                              ) : undefined
+                            }
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -911,11 +1002,29 @@ export function TravelDocsHub({
                           <tr key={v.id}>
                             <td className="px-3 py-2">
                               <div className="font-mono text-[11px] font-semibold">{v.applicationCode}</div>
-                              {bk && <span className="text-[11px] text-[#eb6c16] font-semibold">{bk.reference}</span>}
+                              {bk && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenBooking?.(bk.id)}
+                                  className="text-[11px] font-semibold text-[#eb6c16] hover:underline"
+                                >
+                                  {bk.reference}
+                                </button>
+                              )}
                             </td>
                             <td className="px-3 py-2">
                               <div className="font-semibold">{v.applicantName}</div>
-                              <div className="text-[11px] text-slate-500">{v.passportNumber || "No passport"} · {v.nationality || "—"}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {v.passportNumber || "No passport"} · {v.nationality || "—"}
+                                {v.passengerId ? (
+                                  <>
+                                    {" · "}
+                                    <button type="button" onClick={() => onNavigate("/umrah")} className="font-semibold text-[#0f2547] hover:underline">
+                                      Jamaah
+                                    </button>
+                                  </>
+                                ) : null}
+                              </div>
                             </td>
                             <td className="px-3 py-2">
                               <div>{v.visaType}</div>
@@ -947,7 +1056,20 @@ export function TravelDocsHub({
                         );
                       })}
                     {data.visaApplications.length === 0 && (
-                      <tr><td colSpan={6} className="px-4 py-6 text-center text-slate-400">No visa applications yet.</td></tr>
+                      <tr>
+                        <td colSpan={6} className="px-4 py-6">
+                          <EmptyState
+                            title="No visa applications yet"
+                            detail="Link an existing booking and optionally reuse a registered Jamaah passenger to track MOFA, issuance, expiry, and HPP vs sell price."
+                            action={
+                              <div className="flex flex-wrap justify-center gap-2">
+                                <button type="button" className={btnOutline} onClick={() => onNavigate("/visa")}>Visa Bookings</button>
+                                <button type="button" className={btnOutline} onClick={() => onNavigate("/umrah")}>Umrah Passengers</button>
+                              </div>
+                            }
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -1028,7 +1150,14 @@ export function TravelDocsHub({
                             <td className="px-3 py-2">
                               <div className="font-semibold">{d.title}</div>
                               <div className="text-[11px] text-slate-500">
-                                {bookingMap.get(d.bookingId)?.reference || `BK-${d.bookingId}`} {d.documentNumber ? `· #${d.documentNumber}` : ""}
+                                {bookingMap.get(d.bookingId) ? (
+                                  <button type="button" onClick={() => onOpenBooking?.(d.bookingId)} className="font-semibold text-[#eb6c16] hover:underline">
+                                    {bookingMap.get(d.bookingId)?.reference}
+                                  </button>
+                                ) : (
+                                  `BK-${d.bookingId}`
+                                )}
+                                {d.documentNumber ? ` · #${d.documentNumber}` : ""}
                               </div>
                             </td>
                             <td className="px-3 py-2">
@@ -1069,7 +1198,19 @@ export function TravelDocsHub({
                         );
                       })}
                     {data.documents.length === 0 && (
-                      <tr><td colSpan={5} className="px-4 py-6 text-center text-slate-400">No tracked travel/visa documents yet.</td></tr>
+                      <tr>
+                        <td colSpan={5} className="px-4 py-6">
+                          <EmptyState
+                            title="No tracked travel or visa documents yet"
+                            detail="Link an existing booking and optional uploaded file from Document Vault to track verification status, version history, and expiry alerts."
+                            action={
+                              <button type="button" className={btnOutline} onClick={() => onNavigate("/storage")}>
+                                Open Document Vault
+                              </button>
+                            }
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -1122,7 +1263,19 @@ export function TravelDocsHub({
                       );
                     })}
                     {data.shirkasRef.length === 0 && (
-                      <tr><td colSpan={6} className="px-4 py-6 text-center text-slate-400">No shirkas added yet. Create one inside Umrah Operations → Shirkas.</td></tr>
+                      <tr>
+                        <td colSpan={6} className="px-4 py-6">
+                          <EmptyState
+                            title="No Shirkas linked yet"
+                            detail="Shirkas are managed inside Umrah Operations and reused here to track Ziarat packages, visa applications, and provider HPP totals."
+                            action={
+                              <button type="button" className={btnPrimary} onClick={() => onNavigate("/umrah")}>
+                                Open Umrah Operations → Shirkas
+                              </button>
+                            }
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -1198,7 +1351,16 @@ export function TravelDocsHub({
                           </td>
                           <td className="px-3 py-2">
                             <div className="font-semibold">{v.title}</div>
-                            <div className="text-[11px] text-slate-500">{bookingMap.get(v.bookingId)?.reference || `BK-${v.bookingId}`} · {v.paxCount} pax</div>
+                            <div className="text-[11px] text-slate-500">
+                              {bookingMap.get(v.bookingId) ? (
+                                <button type="button" onClick={() => onOpenBooking?.(v.bookingId)} className="font-semibold text-[#eb6c16] hover:underline">
+                                  {bookingMap.get(v.bookingId)?.reference}
+                                </button>
+                              ) : (
+                                `BK-${v.bookingId}`
+                              )}{" "}
+                              · {v.paxCount} pax
+                            </div>
                           </td>
                           <td className="px-3 py-2">
                             <div>{v.serviceDate || "—"}</div>
@@ -1240,7 +1402,19 @@ export function TravelDocsHub({
                         </tr>
                       ))}
                     {data.vouchers.length === 0 && (
-                      <tr><td colSpan={5} className="px-4 py-6 text-center text-slate-400">No service vouchers or confirmation documents issued yet.</td></tr>
+                      <tr>
+                        <td colSpan={5} className="px-4 py-6">
+                          <EmptyState
+                            title="No service vouchers or confirmation documents issued yet"
+                            detail="Issue a customer-safe printable voucher or confirmation letter linked to an existing booking. HPP stays hidden on customer PDFs."
+                            action={
+                              <button type="button" className={btnOutline} onClick={() => onNavigate("/invoice")}>
+                                Open Invoices &amp; Legacy Docs
+                              </button>
+                            }
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>
@@ -1285,7 +1459,14 @@ export function TravelDocsHub({
                         </tr>
                       ))}
                     {data.auditLogs.length === 0 && (
-                      <tr><td colSpan={5} className="px-4 py-6 text-center text-slate-400">No audit history recorded yet.</td></tr>
+                      <tr>
+                        <td colSpan={5} className="px-4 py-6">
+                          <EmptyState
+                            title="No audit history recorded yet"
+                            detail="Every creation, revision, and status change across packages, departures, visa applications, documents, and vouchers is logged automatically here."
+                          />
+                        </td>
+                      </tr>
                     )}
                   </tbody>
                 </table>

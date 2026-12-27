@@ -471,7 +471,7 @@ test("H-03: computeStatementData normalizes mixed currencies to IDR and keeps si
 
 test("C-03: getCompanyFullBackup includes core ERP, documents, and all HHR tables", async () => {
   const backup = (await getCompanyFullBackup()) as Record<string, unknown>;
-  assert.equal(backup.backupVersion, 3);
+  assert.equal(backup.backupVersion, 5);
   const expectedKeys = [
     "settings",
     "parties",
@@ -491,6 +491,26 @@ test("C-03: getCompanyFullBackup includes core ERP, documents, and all HHR table
     "hhrOcrResults",
     "hhrScanLog",
     "hhrAuditLog",
+    "umrahShirkas",
+    "umrahGroups",
+    "umrahPassengers",
+    "umrahHotels",
+    "umrahHotelStays",
+    "umrahRooms",
+    "umrahRoomAssignments",
+    "umrahFlights",
+    "umrahBuses",
+    "umrahBusAssignments",
+    "umrahOperationalCosts",
+    "travelServiceCatalog",
+    "ziaratPackages",
+    "ziaratDepartures",
+    "visaApplications",
+    "travelDocuments",
+    "serviceVouchers",
+    "travelDocAuditLogs",
+    "ocrDocumentIntakes",
+    "approvalRequests",
   ];
   for (const key of expectedKeys) {
     assert.ok(Array.isArray(backup[key]), `Expected array property ${key} in backup export`);
@@ -518,7 +538,7 @@ test("Live Server API regression checks (health, workspace, backup, payout guard
   const backupRes = await fetch(`${baseUrl}/api/settings/backup`);
   assert.equal(backupRes.status, 200);
   const backupJson = (await backupRes.json()) as Record<string, unknown>;
-  assert.equal(backupJson.backupVersion, 3);
+  assert.equal(backupJson.backupVersion, 5);
   assert.ok(Array.isArray(backupJson.documents));
   assert.ok(Array.isArray(backupJson.hhrTickets));
 
