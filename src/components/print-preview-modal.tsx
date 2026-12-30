@@ -35,6 +35,16 @@ import {
   buildGenericPreviewWhatsAppContext,
   type WhatsAppDraftContext,
 } from "@/lib/whatsapp-draft";
+import { DocTemplatePicker } from "@/components/doc-template-picker";
+import {
+  buildPreviewTemplateOverrideCss,
+  getDocTemplate,
+  loadDocTemplatePrefs,
+  saveDocTemplatePrefs,
+  subscribeDocTemplatePrefs,
+  type DocTemplateId,
+} from "@/lib/doc-design-presets";
+import type { DocumentDensity, DocumentFontFamily } from "@/lib/invoice";
 
 export type PreviewExportFormat = "pdf" | "print" | "xls";
 
@@ -98,10 +108,49 @@ export function FloatingPrintPreviewModal({
   const [previewZoomMode, setPreviewZoomMode] = useState<"fit" | "actual">("fit");
   const [containerWidth, setContainerWidth] = useState<number>(820);
 
-  const [settings, setSettings] = useState<PrintExportSettings>({
-    ...DEFAULT_PRINT_SETTINGS,
-    orientationMode: initialOrientation,
+  const [settings, setSettings] = useState<PrintExportSettings>(() => {
+    const prefs = loadDocTemplatePrefs();
+    return {
+      ...DEFAULT_PRINT_SETTINGS,
+      paperSize: prefs.paperSize || DEFAULT_PRINT_SETTINGS.paperSize,
+      marginPreset: prefs.marginPreset || DEFAULT_PRINT_SETTINGS.marginPreset,
+      orientationMode: initialOrientation,
+    };
   });
+  const [selectedTemplate, setSelectedTemplate] = useState<DocTemplateId | "default">(
+    () => loadDocTemplatePrefs().templateId
+  );
+  const [fontOverride, setFontOverride] = useState<DocumentFontFamily | undefined>(
+    () => loadDocTemplatePrefs().fontOverride
+  );
+  const [densityOverride, setDensityOverride] = useState<DocumentDensity | undefined>(
+    () => loadDocTemplatePrefs().densityOverride
+  );
+  const [showWatermark, setShowWatermark] = useState<boolean>(
+    () => loadDocTemplatePrefs().showWatermark
+  );
+  const [watermarkText, setWatermarkText] = useState<string>(
+    () => loadDocTemplatePrefs().watermarkText
+  );
+  const [showSignature, setShowSignature] = useState<boolean>(
+    () => loadDocTemplatePrefs().showSignature
+  );
+
+  const persistPrefsPatch = (patch: Partial<ReturnType<typeof loadDocTemplatePrefs>>) => {
+    const cur = loadDocTemplatePrefs();
+    saveDocTemplatePrefs({ ...cur, ...patch });
+  };
+
+  useEffect(() => {
+    return subscribeDocTemplatePrefs((prefs) => {
+      setSelectedTemplate(prefs.templateId);
+      setFontOverride(prefs.fontOverride);
+      setDensityOverride(prefs.densityOverride);
+      setShowWatermark(prefs.showWatermark);
+      setWatermarkText(prefs.watermarkText);
+      setShowSignature(prefs.showSignature);
+    });
+  }, []);
 
   const [detectedOrientation, setDetectedOrientation] =
     useState<ResolvedPrintOrientation>("portrait");
@@ -287,6 +336,7 @@ export function FloatingPrintPreviewModal({
       ...DEFAULT_PRINT_SETTINGS,
       orientationMode: initialOrientation,
     });
+    setSelectedTemplate("default");
     setPreviewZoomMode("fit");
     setFilename(defaultFilename);
   };
@@ -470,10 +520,21 @@ export function FloatingPrintPreviewModal({
                 transition: "width 0.18s ease, min-height 0.18s ease, padding 0.18s ease, zoom 0.15s ease",
               }}
             >
+              {/* Optional scoped CSS override when a design template is selected */}
+              {selectedTemplate !== "default" && (
+                <style>
+                  {buildPreviewTemplateOverrideCss(selectedTemplate, {
+                    fontFamily: fontOverride,
+                    density: densityOverride,
+                    showSignature,
+                  })}
+                </style>
+              )}
               {/* Printable Margin Area (zoom = effectivePrintScale, matching @media print) */}
               <div
                 ref={paperRef}
-                className="print-paper-target print-paper-a4 print-content-scale-host bg-white border border-dashed border-slate-200/90 print:border-0"
+                data-preview-template={selectedTemplate !== "default" ? selectedTemplate : undefined}
+                className="relative print-paper-target print-paper-a4 print-content-scale-host bg-white border border-dashed border-slate-200/90 print:border-0"
                 style={{
                   width: "100%",
                   zoom: effectivePrintScale,
@@ -481,11 +542,46 @@ export function FloatingPrintPreviewModal({
                   transition: "zoom 0.15s ease",
                 }}
               >
-                {renderDocument({
-                  paperSize: settings.paperSize,
-                  orientation: effectiveOrientation,
-                  marginPreset: settings.marginPreset,
-                })}
+                {showWatermark && (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      top: "45%",
+                      left: "50%",
+                      transform: "translate(-50%, -50%) rotate(-32deg)",
+                      fontSize: "42px",
+                      fontWeight: 900,
+                      letterSpacing: "4px",
+                      color:
+                        selectedTemplate !== "default"
+                          ? getDocTemplate(selectedTemplate).primary
+                          : "#0F172A",
+                      opacity: 0.08,
+                      border: `4px solid ${
+                        selectedTemplate !== "default"
+                          ? getDocTemplate(selectedTemplate).primary
+                          : "#0F172A"
+                      }`,
+                      padding: "8px 24px",
+                      borderRadius: "10px",
+                      whiteSpace: "nowrap",
+                      pointerEvents: "none",
+                      userSelect: "none",
+                      zIndex: 0,
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    {watermarkText?.trim() || "DOKUMEN RESMI"}
+                  </div>
+                )}
+                <div className="relative z-10">
+                  {renderDocument({
+                    paperSize: settings.paperSize,
+                    orientation: effectiveOrientation,
+                    marginPreset: settings.marginPreset,
+                  })}
+                </div>
               </div>
             </div>
           </div>
@@ -513,6 +609,64 @@ export function FloatingPrintPreviewModal({
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-5">
+                {/* 0. Optional Design & Layout Template (Auto-Sync Everywhere) */}
+                <div className="rounded-lg border border-blue-100 bg-blue-50/40 p-2.5 space-y-2">
+                  <DocTemplatePicker
+                    value={selectedTemplate}
+                    onChange={(next) => {
+                      setSelectedTemplate(next);
+                      if (next !== "default") {
+                        persistPrefsPatch({
+                          templateId: next,
+                          ...(next === "modern_a4"
+                            ? { paperSize: "A4", marginPreset: "compact" }
+                            : {}),
+                        });
+                      }
+                      if (next === "modern_a4") {
+                        setSettings((prev) => ({
+                          ...prev,
+                          paperSize: "A4",
+                          marginPreset: "compact",
+                        }));
+                      }
+                    }}
+                    fontOverride={fontOverride || ""}
+                    onFontOverrideChange={(v) => {
+                      setFontOverride(v);
+                      persistPrefsPatch({ fontOverride: v });
+                    }}
+                    densityOverride={densityOverride || ""}
+                    onDensityOverrideChange={(v) => {
+                      setDensityOverride(v);
+                      persistPrefsPatch({ densityOverride: v });
+                    }}
+                    showWatermark={showWatermark}
+                    onShowWatermarkChange={(v) => {
+                      setShowWatermark(v);
+                      persistPrefsPatch({ showWatermark: v });
+                    }}
+                    watermarkText={watermarkText}
+                    onWatermarkTextChange={(v) => {
+                      setWatermarkText(v);
+                      persistPrefsPatch({ watermarkText: v });
+                    }}
+                    showSignature={showSignature}
+                    onShowSignatureChange={(v) => {
+                      setShowSignature(v);
+                      persistPrefsPatch({ showSignature: v });
+                    }}
+                    includeOriginalOption
+                    compact
+                    label="Template Desain & Layout"
+                  />
+                  {selectedTemplate === "modern_a4" && (
+                    <p className="rounded border border-orange-200 bg-orange-50/80 px-2 py-1 text-[10px] leading-snug text-[#9A3412]">
+                      <strong>Modern A4 aktif &amp; tersinkron:</strong> berlaku otomatis di semua preview dokumen, laporan, manifest &amp; tiket.
+                    </p>
+                  )}
+                </div>
+
                 {/* 1. Target Output Format */}
                 <div>
                   <label className="block text-[10.5px] font-bold uppercase tracking-wider text-slate-500 mb-2">

@@ -15,6 +15,7 @@ import {
 import {
   addDays,
   computeBookingSideProgress,
+  computeBookingAdjustments,
   computeDateTimeDuration,
   computeDurationDays,
   computeHotelRoomItems,
@@ -42,6 +43,7 @@ import {
   isRemittanceAdminFeePayment,
   isServiceKey,
   LA_COMPONENT_TYPE_LABELS,
+  normalizeBookingAdjustments,
   normalizeContactPersonName,
   normalizeContactPersonPhone,
   normalizeHcnResvNumber,
@@ -51,6 +53,7 @@ import {
   SERVICE_KEYS,
   VILLA_MAX_PAX_PER_UNIT,
   visaArmadaPerPax,
+  type BookingAdjustmentItem,
   type HotelPropertyType,
   type HotelRoomItem,
   type LaBookingMode,
@@ -71,6 +74,7 @@ import { OtherComponentsEditor } from "@/components/other-components-editor";
 import { TripRouteFields } from "@/components/trip-route-fields";
 import { LaSummaryItemsEditor } from "@/components/la-summary-items-editor";
 import { LaB2bLinkField, type LaB2bLinkFieldValue } from "@/components/la-b2b-link-field";
+import BookingAdjustmentsEditor from "@/components/booking-adjustments-editor";
 import {
   formatCurrency,
   parseServiceDetails,
@@ -209,6 +213,9 @@ export default function BookingEditModal({
   const [startEta, setStartEta] = useState(parsedDetails?.startEta || "");
   const [endEtd, setEndEtd] = useState(parsedDetails?.endEtd || "");
   const [notes, setNotes] = useState(specProfile.notes || parsedDetails?.notes || "");
+  const [adjustments, setAdjustments] = useState<BookingAdjustmentItem[]>(() =>
+    normalizeBookingAdjustments(parsedDetails?.adjustments)
+  );
   const [hcnResvNumber, setHcnResvNumber] = useState(() =>
     extractBookingHcnResv(booking, parsedDetails)
   );
@@ -497,8 +504,21 @@ export default function BookingEditModal({
       effectiveCostRate = res.hppPerPax;
     }
 
-    return { sell, hpp, effectiveSellRate, effectiveCostRate, effectiveRooms };
-  }, [service, quantities, sellRate, costRate, hotelPropertyType, hotelRoomItems, villaUnits, villaSellRate, villaCostRate, visaProduct, fullGroup, chargeSeat, hppVisaOnly, laMode, laSummaryItems, laComponents]);
+    const adj = computeBookingAdjustments(adjustments);
+    const finalSell = Math.round((sell + adj.netSell) * 100) / 100;
+    const finalHpp = Math.round((hpp + adj.netHpp) * 100) / 100;
+    return {
+      sell: finalSell,
+      hpp: finalHpp,
+      baseSell: sell,
+      baseHpp: hpp,
+      adjNetSell: adj.netSell,
+      adjNetHpp: adj.netHpp,
+      effectiveSellRate,
+      effectiveCostRate,
+      effectiveRooms,
+    };
+  }, [service, quantities, sellRate, costRate, hotelPropertyType, hotelRoomItems, villaUnits, villaSellRate, villaCostRate, visaProduct, fullGroup, chargeSeat, hppVisaOnly, laMode, laSummaryItems, laComponents, adjustments]);
 
   const paidInProgress = useMemo(
     () =>
@@ -620,6 +640,7 @@ export default function BookingEditModal({
       quantities: cleanQuantities,
       sellRate: previewCalc.effectiveSellRate,
       costRate: previewCalc.effectiveCostRate,
+      adjustments: adjustments.filter((a) => a.description.trim() || (Number(a.unitPrice) || 0) > 0),
       editNote: editNote.trim(),
       ...(service !== "LA B2B"
         ? {
@@ -2153,6 +2174,14 @@ export default function BookingEditModal({
                 compact
               />
             )}
+
+            <BookingAdjustmentsEditor
+              items={adjustments}
+              onChange={setAdjustments}
+              clientCurrency={clientCurrency}
+              vendorCurrency={vendorCurrency}
+              compact
+            />
 
             {/* Live Calculation Summary Bar */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 rounded-xl border border-[#E2E6ED] bg-[#ECEEF2] p-3 text-xs">

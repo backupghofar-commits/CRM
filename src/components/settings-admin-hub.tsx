@@ -23,6 +23,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api-auth";
+import { updateLiveOpsPrefs } from "@/lib/live-clock-settings";
 import type {
   AccessMatrix,
   DisplaySettings,
@@ -207,6 +208,9 @@ export function SettingsAdminHub({
       setNotif(s.notifications);
       setSecurity(s.security);
       setSystem(s.system);
+      if (section === "display" && s.display?.timezone) {
+        updateLiveOpsPrefs({ primaryZone: s.display.timezone });
+      }
       onToast(`${section[0].toUpperCase() + section.slice(1)} settings saved and logged.`);
       if (isAdmin) {
         const aRes = await apiFetch("/api/admin-settings/audit-log", { cache: "no-store" });

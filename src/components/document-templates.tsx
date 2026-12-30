@@ -91,6 +91,22 @@ import {
   getProductCapabilities,
   hasRealRouteSegments,
 } from "@/lib/product-components";
+import { DocTemplatePicker } from "@/components/doc-template-picker";
+import {
+  applyTemplateToDocumentDesign,
+  buildModernA4DocumentScopeCss,
+  loadDocTemplatePrefs,
+  saveDocTemplatePrefs,
+  subscribeDocTemplatePrefs,
+  type DocTemplateId,
+} from "@/lib/doc-design-presets";
+import {
+  ModernCommercialInvoicePaper,
+  buildModernInvoiceStandaloneHtml,
+  type ModernInvoiceCategory,
+  type ModernInvoiceTitleMode,
+} from "@/components/modern-commercial-invoice";
+import { downloadStandaloneHtml, downloadWordDoc } from "@/lib/visa-doc-export";
 
 /* ==========================================================================
    DESIGN STYLING HELPERS & WATERMARK
@@ -516,11 +532,14 @@ export function InvoicePaper({
           </tr>
         </thead>
         <tbody>
-          {padded.map((line, i) => (
+          {padded.map((line, i) => {
+            const isDeduct = line?.adjustmentType === "DEDUCT" || (line?.isAdjustment && (line?.lineTotal ?? 0) < 0);
+            const isAdd = line?.adjustmentType === "ADD";
+            return (
             <tr
               key={i}
               style={{
-                background: i % 2 === 0 ? "#ffffff" : "#fbfcfe",
+                background: isDeduct ? "#fff1f2" : isAdd ? "#ecfdf5" : i % 2 === 0 ? "#ffffff" : "#fbfcfe",
                 borderBottom: "1px solid #cbd5e1",
                 height: "26px",
               }}
@@ -534,7 +553,7 @@ export function InvoicePaper({
                   border: "1px solid #cbd5e1",
                   padding: density.cellPadding,
                   fontWeight: line ? 600 : 400,
-                  color: line ? "#0f172a" : "#cbd5e1",
+                  color: isDeduct ? "#9f1239" : isAdd ? "#065f46" : line ? "#0f172a" : "#cbd5e1",
                 }}
               >
                 {line?.description || ""}
@@ -552,7 +571,7 @@ export function InvoicePaper({
                 {dmy(line?.checkOut)}
               </td>
               <td style={{ textAlign: "center", border: "1px solid #cbd5e1", padding: density.cellPadding }}>
-                {line?.day ? `${line.day} hr` : ""}
+                {line?.isAdjustment ? "—" : line?.day ? `${line.day} hr` : ""}
               </td>
               <td
                 style={{
@@ -560,9 +579,10 @@ export function InvoicePaper({
                   border: "1px solid #cbd5e1",
                   padding: density.cellPadding,
                   fontFamily: "monospace",
+                  color: isDeduct ? "#be123c" : undefined,
                 }}
               >
-                {line ? money(line.price, invoice.currency || invoice.fxPair) : ""}
+                {line ? (isDeduct ? `-${money(Math.abs(line.price), invoice.currency || invoice.fxPair)}` : money(line.price, invoice.currency || invoice.fxPair)) : ""}
               </td>
               <td style={{ textAlign: "center", border: "1px solid #cbd5e1", padding: density.cellPadding }}>
                 {line && line.discount ? `${line.discount}%` : ""}
@@ -574,13 +594,14 @@ export function InvoicePaper({
                   padding: density.cellPadding,
                   fontFamily: "monospace",
                   fontWeight: 700,
-                  color: primary,
+                  color: isDeduct ? "#be123c" : isAdd ? "#047857" : primary,
                 }}
               >
-                {line ? money(line.lineTotal, invoice.currency || invoice.fxPair) : ""}
+                {line ? (isDeduct ? `-${money(Math.abs(line.lineTotal), invoice.currency || invoice.fxPair)}` : money(line.lineTotal, invoice.currency || invoice.fxPair)) : ""}
               </td>
             </tr>
-          ))}
+            );
+          })}
         </tbody>
       </table>
       {invoice.lineItems.some((l) => l.ignoreDayMultiplier) && (
@@ -4067,9 +4088,77 @@ export function DocumentTemplateViewerModal({
     );
   }, [voucherData, clData, invoiceData]);
 
-  const [design, setDesign] = useState<DocumentDesignSettings>(() =>
-    initialDesign ? normalizeDocumentDesign(initialDesign) : DEFAULT_DOCUMENT_DESIGN
+  const [design, setDesign] = useState<DocumentDesignSettings>(() => {
+    const base = initialDesign ? normalizeDocumentDesign(initialDesign) : DEFAULT_DOCUMENT_DESIGN;
+    const prefs = loadDocTemplatePrefs();
+    const applied = applyTemplateToDocumentDesign(base, prefs.templateId);
+    return {
+      ...applied,
+      ...(prefs.fontOverride ? { fontFamily: prefs.fontOverride } : {}),
+      ...(prefs.densityOverride ? { density: prefs.densityOverride } : {}),
+      showSignature: prefs.showSignature,
+      showWatermark: prefs.showWatermark ? true : applied.showWatermark,
+      customWatermarkText: prefs.watermarkText || applied.customWatermarkText,
+      watermarkType: prefs.showWatermark
+        ? applied.watermarkType === "none"
+          ? "official"
+          : applied.watermarkType
+        : applied.watermarkType,
+    };
+  });
+  const [selectedTemplateId, setSelectedTemplateId] = useState<DocTemplateId | "default">(
+    () => loadDocTemplatePrefs().templateId
   );
+  const [modernCategory, setModernCategory] = useState<"AUTO" | ModernInvoiceCategory>("AUTO");
+  const [modernTitleMode, setModernTitleMode] = useState<"AUTO" | ModernInvoiceTitleMode>("AUTO");
+  const isModernA4Active = selectedTemplateId === "modern_a4";
+
+  useEffect(() => {
+    return subscribeDocTemplatePrefs((prefs) => {
+      setSelectedTemplateId(prefs.templateId);
+      setDesign((prev) => {
+        const applied = applyTemplateToDocumentDesign(prev, prefs.templateId);
+        return {
+          ...applied,
+          ...(prefs.fontOverride ? { fontFamily: prefs.fontOverride } : {}),
+          ...(prefs.densityOverride ? { density: prefs.densityOverride } : {}),
+          showSignature: prefs.showSignature,
+          showWatermark: prefs.showWatermark,
+          customWatermarkText: prefs.watermarkText || applied.customWatermarkText,
+          watermarkType: prefs.showWatermark
+            ? applied.watermarkType === "none"
+              ? "official"
+              : applied.watermarkType
+            : "none",
+        };
+      });
+      if (prefs.templateId === "modern_a4") {
+        setPaperSize("A4");
+        setOrientationMode("portrait");
+        setMarginPreset("compact");
+      }
+    });
+  }, []);
+
+  const handleApplyTemplatePreset = (next: DocTemplateId | "default") => {
+    setSelectedTemplateId(next);
+    if (next === "default") {
+      setDesign(initialDesign ? normalizeDocumentDesign(initialDesign) : DEFAULT_DOCUMENT_DESIGN);
+      return;
+    }
+    setDesign((prev) => applyTemplateToDocumentDesign(prev, next));
+    if (next === "modern_a4") {
+      setPaperSize("A4");
+      setOrientationMode("portrait");
+      setMarginPreset("compact");
+    }
+    const cur = loadDocTemplatePrefs();
+    saveDocTemplatePrefs({
+      ...cur,
+      templateId: next,
+      ...(next === "modern_a4" ? { paperSize: "A4", marginPreset: "compact" } : {}),
+    });
+  };
 
   const effectiveInvoice = useMemo(() => {
     if (invoiceData) return invoiceData;
@@ -4939,6 +5028,7 @@ export function DocumentTemplateViewerModal({
               }}
             >
               <div
+                data-modern-a4-doc={isModernA4Active && activeType !== "INVOICE" && activeType !== "RECEIPT" ? "true" : undefined}
                 className="print-content-scale-host border border-dashed border-slate-200/90 print:border-0"
                 style={{
                   width: "100%",
@@ -4946,17 +5036,38 @@ export function DocumentTemplateViewerModal({
                   transition: "zoom 0.15s ease",
                 }}
               >
-                {activeType === "INVOICE" && (
-                  <InvoicePaper invoice={effectiveInvoice} documentNumber={docNum} design={design} />
+                {isModernA4Active && activeType !== "INVOICE" && activeType !== "RECEIPT" && (
+                  <style>{buildModernA4DocumentScopeCss(design)}</style>
                 )}
+                {activeType === "INVOICE" &&
+                  (isModernA4Active ? (
+                    <ModernCommercialInvoicePaper
+                      invoice={effectiveInvoice}
+                      documentNumber={docNum}
+                      category={modernCategory === "AUTO" ? undefined : modernCategory}
+                      titleMode={modernTitleMode === "AUTO" ? "COMMERCIAL INVOICE" : modernTitleMode}
+                      design={design}
+                    />
+                  ) : (
+                    <InvoicePaper invoice={effectiveInvoice} documentNumber={docNum} design={design} />
+                  ))}
 
                 {activeType === "CL" && (
                   <ConfirmationLetterPaper letter={effectiveCl} documentNumber={docNum} design={design} />
                 )}
 
-                {activeType === "RECEIPT" && (
-                  <CashReceiptPaper receipt={effectiveReceipt} documentNumber={docNum} design={design} />
-                )}
+                {activeType === "RECEIPT" &&
+                  (isModernA4Active ? (
+                    <ModernCommercialInvoicePaper
+                      invoice={effectiveInvoice}
+                      documentNumber={docNum}
+                      category={modernCategory === "AUTO" ? undefined : modernCategory}
+                      titleMode={modernTitleMode === "AUTO" ? "OFFICIAL RECEIPT" : modernTitleMode}
+                      design={design}
+                    />
+                  ) : (
+                    <CashReceiptPaper receipt={effectiveReceipt} documentNumber={docNum} design={design} />
+                  ))}
 
                 {activeType === "VOUCHER" && (
                   <VoucherReservationPaper
@@ -5082,6 +5193,108 @@ export function DocumentTemplateViewerModal({
                 {/* TAB 0: PRINT & PDF SETTINGS */}
                 {settingsTab === "print" && (
                   <div className="space-y-4">
+                    <div className="rounded-lg border border-blue-100 bg-blue-50/50 p-2.5 space-y-2.5">
+                      <DocTemplatePicker
+                        value={selectedTemplateId}
+                        onChange={handleApplyTemplatePreset}
+                        includeOriginalOption
+                        compact
+                        label="Template Desain Cepat"
+                      />
+                      {isModernA4Active && (activeType === "INVOICE" || activeType === "RECEIPT") && (
+                        <div className="space-y-2.5 rounded-lg border border-orange-200 bg-white p-2.5">
+                          <div className="flex items-center justify-between gap-2 border-b border-orange-100 pb-1.5">
+                            <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#0F172A]">
+                              Pengaturan Modern A4
+                            </span>
+                            <span className="rounded bg-[#FFF7ED] px-1.5 py-0.5 text-[9px] font-bold text-[#C2410C] border border-orange-200">
+                              Fit 1-Hal A4
+                            </span>
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                              Kategori Kolom Tabel Layanan
+                            </label>
+                            <select
+                              value={modernCategory}
+                              onChange={(e) => setModernCategory(e.target.value as "AUTO" | ModernInvoiceCategory)}
+                              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-[#0F172A] focus:border-[#F97316] focus:outline-none"
+                            >
+                              <option value="AUTO">Auto Deteksi dari Produk</option>
+                              <option value="HOTEL">Hotel &amp; Akomodasi</option>
+                              <option value="LA">Land Arrangement (LA) / Group</option>
+                              <option value="TICKET">Tiket (Haramain HHR / Pesawat)</option>
+                              <option value="TRANSPORT">Armada / Transportasi / Bus</option>
+                              <option value="HANDLING">Handling / Visa / Operasional</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[10px] font-bold text-slate-600">
+                              Judul Dokumen
+                            </label>
+                            <select
+                              value={modernTitleMode}
+                              onChange={(e) => setModernTitleMode(e.target.value as "AUTO" | ModernInvoiceTitleMode)}
+                              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-[#0F172A] focus:border-[#F97316] focus:outline-none"
+                            >
+                              <option value="AUTO">
+                                Auto ({activeType === "RECEIPT" ? "OFFICIAL RECEIPT" : "COMMERCIAL INVOICE"})
+                              </option>
+                              <option value="COMMERCIAL INVOICE">COMMERCIAL INVOICE</option>
+                              <option value="INVOICE">INVOICE</option>
+                              <option value="OFFICIAL RECEIPT">OFFICIAL RECEIPT</option>
+                            </select>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const resolvedTitle: ModernInvoiceTitleMode =
+                                  modernTitleMode === "AUTO"
+                                    ? activeType === "RECEIPT"
+                                      ? "OFFICIAL RECEIPT"
+                                      : "COMMERCIAL INVOICE"
+                                    : modernTitleMode;
+                                const html = buildModernInvoiceStandaloneHtml(effectiveInvoice, docNum, {
+                                  category: modernCategory === "AUTO" ? undefined : modernCategory,
+                                  titleMode: resolvedTitle,
+                                  forWord: true,
+                                  design,
+                                });
+                                downloadWordDoc(html, `${activeType}-${docNum}`);
+                                onToast?.(`File Word (.doc) ${docNum} berhasil diunduh.`);
+                              }}
+                              className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2 py-1.5 text-[10.5px] font-bold text-[#0F172A] hover:bg-slate-100"
+                              title="Unduh Modern A4 dalam format Word (.doc)"
+                            >
+                              <Download size={12} /> Unduh .DOC
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const resolvedTitle: ModernInvoiceTitleMode =
+                                  modernTitleMode === "AUTO"
+                                    ? activeType === "RECEIPT"
+                                      ? "OFFICIAL RECEIPT"
+                                      : "COMMERCIAL INVOICE"
+                                    : modernTitleMode;
+                                const html = buildModernInvoiceStandaloneHtml(effectiveInvoice, docNum, {
+                                  category: modernCategory === "AUTO" ? undefined : modernCategory,
+                                  titleMode: resolvedTitle,
+                                  design,
+                                });
+                                downloadStandaloneHtml(html, `${activeType}-${docNum}`);
+                                onToast?.(`File HTML siap cetak A4 ${docNum} berhasil diunduh.`);
+                              }}
+                              className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-md border border-[#0F172A] bg-[#0F172A] px-2 py-1.5 text-[10.5px] font-bold text-white hover:bg-[#1E293B]"
+                              title="Unduh Modern A4 siap cetak A4 (.html)"
+                            >
+                              <Download size={12} /> Unduh .HTML
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                     <div>
                       <label className="block text-[11px] font-extrabold uppercase tracking-wider text-slate-700 mb-1.5">
                         Nama Dokumen / Judul PDF
@@ -5227,6 +5440,20 @@ export function DocumentTemplateViewerModal({
                 {/* TAB 1: TEMA WARNA */}
               {settingsTab === "theme" && (
                 <div className="space-y-4">
+                  <div className="rounded-lg border border-blue-100 bg-blue-50/50 p-2.5 space-y-2">
+                    <DocTemplatePicker
+                      value={selectedTemplateId}
+                      onChange={handleApplyTemplatePreset}
+                      includeOriginalOption
+                      compact
+                      label="Template Desain & Layout"
+                    />
+                    {isModernA4Active && (activeType === "INVOICE" || activeType === "RECEIPT") && (
+                      <p className="rounded border border-orange-200 bg-[#FFF7ED] px-2 py-1.5 text-[10px] leading-snug text-[#9A3412]">
+                        Palet korporat <strong>Modern A4</strong> aktif (<code>#0F172A</code> &amp; <code>#F97316</code>). Opsi kategori tabel, judul, dan unduh <code>.DOC</code>/<code>.HTML</code> tersedia di tab <strong>Cetak &amp; PDF</strong>.
+                      </p>
+                    )}
+                  </div>
                   <div>
                     <label className="block text-[11px] font-extrabold uppercase tracking-wider text-slate-700 mb-2">
                       Preset Palet Warna Resmi

@@ -1,10 +1,16 @@
 "use client";
 
 import { useMemo } from "react";
-import { Plus, Trash2 } from "lucide-react";
-import { addDays, computeDurationDays } from "@/lib/calc";
+import { Plus, Trash2, Sparkles } from "lucide-react";
+import { SERVICE_KEYS, addDays, computeDurationDays, getServiceDisplayLabel } from "@/lib/calc";
 import { computeInvoiceTotals, computeLine, terbilangId } from "@/lib/invoice";
 import { TableExportButton } from "@/components/table-export-button";
+import {
+  BOARD_BASIS_OPTIONS,
+  buildPackageInfoSummaryText,
+  getServiceFormMeta,
+  type InvoicePackageInfoMeta,
+} from "@/lib/service-form-config";
 
 export type InvoiceRow = {
   description: string;
@@ -15,6 +21,8 @@ export type InvoiceRow = {
   day: string;
   price: string;
   discount: string;
+  isAdjustment?: boolean;
+  adjustmentType?: "ADD" | "DEDUCT";
 };
 
 export type InvoiceHeader = {
@@ -46,9 +54,9 @@ function todayLocalIso(): string {
   return `${y}-${m}-${day}`;
 }
 
-export const emptyInvoiceRow = (): InvoiceRow => {
+export const emptyInvoiceRow = (unitDefault = "pax"): InvoiceRow => {
   const start = todayLocalIso();
-  return { description: "", quantity: "1", unit: "pax", checkIn: start, checkOut: addDays(start, 1), day: "1", price: "0", discount: "0" };
+  return { description: "", quantity: "1", unit: unitDefault, checkIn: start, checkOut: addDays(start, 1), day: "1", price: "0", discount: "0" };
 };
 
 const num = (v: string) => Number(v) || 0;
@@ -75,13 +83,30 @@ export function InvoiceForm({
   rows,
   onRowsChange,
   bookingLabel,
+  service = "LA B2B",
+  onServiceChange,
+  packageInfo = {},
+  onPackageInfoChange,
 }: {
   header: InvoiceHeader;
   onHeaderChange: (patch: Partial<InvoiceHeader>) => void;
   rows: InvoiceRow[];
   onRowsChange: (rows: InvoiceRow[]) => void;
   bookingLabel?: string;
+  service?: string;
+  onServiceChange?: (service: string) => void;
+  packageInfo?: InvoicePackageInfoMeta;
+  onPackageInfoChange?: (patch: Partial<InvoicePackageInfoMeta>) => void;
 }) {
+  const formMeta = useMemo(() => getServiceFormMeta(service), [service]);
+  const pkg = packageInfo || {};
+  const setPkg = (patch: Partial<InvoicePackageInfoMeta>) => {
+    onPackageInfoChange?.(patch);
+  };
+  const pkgSummaryPreview = useMemo(
+    () => buildPackageInfoSummaryText(service, pkg),
+    [service, pkg]
+  );
   const computedRows = useMemo(
     () =>
       rows.map((row) =>
@@ -95,6 +120,8 @@ export function InvoiceForm({
           day: num(row.day),
           price: num(row.price),
           discount: num(row.discount),
+          isAdjustment: row.isAdjustment,
+          adjustmentType: row.adjustmentType,
         }),
       ),
     [rows],
@@ -170,8 +197,8 @@ export function InvoiceForm({
               <Field label="Ref. PO / Booking">
                 <input className={inputClass} value={header.refPo} onChange={(e) => onHeaderChange({ refPo: e.target.value })} placeholder={bookingLabel || "Referensi booking"} />
               </Field>
-              <Field label="HCN / RESV Number">
-                <input className={inputClass} value={header.hcnResvNumber || ""} onChange={(e) => onHeaderChange({ hcnResvNumber: e.target.value })} placeholder="Nomor HCN / RESV (opsional)" />
+              <Field label={formMeta.refLabel}>
+                <input className={inputClass} value={header.hcnResvNumber || ""} onChange={(e) => onHeaderChange({ hcnResvNumber: e.target.value })} placeholder={formMeta.refPlaceholder} />
               </Field>
               <Field label="Mata Uang Paket">
                 <select
@@ -192,10 +219,197 @@ export function InvoiceForm({
         </div>
       </div>
 
+      {/* SERVICE-AWARE PAKET INFO & WORKFLOW STRIP */}
+      <div className={sectionClass}>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+          <div>
+            <div className="text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#002B8F]">
+              {formMeta.paketSectionTitle}
+            </div>
+            <p className="mt-0.5 text-[10.5px] text-slate-500">
+              {formMeta.workflowSummary}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="rounded bg-[#0F172A] px-2 py-0.5 text-[9.5px] font-bold uppercase tracking-wide text-white">
+              Kategori Modern A4: {formMeta.invoiceCategory}
+            </span>
+            {onServiceChange && (
+              <select
+                aria-label="Jenis Layanan Invoice"
+                value={service}
+                onChange={(e) => onServiceChange(e.target.value)}
+                className="h-7 rounded border border-slate-300 bg-slate-50 px-2 text-[11px] font-bold text-[#0F172A] outline-none focus:border-[#F97316]"
+              >
+                {SERVICE_KEYS.map((sk) => (
+                  <option key={sk} value={sk}>
+                    {getServiceDisplayLabel(sk)}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        </div>
+
+        {onPackageInfoChange && (
+          <div className="space-y-3">
+            {formMeta.category === "hotel" && (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                <Field label="Nama Hotel & Tipe Kamar" className="sm:col-span-1">
+                  <input className={inputClass} value={pkg.hotelSummary || ""} onChange={(e) => setPkg({ hotelSummary: e.target.value })} placeholder="cth: Pullman Zamzam · 4 Quad, 2 Double" />
+                </Field>
+                <Field label="Kota / Area">
+                  <input className={inputClass} value={pkg.hotelCity || ""} onChange={(e) => setPkg({ hotelCity: e.target.value })} placeholder="Makkah / Madinah / Jeddah" />
+                </Field>
+                <Field label="Board Basis (Paket Makan)">
+                  <select className={inputClass} value={pkg.boardBasis || "BB"} onChange={(e) => setPkg({ boardBasis: e.target.value })}>
+                    {BOARD_BASIS_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+            )}
+
+            {(formMeta.category === "ticket" || formMeta.category === "haramain") && (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label={formMeta.category === "ticket" ? "Maskapai / Airline" : "Operator Kereta"}>
+                  <input className={inputClass} value={pkg.airlineOrVehicle || ""} onChange={(e) => setPkg({ airlineOrVehicle: e.target.value })} placeholder={formMeta.category === "ticket" ? "cth: Saudia Airlines" : "Haramain HHR"} />
+                </Field>
+                <Field label={formMeta.category === "ticket" ? "Rute Penerbangan" : "Rute Stasiun"}>
+                  <input className={inputClass} value={pkg.route || ""} onChange={(e) => setPkg({ route: e.target.value })} placeholder={formMeta.category === "ticket" ? "CGK → JED → MED → CGK" : "Makkah → Madinah"} />
+                </Field>
+                <Field label="Kode PNR / Ticket ID">
+                  <input className={inputClass} value={pkg.pnrCode || ""} onChange={(e) => { setPkg({ pnrCode: e.target.value }); onHeaderChange({ hcnResvNumber: e.target.value }); }} placeholder={formMeta.refPlaceholder} />
+                </Field>
+                <Field label="Kelas Kabin / Kursi">
+                  <input className={inputClass} value={pkg.seatClass || ""} onChange={(e) => setPkg({ seatClass: e.target.value })} placeholder="ECONOMY / BUSINESS" />
+                </Field>
+              </div>
+            )}
+
+            {formMeta.category === "vehicle" && (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label="Jenis Armada / Unit">
+                  <input className={inputClass} value={pkg.airlineOrVehicle || ""} onChange={(e) => setPkg({ airlineOrVehicle: e.target.value })} placeholder="cth: Bus Travego 49 Seat" />
+                </Field>
+                <Field label="Rute Armada">
+                  <input className={inputClass} value={pkg.route || ""} onChange={(e) => setPkg({ route: e.target.value })} placeholder="JED → MAK → MED → JED" />
+                </Field>
+                <Field label="Lokasi Jemput → Tujuan">
+                  <input className={inputClass} value={pkg.pickupLocation || ""} onChange={(e) => setPkg({ pickupLocation: e.target.value })} placeholder="Bandara JED → Hotel Makkah" />
+                </Field>
+                <Field label="Ref Driver / SPK">
+                  <input className={inputClass} value={pkg.driverRef || ""} onChange={(e) => setPkg({ driverRef: e.target.value })} placeholder="SPK / Nama Driver" />
+                </Field>
+              </div>
+            )}
+
+            {formMeta.category === "visa" && (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label="Nama Paket / Grup Visa">
+                  <input className={inputClass} value={pkg.packageName || ""} onChange={(e) => setPkg({ packageName: e.target.value })} placeholder="cth: Grup Umroh Syawal 2026" />
+                </Field>
+                <Field label="Provider Visa / Muasasah">
+                  <input className={inputClass} value={pkg.visaProvider || ""} onChange={(e) => setPkg({ visaProvider: e.target.value })} placeholder="Nama Muasasah / Provider" />
+                </Field>
+                <Field label="Hotel Makkah / Madinah (Ringkas)">
+                  <input className={inputClass} value={pkg.hotelMakkah || ""} onChange={(e) => setPkg({ hotelMakkah: e.target.value })} placeholder="Hotel MAK / MED untuk syarat visa" />
+                </Field>
+                <Field label="Pax (Dewasa / Anak / Bayi)">
+                  <div className="grid grid-cols-3 gap-1">
+                    <input className={inputClass + " px-1.5 text-center tabular-nums"} type="number" min="0" value={pkg.paxAdult || ""} onChange={(e) => setPkg({ paxAdult: e.target.value })} placeholder="D" title="Dewasa" />
+                    <input className={inputClass + " px-1.5 text-center tabular-nums"} type="number" min="0" value={pkg.paxChild || ""} onChange={(e) => setPkg({ paxChild: e.target.value })} placeholder="A" title="Anak" />
+                    <input className={inputClass + " px-1.5 text-center tabular-nums"} type="number" min="0" value={pkg.paxInfant || ""} onChange={(e) => setPkg({ paxInfant: e.target.value })} placeholder="B" title="Bayi" />
+                  </div>
+                </Field>
+                <Field label="Bandara Asal">
+                  <input className={inputClass} value={pkg.departureAirport || ""} onChange={(e) => setPkg({ departureAirport: e.target.value })} placeholder="CGK / SUB / KNO" />
+                </Field>
+                <Field label="Penerbangan Berangkat">
+                  <input className={inputClass} value={pkg.flightDepart || ""} onChange={(e) => setPkg({ flightDepart: e.target.value })} placeholder="cth: SV 817 CGK-JED" />
+                </Field>
+                <Field label="Penerbangan Pulang">
+                  <input className={inputClass} value={pkg.flightReturn || ""} onChange={(e) => setPkg({ flightReturn: e.target.value })} placeholder="cth: SV 820 MED-CGK" />
+                </Field>
+                <Field label="Hotel Madinah">
+                  <input className={inputClass} value={pkg.hotelMadinah || ""} onChange={(e) => setPkg({ hotelMadinah: e.target.value })} placeholder="cth: Frontel Al Harithia" />
+                </Field>
+              </div>
+            )}
+
+            {formMeta.category === "la" && (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label="Nama Paket / Program">
+                  <input className={inputClass} value={pkg.packageName || ""} onChange={(e) => setPkg({ packageName: e.target.value })} placeholder="Paket LA B2B Umroh 9 Hari" />
+                </Field>
+                <Field label="Kode Tour / Group Ref">
+                  <input className={inputClass} value={pkg.tourCode || ""} onChange={(e) => { setPkg({ tourCode: e.target.value }); onHeaderChange({ hcnResvNumber: e.target.value }); }} placeholder="GRP-UMR-2026-09" />
+                </Field>
+                <Field label="Tour Leader / Muthowif">
+                  <input className={inputClass} value={pkg.tourLeaderName || ""} onChange={(e) => setPkg({ tourLeaderName: e.target.value })} placeholder="Nama TL / PIC Grup" />
+                </Field>
+                <Field label="Pax (Dewasa / Anak / Bayi)">
+                  <div className="grid grid-cols-3 gap-1">
+                    <input className={inputClass + " px-1.5 text-center tabular-nums"} type="number" min="0" value={pkg.paxAdult || ""} onChange={(e) => setPkg({ paxAdult: e.target.value })} placeholder="D" title="Dewasa" />
+                    <input className={inputClass + " px-1.5 text-center tabular-nums"} type="number" min="0" value={pkg.paxChild || ""} onChange={(e) => setPkg({ paxChild: e.target.value })} placeholder="A" title="Anak" />
+                    <input className={inputClass + " px-1.5 text-center tabular-nums"} type="number" min="0" value={pkg.paxInfant || ""} onChange={(e) => setPkg({ paxInfant: e.target.value })} placeholder="B" title="Bayi" />
+                  </div>
+                </Field>
+                <Field label="Hotel Makkah">
+                  <input className={inputClass} value={pkg.hotelMakkah || ""} onChange={(e) => setPkg({ hotelMakkah: e.target.value })} placeholder="cth: Pullman Zamzam" />
+                </Field>
+                <Field label="Hotel Madinah">
+                  <input className={inputClass} value={pkg.hotelMadinah || ""} onChange={(e) => setPkg({ hotelMadinah: e.target.value })} placeholder="cth: Frontel Al Harithia" />
+                </Field>
+                <Field label="Flight Berangkat (ETA)">
+                  <input className={inputClass} value={pkg.flightDepart || ""} onChange={(e) => setPkg({ flightDepart: e.target.value })} placeholder="SV 817 · ETA 14:30" />
+                </Field>
+                <Field label="Flight Pulang (ETD)">
+                  <input className={inputClass} value={pkg.flightReturn || ""} onChange={(e) => setPkg({ flightReturn: e.target.value })} placeholder="SV 820 · ETD 21:00" />
+                </Field>
+              </div>
+            )}
+
+            {formMeta.category === "other" && (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                <Field label="Nama Paket / Layanan">
+                  <input className={inputClass} value={pkg.packageName || ""} onChange={(e) => setPkg({ packageName: e.target.value })} placeholder="Deskripsi ringkas layanan" />
+                </Field>
+                <Field label="Rute / Lokasi">
+                  <input className={inputClass} value={pkg.route || ""} onChange={(e) => setPkg({ route: e.target.value })} placeholder="Lokasi / rute" />
+                </Field>
+                <Field label="Total Pax">
+                  <input className={inputClass + " tabular-nums"} type="number" min="0" value={pkg.paxAdult || ""} onChange={(e) => setPkg({ paxAdult: e.target.value })} placeholder="0" />
+                </Field>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[10.5px]">
+              <div className="min-w-0 flex-1 text-slate-600">
+                <strong className="text-[#0F172A]">Ringkasan Paket Info:</strong>{" "}
+                <span>{pkgSummaryPreview || "Isi kolom di atas untuk merangkum otomatis ke Detail Produk Invoice & CL."}</span>
+              </div>
+              {pkgSummaryPreview && (
+                <button
+                  type="button"
+                  onClick={() => onHeaderChange({ productDetail: pkgSummaryPreview })}
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-[#F97316]/40 bg-[#FFF7ED] px-2.5 py-1 text-[10px] font-bold text-[#C2410C] transition hover:bg-[#FFEDD5]"
+                >
+                  <Sparkles size={11} /> Salin ke Detail Produk
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className={sectionClass}>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className={sectionTitleClass + " mb-0 border-none pb-0"}>Item / Layanan</div>
-          <div className="flex items-center gap-2">
+          <div className={sectionTitleClass + " mb-0 border-none pb-0"}>
+            Item / Layanan ({formMeta.displayBadge})
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
             <TableExportButton
               size="xs"
               getData={() => ({
@@ -203,7 +417,7 @@ export function InvoiceForm({
                 sheetName: "Item Invoice",
                 title: `Item Layanan — ${header.customerCompany || header.customerName || "Invoice"}`,
                 subtitle: `${rows.length} baris · Mata Uang ${header.fxPair}`,
-                headers: ["No", "Item / Description", "Qty", "Unit", "Est. Check In", "Est. Check Out", "Day", `Price (${header.fxPair})`, "Disc %", `Line Total (${header.fxPair})`],
+                headers: ["No", formMeta.itemDescLabel, formMeta.qtyLabel, "Unit", formMeta.colStartLabel, formMeta.colEndLabel, formMeta.colDurLabel, `${formMeta.priceLabel} (${header.fxPair})`, formMeta.discLabel, `Line Total (${header.fxPair})`],
                 rows: rows.map((row, idx) => [
                   idx + 1,
                   row.description || "—",
@@ -220,10 +434,48 @@ export function InvoiceForm({
             />
             <button
               type="button"
-              onClick={() => onRowsChange([...rows, emptyInvoiceRow()])}
+              onClick={() => onRowsChange([...rows, emptyInvoiceRow(formMeta.unitDefault)])}
               className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#33506c] transition hover:border-slate-400 hover:bg-slate-50"
             >
-              <Plus size={13} /> Tambah Baris
+              <Plus size={13} /> {formMeta.addRowLabel}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onRowsChange([
+                  ...rows,
+                  {
+                    ...emptyInvoiceRow(),
+                    description: "[BIAYA LAIN] ",
+                    unit: "paket",
+                    day: "1",
+                    isAdjustment: true,
+                    adjustmentType: "ADD",
+                  },
+                ])
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 transition hover:bg-emerald-100"
+            >
+              + Biaya Lain
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onRowsChange([
+                  ...rows,
+                  {
+                    ...emptyInvoiceRow(),
+                    description: "[PENGURANGAN] ",
+                    unit: "paket",
+                    day: "1",
+                    isAdjustment: true,
+                    adjustmentType: "DEDUCT",
+                  },
+                ])
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-[11px] font-bold text-rose-800 transition hover:bg-rose-100"
+            >
+              − Pengurangan
             </button>
           </div>
         </div>
@@ -232,16 +484,16 @@ export function InvoiceForm({
           {/* Desktop wide scrollable line-item table */}
           <div className="hidden overflow-x-auto rounded-md border border-slate-200 xl:block">
             <table className="w-full min-w-[980px] border-collapse text-left">
-              <thead className="border-b border-slate-200 bg-slate-100 text-[10px] font-extrabold uppercase tracking-wide text-slate-600">
+              <thead className="border-b border-slate-200 bg-[#0F172A] text-[10px] font-extrabold uppercase tracking-wide text-white">
                 <tr>
-                  <th className="min-w-[210px] whitespace-nowrap px-2.5 py-2">Item / Description</th>
-                  <th className="w-[78px] whitespace-nowrap px-2 py-2 text-center">Qty</th>
+                  <th className="min-w-[210px] whitespace-nowrap px-2.5 py-2">{formMeta.itemDescLabel}</th>
+                  <th className="w-[78px] whitespace-nowrap px-2 py-2 text-center">{formMeta.qtyLabel}</th>
                   <th className="w-[82px] whitespace-nowrap px-2 py-2">Unit</th>
-                  <th className="w-[140px] whitespace-nowrap px-2 py-2">Est. Check In</th>
-                  <th className="w-[140px] whitespace-nowrap px-2 py-2">Est. Check Out</th>
-                  <th className="w-[70px] whitespace-nowrap px-2 py-2 text-center">Day</th>
-                  <th className="w-[120px] whitespace-nowrap px-2 py-2 text-right">Price</th>
-                  <th className="w-[78px] whitespace-nowrap px-2 py-2 text-right">Disc %</th>
+                  <th className="w-[140px] whitespace-nowrap px-2 py-2">{formMeta.colStartLabel}</th>
+                  <th className="w-[140px] whitespace-nowrap px-2 py-2">{formMeta.colEndLabel}</th>
+                  <th className="w-[70px] whitespace-nowrap px-2 py-2 text-center">{formMeta.colDurLabel}</th>
+                  <th className="w-[120px] whitespace-nowrap px-2 py-2 text-right">{formMeta.priceLabel}</th>
+                  <th className="w-[78px] whitespace-nowrap px-2 py-2 text-right">{formMeta.discLabel}</th>
                   <th className="w-[130px] whitespace-nowrap px-2.5 py-2 text-right">Line Total</th>
                   <th className="w-10 whitespace-nowrap px-1.5 py-2" />
                 </tr>
@@ -250,15 +502,15 @@ export function InvoiceForm({
                 {rows.map((row, index) => {
                   const line = computedRows[index];
                   return (
-                    <tr key={index} className="align-middle hover:bg-slate-50/70">
+                    <tr key={index} className={`align-middle hover:bg-slate-50/70 ${row.isAdjustment ? (row.adjustmentType === "DEDUCT" ? "bg-rose-50/30" : "bg-emerald-50/30") : ""}`}>
                       <td className="px-2 py-2">
-                        <input className={inputClass + " min-w-[190px]"} value={row.description} onChange={(e) => updateRow(index, "description", e.target.value)} placeholder="Deskripsi layanan / paket" />
+                        <input className={inputClass + " min-w-[190px]"} value={row.description} onChange={(e) => updateRow(index, "description", e.target.value)} placeholder={formMeta.itemDescPlaceholder} />
                       </td>
                       <td className="px-1.5 py-2">
                         <input className={inputClass + " min-w-[64px] px-1.5 text-center tabular-nums"} type="number" min="0.01" step="0.01" value={row.quantity} onChange={(e) => updateRow(index, "quantity", e.target.value)} />
                       </td>
                       <td className="px-1.5 py-2">
-                        <input className={inputClass + " min-w-[68px] px-2"} value={row.unit} onChange={(e) => updateRow(index, "unit", e.target.value)} placeholder="pax" />
+                        <input className={inputClass + " min-w-[68px] px-2"} value={row.unit} onChange={(e) => updateRow(index, "unit", e.target.value)} placeholder={formMeta.unitPlaceholder} />
                       </td>
                       <td className="px-1.5 py-2">
                         <input className={inputClass + " min-w-[130px] px-2 font-mono text-[11px] tabular-nums"} type="date" value={row.checkIn} onChange={(e) => updateRow(index, "checkIn", e.target.value)} />
@@ -281,7 +533,7 @@ export function InvoiceForm({
                       <td className="px-1.5 py-2 text-center">
                         <button
                           type="button"
-                          onClick={() => onRowsChange(rows.length > 1 ? rows.filter((_, i) => i !== index) : [emptyInvoiceRow()])}
+                          onClick={() => onRowsChange(rows.length > 1 ? rows.filter((_, i) => i !== index) : [emptyInvoiceRow(formMeta.unitDefault)])}
                           className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-400 transition hover:bg-red-50 hover:text-red-600"
                           aria-label="Hapus baris"
                         >
@@ -303,12 +555,12 @@ export function InvoiceForm({
                 <div key={index} className="space-y-2.5 rounded-lg border border-slate-200 bg-white p-3">
                   <div className="flex items-start gap-2">
                     <div className="min-w-0 flex-1">
-                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">#{index + 1} Item / Description</span>
-                      <input className={inputClass} value={row.description} onChange={(e) => updateRow(index, "description", e.target.value)} placeholder="Deskripsi layanan / paket" />
+                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">#{index + 1} {formMeta.itemDescLabel}</span>
+                      <input className={inputClass} value={row.description} onChange={(e) => updateRow(index, "description", e.target.value)} placeholder={formMeta.itemDescPlaceholder} />
                     </div>
                     <button
                       type="button"
-                      onClick={() => onRowsChange(rows.length > 1 ? rows.filter((_, i) => i !== index) : [emptyInvoiceRow()])}
+                      onClick={() => onRowsChange(rows.length > 1 ? rows.filter((_, i) => i !== index) : [emptyInvoiceRow(formMeta.unitDefault)])}
                       className="mt-5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-slate-200 text-slate-400 transition hover:bg-red-50 hover:text-red-600"
                       aria-label="Hapus baris"
                     >
@@ -317,33 +569,33 @@ export function InvoiceForm({
                   </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                     <div className="min-w-0">
-                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Qty</span>
+                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">{formMeta.qtyLabel}</span>
                       <input className={inputClass + " text-center tabular-nums"} type="number" min="0.01" step="0.01" value={row.quantity} onChange={(e) => updateRow(index, "quantity", e.target.value)} />
                     </div>
                     <div className="min-w-0">
                       <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Unit</span>
-                      <input className={inputClass} value={row.unit} onChange={(e) => updateRow(index, "unit", e.target.value)} placeholder="pax" />
+                      <input className={inputClass} value={row.unit} onChange={(e) => updateRow(index, "unit", e.target.value)} placeholder={formMeta.unitPlaceholder} />
                     </div>
                     <div className="min-w-0">
-                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Check In</span>
+                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">{formMeta.colStartLabel}</span>
                       <input className={inputClass + " px-2 font-mono text-[11px] tabular-nums"} type="date" value={row.checkIn} onChange={(e) => updateRow(index, "checkIn", e.target.value)} />
                     </div>
                     <div className="min-w-0">
-                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Check Out</span>
+                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">{formMeta.colEndLabel}</span>
                       <input className={inputClass + " px-2 font-mono text-[11px] tabular-nums"} type="date" value={row.checkOut} onChange={(e) => updateRow(index, "checkOut", e.target.value)} />
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                     <div className="min-w-0">
-                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Day</span>
+                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">{formMeta.colDurLabel}</span>
                       <input className={inputClass + " text-center tabular-nums"} type="number" min="0" step="1" value={row.day} onChange={(e) => updateRow(index, "day", e.target.value)} />
                     </div>
                     <div className="min-w-0">
-                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Price ({header.fxPair})</span>
+                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">{formMeta.priceLabel} ({header.fxPair})</span>
                       <input className={inputClass + " text-right font-mono tabular-nums"} type="number" min="0" step="0.01" value={row.price} onChange={(e) => updateRow(index, "price", e.target.value)} />
                     </div>
                     <div className="min-w-0">
-                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Disc %</span>
+                      <span className="mb-1 block text-[10px] font-bold uppercase text-slate-500">{formMeta.discLabel}</span>
                       <input className={inputClass + " text-right font-mono tabular-nums"} type="number" min="0" max="100" step="0.01" value={row.discount} onChange={(e) => updateRow(index, "discount", e.target.value)} />
                     </div>
                     <div className="flex min-w-0 flex-col justify-end rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-right">

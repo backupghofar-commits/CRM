@@ -7,24 +7,33 @@ import {
   Building2,
   BusFront,
   CalendarClock,
+  CalendarDays,
   ClipboardList,
   Download,
+  ExternalLink,
+  Eye,
   FileBarChart2,
+  FileDown,
+  FileText,
   Hotel,
   LogIn,
   LogOut,
   PlaneLanding,
   PlaneTakeoff,
   Plus,
+  Printer,
   RefreshCw,
+  ScanLine,
   Search,
+  Send,
   ShieldCheck,
   TrainFront,
   Trash2,
   Users,
   Wallet,
+  X,
 } from "lucide-react";
-import { apiFetch } from "@/lib/api-auth";
+import { apiFetch, getAuthBearerToken } from "@/lib/api-auth";
 import {
   ROOM_TYPE_DEFAULT_CAPACITY,
   UMRAH_COST_CATEGORIES,
@@ -50,6 +59,235 @@ import {
 } from "@/lib/umrah-ops";
 import type { JamaahManifestEntry } from "@/lib/firebase";
 import { EmptyState, ErrorState, PageLoadingState } from "@/components/ui-states";
+import { BatchActionBar, downloadBatchCsv, useTableSelection } from "@/components/table-batch-kit";
+import { addDays, computeDurationDays } from "@/lib/calc";
+import {
+  loadDocTemplatePrefs,
+  subscribeDocTemplatePrefs,
+  type DocTemplatePrefs,
+} from "@/lib/doc-design-presets";
+import {
+  buildItineraryPrintHtml,
+  buildPaketInfoPrintHtml,
+  downloadStandaloneHtml,
+  downloadWordDoc,
+  makeVisaDocFilename,
+  printHtmlDocument,
+  type VisaPackageRecord,
+} from "@/lib/visa-doc-export";
+import type { PassportManifestRecord } from "@/lib/id-passport-scanner";
+import { lazyWithRetry } from "@/lib/lazy-with-retry";
+
+const PassportScannerModule = lazyWithRetry(() =>
+  import("@/components/passport-scanner-module").then((m) => ({
+    default: m.PassportScannerModule,
+  }))
+);
+
+const VISA_PACKAGES_STORAGE_KEY = "tamima_visa_packages_v1";
+const ID_DAYS_LIST = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+
+function fmtDateDay(iso: string): { dateStr: string; dayName: string } {
+  const d = new Date(`${iso}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return { dateStr: iso, dayName: "-" };
+  const dateStr = d.toLocaleDateString("id-ID", { day: "2-digit", month: "long", year: "numeric" });
+  return { dateStr, dayName: ID_DAYS_LIST[d.getDay()] || "-" };
+}
+
+function buildVisaRecordFromUmrahGroup(
+  group: UmrahGroup,
+  data: UmrahOverviewPayload
+): VisaPackageRecord {
+  const hotelMap = new Map(data.hotels.map((h) => [h.id, h]));
+  const busMap = new Map(data.buses.map((b) => [b.id, b]));
+  const shirka = group.shirkaId ? data.shirkas.find((s) => s.id === group.shirkaId) : null;
+  const linkedBooking = group.bookingId ? data.bookingsRef.find((b) => b.id === group.bookingId) : null;
+  const linkedHhr = group.hhrBookingId ? data.hhrBookingsRef.find((h) => h.id === group.hhrBookingId) : null;
+  const groupPax = data.passengers.filter((p) => p.groupId === group.id && p.status !== "CANCELLED");
+  const totalPax = Math.max(groupPax.length, group.paxTarget || 0);
+  const startIso = group.departureDate || new Date().toISOString().slice(0, 10);
+  const endIso = group.returnDate && group.returnDate >= startIso ? group.returnDate : addDays(startIso, 8);
+  const totalDays = Math.max(1, computeDurationDays(startIso, endIso, 9));
+
+  const groupFlights = data.flights
+    .filter((f) => f.groupId === group.id)
+    .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
+  const groupStays = data.stays
+    .filter((s) => s.groupId === group.id)
+    .sort((a, b) => a.checkInDate.localeCompare(b.checkInDate));
+  const groupBusAssigns = data.busAssignments
+    .filter((ba) => ba.groupId === group.id)
+    .sort((a, b) => a.departureAt.localeCompare(b.departureAt));
+
+  const flights = groupFlights.map((f) => {
+    const dt = String(f.scheduledAt || "");
+    const datePart = dt.slice(0, 10) || startIso;
+    const timePart = dt.includes("T") ? dt.split("T")[1].slice(0, 5) : "";
+    const isRet = String(f.direction || "").toUpperCase() === "DEPARTURE" || String(f.direction || "").toUpperCase() === "RETURN";
+    return {
+      id: `umr-fl-${f.id}`,
+      type: (isRet ? "return" : "departure") as "departure" | "return",
+      title: isRet ? "Penerbangan Kepulangan" : "Penerbangan Keberangkatan",
+      carrier: f.airline || "Maskapai",
+      flightNumber: f.flightNumber || "",
+      route: `${f.originAirport} → ${f.destinationAirport}`,
+      from: f.originAirport,
+      to: f.destinationAirport,
+      date: datePart,
+      etd: isRet ? timePart : timePart,
+      eta: f.actualAt && f.actualAt.includes("T") ? f.actualAt.split("T")[1].slice(0, 5) : "",
+      notes: [f.terminal ? `Terminal ${f.terminal}` : "", f.meetingPoint ? `Meeting: ${f.meetingPoint}` : ""].filter(Boolean).join(" · "),
+    };
+  });
+
+  const hotels = groupStays.map((s) => {
+    const ht = hotelMap.get(s.hotelId);
+    const nights = Math.max(1, computeDurationDays(s.checkInDate, s.checkOutDate, 4));
+    return {
+      id: `umr-st-${s.id}`,
+      city: s.city || ht?.city || "Makkah",
+      hotelName: ht?.name || `Hotel #${s.hotelId}`,
+      checkIn: s.checkInDate,
+      checkOut: s.checkOutDate,
+      durationNights: nights,
+      roomInfo: [
+        s.confirmationNumber ? `HCN: ${s.confirmationNumber}` : "",
+        ht?.distance ? `Jarak: ${ht.distance}` : "",
+        s.notes || "",
+      ].filter(Boolean).join(" · "),
+    };
+  });
+
+  // Deduplicate bus routes per bus+routeLabel+date
+  const seenBusKeys = new Set<string>();
+  const transports: VisaPackageRecord["data"]["transports"] = [];
+  for (const ba of groupBusAssigns) {
+    const bus = busMap.get(ba.busId);
+    const dt = String(ba.departureAt || "");
+    const datePart = dt.slice(0, 10) || startIso;
+    const timePart = dt.includes("T") ? dt.split("T")[1].slice(0, 5) : "08:00";
+    const key = `${ba.busId}-${ba.routeLabel}-${datePart}`;
+    if (seenBusKeys.has(key)) continue;
+    seenBusKeys.add(key);
+    const routeParts = String(ba.routeLabel || "").split(/\s*(?:→|->|-)\s*/);
+    transports.push({
+      id: `umr-bus-${ba.id}`,
+      date: datePart,
+      time: timePart,
+      from: routeParts[0]?.trim() || "Bandara",
+      to: routeParts[1]?.trim() || "Hotel",
+      routeTitle: ba.routeLabel,
+      vehicleType: bus ? `${bus.busType} · ${bus.plateNumber} (${bus.operatorName})` : "Bus Rombongan",
+      notes: [bus?.driverName ? `Driver: ${bus.driverName}` : "", bus?.driverPhone || ""].filter(Boolean).join(" · "),
+    });
+  }
+
+  // Generate day-by-day itinerary using real flights, stays, and bus milestones
+  const itinerary: VisaPackageRecord["itinerary"] = [];
+  for (let i = 0; i < totalDays; i++) {
+    const dayIso = addDays(startIso, i);
+    const { dateStr, dayName } = fmtDateDay(dayIso);
+    const dayStay = groupStays.find((s) => dayIso >= s.checkInDate && dayIso < s.checkOutDate);
+    const stayHotel = dayStay ? hotelMap.get(dayStay.hotelId) : null;
+    const dayFlights = groupFlights.filter((f) => String(f.scheduledAt || "").slice(0, 10) === dayIso);
+    const dayBuses = transports.filter((t) => t.date === dayIso);
+
+    const acts: string[] = [];
+    for (const df of dayFlights) {
+      acts.push(`Penerbangan ${df.airline || ""} ${df.flightNumber}: ${df.originAirport} → ${df.destinationAirport} (${df.direction})`);
+    }
+    for (const db of dayBuses) {
+      acts.push(`Transfer armada ${db.vehicleType || "Bus"}: ${db.routeTitle} pukul ${db.time}`);
+    }
+    if (dayStay && dayIso === dayStay.checkInDate) {
+      acts.push(`Check-in ${stayHotel?.name || dayStay.city} (${dayStay.city})${dayStay.confirmationNumber ? ` · HCN ${dayStay.confirmationNumber}` : ""}`);
+    }
+    if (acts.length === 0) {
+      const activeCity = dayStay?.city || stayHotel?.city || (i < totalDays / 2 ? "Makkah" : "Madinah");
+      acts.push(`Agenda ibadah & kegiatan rombongan di ${activeCity}${stayHotel ? ` (Menginap di ${stayHotel.name})` : ""}`);
+    }
+
+    const cityLabel = dayStay?.city || stayHotel?.city || (i === 0 ? "Keberangkatan" : i === totalDays - 1 ? "Kepulangan" : "Makkah / Madinah");
+    itinerary.push({
+      day: i + 1,
+      dateStr,
+      dayName,
+      city: cityLabel,
+      title: i === 0 ? "Keberangkatan & Kedatangan Rombongan" : i === totalDays - 1 ? "Check-Out & Kepulangan ke Tanah Air" : `Program Hari ke-${i + 1} · ${cityLabel}`,
+      activities: acts,
+      meals: i === 0 || i === totalDays - 1 ? "On Board / Sesuai Jadwal" : "B / L / D",
+      highlights: linkedHhr && i === Math.floor(totalDays / 2) ? `Terkoneksi HHR ${linkedHhr.bookingCode}` : undefined,
+    });
+  }
+
+  return {
+    id: `umr-group-${group.id}-${group.groupCode.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`,
+    updatedAt: new Date().toISOString(),
+    status: "SIAP_PENGAJUAN",
+    data: {
+      general: {
+        agencyOrPackageName: `${group.groupCode} — ${group.name}`,
+        programDuration: `${totalDays} Hari`,
+        startDate: startIso,
+        endDate: endIso,
+        adultPax: totalPax,
+        childPax: 0,
+        infantPax: 0,
+        totalPax,
+        tourLeaderName: group.leaderName || "",
+        tourLeaderPhone: group.leaderPhone || "",
+        muthawwifName: shirka?.contactName || "",
+        notes: [
+          `Disinkronkan dari Umrah Operations Group ${group.groupCode} (${group.status}).`,
+          linkedBooking ? `Booking Ref: ${linkedBooking.reference}.` : "",
+          linkedHhr ? `HHR Booking: ${linkedHhr.bookingCode}.` : "",
+          group.notes || "",
+        ].filter(Boolean).join(" "),
+        ppiuName: "PT. TAMIMA JAYA WISATA",
+        ppiuLicenseNo: "SK Kemenag No. 129/2021",
+        docRefNumber: linkedBooking?.reference || group.groupCode,
+        submissionDate: new Date().toISOString().slice(0, 10),
+        visaProvider: shirka?.name || "",
+        destinationCountry: "Arab Saudi",
+      },
+      flights,
+      hotels,
+      transports,
+      worships: [],
+    },
+    itinerary,
+  };
+}
+
+function upsertFullVisaPackageRecord(record: VisaPackageRecord): { ok: boolean; isNew: boolean } {
+  if (typeof window === "undefined") return { ok: false, isNew: false };
+  try {
+    const raw = window.localStorage.getItem(VISA_PACKAGES_STORAGE_KEY);
+    const list: VisaPackageRecord[] = raw ? (JSON.parse(raw) as VisaPackageRecord[]) : [];
+    const idx = list.findIndex((r) => r.id === record.id);
+    const next = [...list];
+    let isNew = true;
+    if (idx >= 0) {
+      // Preserve custom itinerary or worship notes if user already edited them in Visa module
+      next[idx] = {
+        ...record,
+        status: list[idx].status || record.status,
+        itinerary: list[idx].itinerary?.length ? list[idx].itinerary : record.itinerary,
+        data: {
+          ...record.data,
+          worships: list[idx].data?.worships?.length ? list[idx].data.worships : record.data.worships,
+        },
+      };
+      isNew = false;
+    } else {
+      next.unshift(record);
+    }
+    window.localStorage.setItem(VISA_PACKAGES_STORAGE_KEY, JSON.stringify(next));
+    return { ok: true, isNew };
+  } catch {
+    return { ok: false, isNew: false };
+  }
+}
 
 interface UmrahOverviewPayload {
   shirkas: UmrahShirka[];
@@ -173,6 +411,29 @@ export function UmrahOpsHub({
   const [todayDate, setTodayDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>("ALL");
   const [search, setSearch] = useState("");
+  const [peopleViewMode, setPeopleViewMode] = useState<"list" | "passport-scan">("list");
+  const groupSel = useTableSelection<number>();
+  const peopleSel = useTableSelection<number>();
+  const manifestSel = useTableSelection<number>();
+  const costSel = useTableSelection<number>();
+  const [batchGroupTarget, setBatchGroupTarget] = useState<string>("");
+  const [batchStatusTarget, setBatchStatusTarget] = useState<string>("CONFIRMED");
+  const [batchConfirmKind, setBatchConfirmKind] = useState<"groups" | "people" | "costs" | null>(null);
+  const [selectedPaketGroupId, setSelectedPaketGroupId] = useState<number | null>(null);
+  const [paketModalState, setPaketModalState] = useState<{
+    open: boolean;
+    groupId: number | null;
+    docKind: "paket-info" | "itinerary";
+  }>({ open: false, groupId: null, docKind: "paket-info" });
+  const [docPrefs, setDocPrefs] = useState<DocTemplatePrefs>(() => loadDocTemplatePrefs());
+
+  useEffect(() => {
+    return subscribeDocTemplatePrefs((incoming) => {
+      setDocPrefs((prev) =>
+        JSON.stringify(prev) === JSON.stringify(incoming) ? prev : incoming
+      );
+    });
+  }, []);
 
   // Quick creation form states
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -294,9 +555,36 @@ export function UmrahOpsHub({
     setLoading(true);
     setError("");
     try {
-      const res = await apiFetch("/api/umrah/overview", { cache: "no-store" });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json?.error || "Unable to load Umrah Operations data.");
+      let res = await apiFetch("/api/umrah/overview", { cache: "no-store" });
+      if (res.status === 401) {
+        const refreshed = await getAuthBearerToken(true);
+        if (refreshed) {
+          res = await apiFetch("/api/umrah/overview", {
+            cache: "no-store",
+            headers: { Authorization: `Bearer ${refreshed}` },
+          });
+        }
+      }
+      const rawText = await res.text();
+      let json: any = null;
+      try {
+        json = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        json = null;
+      }
+      if (!res.ok) {
+        const detail =
+          json?.error ||
+          (res.status === 401
+            ? "Session expired. Please sign in again to load Umrah Operations data."
+            : res.status === 403
+              ? "Your account does not have permission to view Umrah Operations."
+              : `Unable to load Umrah Operations data (HTTP ${res.status}).`);
+        throw new Error(detail);
+      }
+      if (!json || typeof json !== "object") {
+        throw new Error("Server returned an unexpected response while loading Umrah Operations data.");
+      }
       setData(json as UmrahOverviewPayload);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to load Umrah Operations data.");
@@ -326,6 +614,41 @@ export function UmrahOpsHub({
       } catch (err) {
         onToast(err instanceof Error ? err.message : "Operation failed.");
         return null;
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [loadData, onToast]
+  );
+
+  const runBatchRequests = useCallback(
+    async (
+      key: string,
+      tasks: Array<{ url: string; method: string; body?: unknown }>,
+      successLabel: (ok: number, fail: number) => string,
+      onDone?: () => void
+    ) => {
+      if (!tasks.length) return;
+      setBusyKey(key);
+      let okCount = 0;
+      let failCount = 0;
+      try {
+        for (const t of tasks) {
+          try {
+            const res = await apiFetch(t.url, {
+              method: t.method,
+              headers: { "Content-Type": "application/json" },
+              ...(t.body !== undefined ? { body: JSON.stringify(t.body) } : {}),
+            });
+            if (res.ok) okCount += 1;
+            else failCount += 1;
+          } catch {
+            failCount += 1;
+          }
+        }
+        onToast(successLabel(okCount, failCount));
+        await loadData();
+        onDone?.();
       } finally {
         setBusyKey(null);
       }
@@ -373,6 +696,98 @@ export function UmrahOpsHub({
   const busMap = useMemo(() => new Map((data?.buses || []).map((b) => [b.id, b])), [data?.buses]);
   const bookingMap = useMemo(() => new Map((data?.bookingsRef || []).map((b) => [b.id, b])), [data?.bookingsRef]);
   const partyMap = useMemo(() => new Map((data?.partiesRef || []).map((p) => [p.id, p])), [data?.partiesRef]);
+  const shirkaMap = useMemo(() => new Map((data?.shirkas || []).map((s) => [s.id, s])), [data?.shirkas]);
+
+  const activePaketGroup = useMemo(() => {
+    if (!data?.groups?.length) return null;
+    if (selectedPaketGroupId !== null) {
+      return data.groups.find((g) => g.id === selectedPaketGroupId) || data.groups[0];
+    }
+    if (selectedGroupFilter !== "ALL") {
+      return data.groups.find((g) => String(g.id) === selectedGroupFilter) || data.groups[0];
+    }
+    return data.groups[0];
+  }, [data?.groups, selectedPaketGroupId, selectedGroupFilter]);
+
+  const modalPaketGroup = useMemo(() => {
+    if (!data?.groups?.length) return null;
+    if (paketModalState.groupId !== null) {
+      return data.groups.find((g) => g.id === paketModalState.groupId) || null;
+    }
+    return activePaketGroup;
+  }, [data?.groups, paketModalState.groupId, activePaketGroup]);
+
+  const modalPaketRecord = useMemo(() => {
+    if (!data || !modalPaketGroup) return null;
+    return buildVisaRecordFromUmrahGroup(modalPaketGroup, data);
+  }, [data, modalPaketGroup]);
+
+  const renderDocOpts = useMemo(
+    () => ({
+      templateId: docPrefs.templateId,
+      itineraryLayout: docPrefs.itineraryLayout,
+      showWatermark: docPrefs.showWatermark,
+      watermarkText: docPrefs.watermarkText,
+      showSignature: docPrefs.showSignature,
+      fontOverride: docPrefs.fontOverride,
+      densityOverride: docPrefs.densityOverride,
+    }),
+    [docPrefs]
+  );
+
+  const modalLiveHtml = useMemo(() => {
+    if (!modalPaketRecord) return "";
+    return paketModalState.docKind === "paket-info"
+      ? buildPaketInfoPrintHtml(modalPaketRecord, false, renderDocOpts)
+      : buildItineraryPrintHtml(modalPaketRecord, false, renderDocOpts);
+  }, [modalPaketRecord, paketModalState.docKind, renderDocOpts]);
+
+  const openGroupPaketInfoModal = (groupId: number, docKind: "paket-info" | "itinerary" = "paket-info") => {
+    setSelectedPaketGroupId(groupId);
+    setPaketModalState({ open: true, groupId, docKind });
+  };
+
+  const handlePrintGroupDoc = (rec: VisaPackageRecord, kind: "paket-info" | "itinerary") => {
+    const html =
+      kind === "paket-info"
+        ? buildPaketInfoPrintHtml(rec, false, renderDocOpts)
+        : buildItineraryPrintHtml(rec, false, renderDocOpts);
+    const ok = printHtmlDocument(html);
+    if (!ok) {
+      downloadStandaloneHtml(html, makeVisaDocFilename(rec, kind));
+      onToast("Print iframe diblokir — file HTML siap cetak berhasil diunduh.");
+    }
+  };
+
+  const handleDownloadGroupDoc = (rec: VisaPackageRecord, kind: "paket-info" | "itinerary", format: "doc" | "html") => {
+    const html =
+      kind === "paket-info"
+        ? buildPaketInfoPrintHtml(rec, format === "doc", renderDocOpts)
+        : buildItineraryPrintHtml(rec, format === "doc", renderDocOpts);
+    const base = makeVisaDocFilename(rec, kind);
+    if (format === "doc") {
+      downloadWordDoc(html, base);
+      onToast(`Dokumen Word (${kind === "paket-info" ? "Paket Info" : "Itinerary"}) berhasil diunduh.`);
+    } else {
+      downloadStandaloneHtml(html, base);
+      onToast(`Dokumen siap cetak (${kind === "paket-info" ? "Paket Info" : "Itinerary"}) berhasil diunduh.`);
+    }
+  };
+
+  const handleSyncGroupToVisaModule = (rec: VisaPackageRecord, targetPath = "/visa/paket-info") => {
+    const res = upsertFullVisaPackageRecord(rec);
+    if (res.ok) {
+      onToast(
+        res.isNew
+          ? `"${rec.data.general.agencyOrPackageName}" dikirim ke Modul Paket Info & Itinerary.`
+          : `"${rec.data.general.agencyOrPackageName}" diperbarui di Modul Paket Info & Itinerary.`
+      );
+      setPaketModalState((s) => ({ ...s, open: false }));
+      onNavigate(targetPath);
+    } else {
+      onToast("Gagal menyimpan ke penyimpanan lokal Paket Info.");
+    }
+  };
 
   const filteredPassengers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -617,6 +1032,67 @@ export function UmrahOpsHub({
               </div>
             </div>
           </div>
+
+          <div className="rounded-xl border border-[#D3E0F7] bg-[#EEF3FC]/60 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#0A1628]">Connected TAMIMA Operational Data</h2>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Live data loaded from existing master catalogs and bookings —{" "}
+                  <strong>{data.hotels.length}</strong> hotels,{" "}
+                  <strong>{data.bookingsRef.length}</strong> bookings,{" "}
+                  <strong>{data.partiesRef.length}</strong> clients/vendors,{" "}
+                  <strong>{data.hhrBookingsRef.length}</strong> HHR rail bookings, and{" "}
+                  <strong>{data.hhrPassengersRef.length}</strong> HHR passengers.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {canWrite && data.hhrPassengersRef.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busyKey === "sync-hhr-today"}
+                    onClick={() =>
+                      void mutate(
+                        "sync-hhr-today",
+                        "/api/umrah/passengers/import-sources",
+                        "POST",
+                        { source: "hhr", groupId: null },
+                        "Synced HHR passengers into Umrah Operations."
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#002B8F] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#001F6B] disabled:opacity-60"
+                  >
+                    <TrainFront size={13} /> Load HHR Passengers ({data.hhrPassengersRef.length})
+                  </button>
+                )}
+                {canWrite && jamaahManifests.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busyKey === "sync-fs-today"}
+                    onClick={() =>
+                      void mutate(
+                        "sync-fs-today",
+                        "/api/umrah/passengers/import-sources",
+                        "POST",
+                        { source: "manifest", groupId: null, entries: jamaahManifests },
+                        "Synced Jamaah manifest entries into Umrah Operations."
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#002B8F] bg-white px-3 py-1.5 text-xs font-semibold text-[#002B8F] hover:bg-blue-50 disabled:opacity-60"
+                  >
+                    <RefreshCw size={13} /> Load Manifest ({jamaahManifests.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setTab("groups")}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF5A00] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#e05000]"
+                >
+                  <Plus size={13} /> Create / Link Group
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
@@ -667,9 +1143,87 @@ export function UmrahOpsHub({
           )}
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-            <table className="w-full min-w-[720px] text-left text-xs">
+            <BatchActionBar
+              count={groupSel.count}
+              totalFiltered={data.groups.length}
+              label="group"
+              onSelectAll={() => groupSel.toggleAll(data.groups.map((g) => g.id))}
+              onClear={() => {
+                groupSel.clear();
+                setBatchConfirmKind(null);
+              }}
+              onExportCsv={() => {
+                const picked = data.groups.filter((g) => groupSel.selectedSet.has(g.id));
+                downloadBatchCsv(
+                  `tamima-umrah-groups-${todayDate}`,
+                  ["Kode Group", "Nama Group", "Berangkat", "Pulang", "Target Pax", "Pax Terdaftar", "Leader", "Telepon", "Status"],
+                  picked.map((g) => [
+                    g.groupCode,
+                    g.name,
+                    g.departureDate,
+                    g.returnDate,
+                    g.paxTarget,
+                    data.passengers.filter((p) => p.groupId === g.id && p.status !== "CANCELLED").length,
+                    g.leaderName || "",
+                    g.leaderPhone || "",
+                    g.status,
+                  ])
+                );
+              }}
+              extraActions={
+                canDelete ? (
+                  batchConfirmKind === "groups" ? (
+                    <div className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[11px] font-bold">
+                      <span>Hapus {groupSel.count} group?</span>
+                      <button
+                        type="button"
+                        disabled={busyKey === "batch-del-groups"}
+                        onClick={() => {
+                          const ids = [...groupSel.selectedIds];
+                          setBatchConfirmKind(null);
+                          void runBatchRequests(
+                            "batch-del-groups",
+                            ids.map((id) => ({ url: `/api/umrah/groups/${id}`, method: "DELETE" })),
+                            (ok, fail) => `${ok} group dihapus${fail ? `, ${fail} gagal` : ""}.`,
+                            groupSel.clear
+                          );
+                        }}
+                        className="rounded bg-white px-2 py-0.5 text-rose-700 hover:bg-rose-50"
+                      >
+                        Ya
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBatchConfirmKind(null)}
+                        className="rounded px-1.5 py-0.5 text-white/90 hover:bg-white/10"
+                      >
+                        Batal
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setBatchConfirmKind("groups")}
+                      className="inline-flex items-center gap-1 rounded-md bg-rose-500/90 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-600 cursor-pointer"
+                    >
+                      <Trash2 size={12} /> Hapus
+                    </button>
+                  )
+                ) : undefined
+              }
+            />
+            <table className="w-full min-w-[760px] text-left text-xs">
               <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
                 <tr>
+                  <th className="w-9 px-3 py-3 text-center">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua group"
+                      checked={groupSel.areAllSelected(data.groups.map((g) => g.id))}
+                      onChange={() => groupSel.toggleAll(data.groups.map((g) => g.id))}
+                      className="h-3.5 w-3.5 accent-[#FF5A00] cursor-pointer"
+                    />
+                  </th>
                   <th className="px-4 py-3">Group</th>
                   <th className="px-4 py-3">Dates</th>
                   <th className="px-4 py-3">Linked Records</th>
@@ -682,7 +1236,16 @@ export function UmrahOpsHub({
                 {data.groups.map((g) => {
                   const paxCount = data.passengers.filter((p) => p.groupId === g.id && p.status !== "CANCELLED").length;
                   return (
-                    <tr key={g.id} className="hover:bg-slate-50">
+                    <tr key={g.id} className={groupSel.isSelected(g.id) ? "bg-orange-50/50" : "hover:bg-slate-50"}>
+                      <td className="px-3 py-3 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih group ${g.groupCode}`}
+                          checked={groupSel.isSelected(g.id)}
+                          onChange={() => groupSel.toggle(g.id)}
+                          className="h-3.5 w-3.5 accent-[#002B8F] cursor-pointer"
+                        />
+                      </td>
                       <td className="px-4 py-3">
                         <div className="font-bold text-[#0A1628]">{g.groupCode} · {g.name}</div>
                         <div className="text-[11px] text-slate-500">Leader: {g.leaderName || "—"} {g.leaderPhone ? `(${g.leaderPhone})` : ""}</div>
@@ -705,7 +1268,15 @@ export function UmrahOpsHub({
                         <span className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${statusPill(g.status)}`}>{g.status}</span>
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openGroupPaketInfoModal(g.id, "paket-info")}
+                            className="inline-flex items-center gap-1 rounded border border-[#FF5A00]/50 bg-[#FFF7ED] px-2 py-1 text-[10.5px] font-bold text-[#C2410C] hover:bg-[#FFEDD5]"
+                            title="Lihat Result Group Details sebagai Paket Info, Preview, Print & Unduh"
+                          >
+                            <FileText size={11} /> Paket Info
+                          </button>
                           <button type="button" onClick={() => { setSelectedGroupFilter(String(g.id)); setTab("manifest"); }} className="rounded border border-slate-300 px-2 py-1 text-[10.5px] font-semibold text-[#0A1628] hover:border-[#FF5A00]">
                             Manifest
                           </button>
@@ -724,7 +1295,7 @@ export function UmrahOpsHub({
                 })}
                 {data.groups.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="px-4 py-6">
+                    <td colSpan={7} className="px-4 py-6">
                       <EmptyState
                         title="No Umrah groups created yet"
                         detail="Groups organize departures, link bookings and shirkas, and drive rooming, buses, and manifests. Optionally add a booking or shirka first."
@@ -741,45 +1312,257 @@ export function UmrahOpsHub({
               </tbody>
             </table>
           </div>
+
+          {/* RESULT GROUP DETAILS AS PAKET INFO */}
+          {activePaketGroup && (() => {
+            const grpRec = buildVisaRecordFromUmrahGroup(activePaketGroup, data);
+            const grpShirka = activePaketGroup.shirkaId ? shirkaMap.get(activePaketGroup.shirkaId) : null;
+            const grpBooking = activePaketGroup.bookingId ? bookingMap.get(activePaketGroup.bookingId) : null;
+            const grpPaxCount = data.passengers.filter((p) => p.groupId === activePaketGroup.id && p.status !== "CANCELLED").length;
+            return (
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-700 bg-[#0F172A] px-4 py-3 text-white">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded bg-[#F97316] px-2 py-0.5 text-[9.5px] font-extrabold tracking-wider uppercase text-white">
+                        Result Group Details · Paket Info
+                      </span>
+                      <select
+                        aria-label="Pilih grup untuk Paket Info"
+                        value={activePaketGroup.id}
+                        onChange={(e) => setSelectedPaketGroupId(Number(e.target.value))}
+                        className="rounded border border-white/20 bg-white/10 px-2 py-0.5 text-[11px] font-bold text-white outline-none"
+                      >
+                        {data.groups.map((g) => (
+                          <option key={g.id} value={g.id} className="text-slate-900">
+                            {g.groupCode} · {g.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-300">
+                      Ringkasan operasional terpadu siap pratinjau, cetak PDF, unduh .DOC/.HTML, dan sinkron ke modul Paket Info &amp; Itinerary.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => openGroupPaketInfoModal(activePaketGroup.id, "paket-info")}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-[#F97316] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-[#ea580c]"
+                    >
+                      <Eye size={13} /> Preview &amp; Cetak Paket Info
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openGroupPaketInfoModal(activePaketGroup.id, "itinerary")}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/25 bg-white/10 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/20"
+                    >
+                      <CalendarDays size={13} /> Itinerary
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadGroupDoc(grpRec, "paket-info", "doc")}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-white/25 bg-white/10 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/20"
+                    >
+                      <FileDown size={13} /> .DOC
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSyncGroupToVisaModule(grpRec, "/visa/paket-info")}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-emerald-400/50 bg-emerald-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700"
+                    >
+                      <Send size={12} /> Kirim ke Paket Info Visa
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-4 p-4">
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <div className="rounded-lg border border-slate-200 border-l-4 border-l-[#F97316] bg-[#F8FAFC] p-2.5">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Kode Grup &amp; Durasi</div>
+                      <div className="mt-0.5 text-xs font-extrabold text-[#0F172A]">{activePaketGroup.groupCode}</div>
+                      <div className="text-[10.5px] text-slate-600">{grpRec.data.general.programDuration} · {activePaketGroup.departureDate} s/d {activePaketGroup.returnDate}</div>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 border-l-4 border-l-[#0F172A] bg-[#F8FAFC] p-2.5">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Jamaah (Aktif / Target)</div>
+                      <div className="mt-0.5 text-xs font-extrabold tabular-nums text-[#0F172A]">{grpPaxCount} / {activePaketGroup.paxTarget} Pax</div>
+                      <div className="text-[10.5px] text-slate-600">Leader: {activePaketGroup.leaderName || "—"} {activePaketGroup.leaderPhone ? `(${activePaketGroup.leaderPhone})` : ""}</div>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 border-l-4 border-l-blue-700 bg-[#F8FAFC] p-2.5">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Shirka / Muasasah</div>
+                      <div className="mt-0.5 text-xs font-extrabold text-[#0F172A]">{grpShirka?.name || "Belum ditautkan"}</div>
+                      <div className="text-[10.5px] text-slate-600">{grpShirka?.licenseNumber || grpShirka?.city || "—"}</div>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 border-l-4 border-l-emerald-600 bg-[#F8FAFC] p-2.5">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Referensi Terkait</div>
+                      <div className="mt-0.5 text-xs font-extrabold text-[#0F172A]">{grpBooking?.reference || "Standalone"}</div>
+                      <div className="text-[10.5px] text-slate-600">{activePaketGroup.hhrBookingId ? `HHR #${activePaketGroup.hhrBookingId}` : "Tanpa HHR"} · Status: {activePaketGroup.status}</div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+                    <div className="rounded-lg border border-slate-200 p-3">
+                      <div className="mb-2 flex items-center justify-between text-[11px] font-extrabold uppercase text-[#0F172A]">
+                        <span>Penerbangan ({grpRec.data.flights.length})</span>
+                      </div>
+                      <div className="space-y-1.5 text-[11px]">
+                        {grpRec.data.flights.map((fl) => (
+                          <div key={fl.id} className="rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5">
+                            <div className="font-bold text-[#0F172A]">{fl.carrier} {fl.flightNumber}</div>
+                            <div className="text-slate-600">{fl.route} · {fl.date} {fl.etd ? `(${fl.etd})` : ""}</div>
+                          </div>
+                        ))}
+                        {grpRec.data.flights.length === 0 && <div className="text-slate-400">Belum ada penerbangan untuk grup ini.</div>}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 p-3">
+                      <div className="mb-2 flex items-center justify-between text-[11px] font-extrabold uppercase text-[#0F172A]">
+                        <span>Hotel &amp; Akomodasi ({grpRec.data.hotels.length})</span>
+                      </div>
+                      <div className="space-y-1.5 text-[11px]">
+                        {grpRec.data.hotels.map((ht) => (
+                          <div key={ht.id} className="rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5">
+                            <div className="font-bold text-[#0F172A]">{ht.hotelName} ({ht.city})</div>
+                            <div className="text-slate-600">{ht.checkIn} → {ht.checkOut} · {ht.durationNights} Mlm {ht.roomInfo ? `· ${ht.roomInfo}` : ""}</div>
+                          </div>
+                        ))}
+                        {grpRec.data.hotels.length === 0 && <div className="text-slate-400">Belum ada stay hotel untuk grup ini.</div>}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 p-3">
+                      <div className="mb-2 flex items-center justify-between text-[11px] font-extrabold uppercase text-[#0F172A]">
+                        <span>Armada &amp; Rute Bus ({grpRec.data.transports.length})</span>
+                      </div>
+                      <div className="space-y-1.5 text-[11px]">
+                        {grpRec.data.transports.map((tr) => (
+                          <div key={tr.id} className="rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5">
+                            <div className="font-bold text-[#0F172A]">{tr.routeTitle}</div>
+                            <div className="text-slate-600">{tr.date} {tr.time} · {tr.vehicleType}</div>
+                          </div>
+                        ))}
+                        {grpRec.data.transports.length === 0 && <div className="text-slate-400">Belum ada jadwal bus untuk grup ini.</div>}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
       {/* ================= TAB: PEOPLE / JAMAAH ================= */}
       {tab === "people" && data && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search name, passport, visa..." className="rounded-lg border border-slate-300 py-1.5 pl-8 pr-3 text-xs" />
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-2.5">
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setPeopleViewMode("list")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-bold transition ${
+                  peopleViewMode === "list"
+                    ? "bg-white text-[#0F172A] shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Users size={13} /> Daftar Jamaah ({filteredPassengers.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPeopleViewMode("passport-scan")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-bold transition ${
+                  peopleViewMode === "passport-scan"
+                    ? "bg-[#F97316] text-white shadow-xs"
+                    : "text-slate-700 hover:text-[#F97316]"
+                }`}
+              >
+                <ScanLine size={13} /> Scan Paspor &amp; Manifest (MRZ)
+              </button>
+            </div>
+
+            {peopleViewMode === "list" && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search name, passport, visa..." className="rounded-lg border border-slate-300 py-1.5 pl-8 pr-3 text-xs" />
+                </div>
+                <select value={selectedGroupFilter} onChange={(e) => setSelectedGroupFilter(e.target.value)} className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                  <option value="ALL">All Groups</option>
+                  {data.groups.map((g) => <option key={g.id} value={g.id}>{g.groupCode} · {g.name}</option>)}
+                </select>
+                {canWrite && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyKey === "sync-hhr"}
+                      onClick={() => void mutate("sync-hhr", "/api/umrah/passengers/import-sources", "POST", { source: "hhr", groupId: selectedGroupFilter !== "ALL" ? Number(selectedGroupFilter) : null }, "Synced passengers from HHR module.")}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0A1628] hover:bg-slate-50"
+                    >
+                      <TrainFront size={13} /> Import from HHR ({data.hhrPassengersRef.length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyKey === "sync-fs" || jamaahManifests.length === 0}
+                      onClick={() => void mutate("sync-fs", "/api/umrah/passengers/import-sources", "POST", { source: "manifest", groupId: selectedGroupFilter !== "ALL" ? Number(selectedGroupFilter) : null, entries: jamaahManifests }, "Synced Jamaah manifest entries.")}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0A1628] hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <RefreshCw size={13} /> Import Manifest ({jamaahManifests.length})
+                    </button>
+                  </>
+                )}
               </div>
-              <select value={selectedGroupFilter} onChange={(e) => setSelectedGroupFilter(e.target.value)} className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                <option value="ALL">All Groups</option>
-                {data.groups.map((g) => <option key={g.id} value={g.id}>{g.groupCode} · {g.name}</option>)}
-              </select>
-            </div>
-            {canWrite && (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={busyKey === "sync-hhr"}
-                onClick={() => void mutate("sync-hhr", "/api/umrah/passengers/import-sources", "POST", { source: "hhr", groupId: selectedGroupFilter !== "ALL" ? Number(selectedGroupFilter) : null }, "Synced passengers from HHR module.")}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0A1628] hover:bg-slate-50"
-              >
-                <TrainFront size={13} /> Import from HHR ({data.hhrPassengersRef.length})
-              </button>
-              <button
-                type="button"
-                disabled={busyKey === "sync-fs" || jamaahManifests.length === 0}
-                onClick={() => void mutate("sync-fs", "/api/umrah/passengers/import-sources", "POST", { source: "manifest", groupId: selectedGroupFilter !== "ALL" ? Number(selectedGroupFilter) : null, entries: jamaahManifests }, "Synced Jamaah manifest entries.")}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0A1628] hover:bg-slate-50 disabled:opacity-50"
-              >
-                <RefreshCw size={13} /> Import Manifest ({jamaahManifests.length})
-              </button>
-            </div>
             )}
           </div>
 
+          {peopleViewMode === "passport-scan" ? (
+            <React.Suspense
+              fallback={
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+                  Memuat modul Scan Paspor Indonesia &amp; Manifest...
+                </div>
+              }
+            >
+              <PassportScannerModule
+                groups={data.groups.map((g) => ({
+                  id: g.id,
+                  groupCode: g.groupCode,
+                  name: g.name,
+                }))}
+                onToast={onToast}
+                onSyncRecordsToErp={
+                  canWrite
+                    ? async (scannedRecords: PassportManifestRecord[], groupId: number | null) => {
+                        const entries = scannedRecords
+                          .filter((r) => r.fullName.trim() || r.passportNumber.trim())
+                          .map((r) => ({
+                            id: r.id,
+                            fullName: r.endorsementName || r.fullName,
+                            passportNumber: r.passportNumber,
+                            passportExpiry: r.expiryDate,
+                            gender: r.gender === "P" ? "F" : "M",
+                            nationality: r.nationality || "Indonesian",
+                            dateOfBirth: r.dateOfBirth,
+                          }));
+                        if (!entries.length) {
+                          onToast?.("Tidak ada baris valid untuk dikirim ke ERP.");
+                          return;
+                        }
+                        await mutate(
+                          "sync-passport-scan",
+                          "/api/umrah/passengers/import-sources",
+                          "POST",
+                          { source: "manifest", groupId, entries },
+                          `${entries.length} jamaah hasil scan paspor berhasil disinkronkan ke ERP.`
+                        );
+                      }
+                    : undefined
+                }
+              />
+            </React.Suspense>
+          ) : (
+            <>
           {canWrite && (
           <form
             onSubmit={async (e) => {
@@ -812,9 +1595,156 @@ export function UmrahOpsHub({
           )}
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-            <table className="w-full min-w-[760px] text-left text-xs">
+            <BatchActionBar
+              count={peopleSel.count}
+              totalFiltered={filteredPassengers.length}
+              label="jamaah"
+              onSelectAll={() => peopleSel.toggleAll(filteredPassengers.map((p) => p.id))}
+              onClear={() => {
+                peopleSel.clear();
+                setBatchConfirmKind(null);
+              }}
+              onExportCsv={() => {
+                const picked = filteredPassengers.filter((p) => peopleSel.selectedSet.has(p.id));
+                downloadBatchCsv(
+                  `tamima-daftar-jamaah-${todayDate}`,
+                  ["Nama Lengkap", "Gender", "Kewarganegaraan", "No. Paspor", "Expired Paspor", "No. Visa", "Telepon", "Group", "Status"],
+                  picked.map((p) => [
+                    p.fullName,
+                    p.gender || "",
+                    p.nationality || "",
+                    p.passportNumber || "",
+                    p.passportExpiry || "",
+                    p.visaNumber || "",
+                    p.phone || "",
+                    p.groupId ? groupMap.get(p.groupId)?.groupCode || String(p.groupId) : "Unassigned",
+                    p.status,
+                  ])
+                );
+              }}
+              extraActions={
+                canWrite ? (
+                  <>
+                    <div className="inline-flex items-center gap-1 rounded-md bg-white/10 px-1.5 py-0.5">
+                      <select
+                        aria-label="Pilih group tujuan batch"
+                        value={batchGroupTarget}
+                        onChange={(e) => setBatchGroupTarget(e.target.value)}
+                        className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-[#0F172A]"
+                      >
+                        <option value="">Unassigned</option>
+                        {data.groups.map((g) => (
+                          <option key={g.id} value={g.id}>{g.groupCode}</option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={busyKey === "batch-grp-people"}
+                        onClick={() => {
+                          const ids = [...peopleSel.selectedIds];
+                          const groupIdVal = batchGroupTarget ? Number(batchGroupTarget) : null;
+                          void runBatchRequests(
+                            "batch-grp-people",
+                            ids.map((id) => ({
+                              url: `/api/umrah/passengers/${id}`,
+                              method: "PATCH",
+                              body: { groupId: groupIdVal },
+                            })),
+                            (ok, fail) => `${ok} jamaah dipindahkan group${fail ? `, ${fail} gagal` : ""}.`,
+                            peopleSel.clear
+                          );
+                        }}
+                        className="rounded bg-[#FF5A00] px-2 py-0.5 text-[10.5px] font-bold text-white hover:bg-[#e05000] cursor-pointer"
+                      >
+                        Pindah Group
+                      </button>
+                    </div>
+                    <div className="inline-flex items-center gap-1 rounded-md bg-white/10 px-1.5 py-0.5">
+                      <select
+                        aria-label="Pilih status tujuan batch"
+                        value={batchStatusTarget}
+                        onChange={(e) => setBatchStatusTarget(e.target.value)}
+                        className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-[#0F172A]"
+                      >
+                        {["REGISTERED", "CONFIRMED", "CHECKED_IN", "IN_SAUDI", "RETURNED", "CANCELLED"].map((st) => (
+                          <option key={st} value={st}>{st}</option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={busyKey === "batch-st-people"}
+                        onClick={() => {
+                          const ids = [...peopleSel.selectedIds];
+                          void runBatchRequests(
+                            "batch-st-people",
+                            ids.map((id) => ({
+                              url: `/api/umrah/passengers/${id}`,
+                              method: "PATCH",
+                              body: { status: batchStatusTarget },
+                            })),
+                            (ok, fail) => `Status ${ok} jamaah diubah ke ${batchStatusTarget}${fail ? `, ${fail} gagal` : ""}.`,
+                            peopleSel.clear
+                          );
+                        }}
+                        className="rounded bg-emerald-600 px-2 py-0.5 text-[10.5px] font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                      >
+                        Set Status
+                      </button>
+                    </div>
+                    {canDelete &&
+                      (batchConfirmKind === "people" ? (
+                        <div className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[11px] font-bold">
+                          <span>Hapus {peopleSel.count}?</span>
+                          <button
+                            type="button"
+                            disabled={busyKey === "batch-del-people"}
+                            onClick={() => {
+                              const ids = [...peopleSel.selectedIds];
+                              setBatchConfirmKind(null);
+                              void runBatchRequests(
+                                "batch-del-people",
+                                ids.map((id) => ({ url: `/api/umrah/passengers/${id}`, method: "DELETE" })),
+                                (ok, fail) => `${ok} jamaah dihapus${fail ? `, ${fail} gagal` : ""}.`,
+                                peopleSel.clear
+                              );
+                            }}
+                            className="rounded bg-white px-2 py-0.5 text-rose-700 hover:bg-rose-50"
+                          >
+                            Ya
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBatchConfirmKind(null)}
+                            className="rounded px-1.5 py-0.5 text-white/90 hover:bg-white/10"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setBatchConfirmKind("people")}
+                          className="inline-flex items-center gap-1 rounded-md bg-rose-500/90 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-600 cursor-pointer"
+                        >
+                          <Trash2 size={12} /> Hapus
+                        </button>
+                      ))}
+                  </>
+                ) : undefined
+              }
+            />
+            <table className="w-full min-w-[800px] text-left text-xs">
               <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
                 <tr>
+                  <th className="w-9 px-3 py-3 text-center">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua jamaah"
+                      checked={peopleSel.areAllSelected(filteredPassengers.map((p) => p.id))}
+                      onChange={() => peopleSel.toggleAll(filteredPassengers.map((p) => p.id))}
+                      className="h-3.5 w-3.5 accent-[#FF5A00] cursor-pointer"
+                    />
+                  </th>
                   <th className="px-4 py-3">Jamaah</th>
                   <th className="px-4 py-3">Passport / Visa</th>
                   <th className="px-4 py-3">Group Assignment</th>
@@ -824,7 +1754,16 @@ export function UmrahOpsHub({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredPassengers.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50">
+                  <tr key={p.id} className={peopleSel.isSelected(p.id) ? "bg-orange-50/50" : "hover:bg-slate-50"}>
+                    <td className="px-3 py-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        aria-label={`Pilih jamaah ${p.fullName}`}
+                        checked={peopleSel.isSelected(p.id)}
+                        onChange={() => peopleSel.toggle(p.id)}
+                        className="h-3.5 w-3.5 accent-[#002B8F] cursor-pointer"
+                      />
+                    </td>
                     <td className="px-4 py-2.5">
                       <div className="font-bold text-[#0A1628]">{p.fullName}</div>
                       <div className="text-[11px] text-slate-500">{p.gender || "—"} · {p.nationality || "—"} · {p.phone || "No phone"}</div>
@@ -854,7 +1793,7 @@ export function UmrahOpsHub({
                 ))}
                 {filteredPassengers.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="px-4 py-6">
+                    <td colSpan={6} className="px-4 py-6">
                       <EmptyState
                         title={search.trim() || selectedGroupFilter !== "ALL" ? "No Jamaah match the active filter" : "No Jamaah registered yet"}
                         detail={search.trim() || selectedGroupFilter !== "ALL" ? "Try clearing your search term or switching back to All Groups." : "Register passengers manually or import existing records from HHR Rail or Document Vault manifests."}
@@ -880,6 +1819,8 @@ export function UmrahOpsHub({
               </tbody>
             </table>
           </div>
+            </>
+          )}
         </div>
       )}
 
@@ -900,9 +1841,68 @@ export function UmrahOpsHub({
             </button>
           </div>
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-            <table className="w-full min-w-[960px] text-left text-[11.5px]">
+            <BatchActionBar
+              count={manifestSel.count}
+              totalFiltered={manifestRows.length}
+              label="baris manifest"
+              onSelectAll={() => manifestSel.toggleAll(manifestRows.map((r) => r.passengerId))}
+              onClear={manifestSel.clear}
+              onExportCsv={() => {
+                const picked = manifestRows.filter((r) => manifestSel.selectedSet.has(r.passengerId));
+                downloadCsv(`tamima-manifest-terpilih-${todayDate}.csv`, manifestRowsToCsv(picked));
+                onToast(`${picked.length} baris manifest terpilih di-export ke CSV.`);
+              }}
+              extraActions={
+                canWrite ? (
+                  <div className="inline-flex items-center gap-1 rounded-md bg-white/10 px-1.5 py-0.5">
+                    <select
+                      aria-label="Pilih group tujuan batch manifest"
+                      value={batchGroupTarget}
+                      onChange={(e) => setBatchGroupTarget(e.target.value)}
+                      className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-[#0F172A]"
+                    >
+                      <option value="">Unassigned</option>
+                      {data.groups.map((g) => (
+                        <option key={g.id} value={g.id}>{g.groupCode}</option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={busyKey === "batch-grp-manifest"}
+                      onClick={() => {
+                        const ids = [...manifestSel.selectedIds];
+                        const groupIdVal = batchGroupTarget ? Number(batchGroupTarget) : null;
+                        void runBatchRequests(
+                          "batch-grp-manifest",
+                          ids.map((id) => ({
+                            url: `/api/umrah/passengers/${id}`,
+                            method: "PATCH",
+                            body: { groupId: groupIdVal },
+                          })),
+                          (ok, fail) => `${ok} jamaah manifest dipindahkan group${fail ? `, ${fail} gagal` : ""}.`,
+                          manifestSel.clear
+                        );
+                      }}
+                      className="rounded bg-[#FF5A00] px-2 py-0.5 text-[10.5px] font-bold text-white hover:bg-[#e05000] cursor-pointer"
+                    >
+                      Pindah Group
+                    </button>
+                  </div>
+                ) : undefined
+              }
+            />
+            <table className="w-full min-w-[1000px] text-left text-[11.5px]">
               <thead className="border-b border-slate-200 bg-slate-50 text-[10.5px] font-bold uppercase text-slate-500">
                 <tr>
+                  <th className="w-9 px-3 py-2.5 text-center">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua baris manifest"
+                      checked={manifestSel.areAllSelected(manifestRows.map((r) => r.passengerId))}
+                      onChange={() => manifestSel.toggleAll(manifestRows.map((r) => r.passengerId))}
+                      className="h-3.5 w-3.5 accent-[#FF5A00] cursor-pointer"
+                    />
+                  </th>
                   <th className="px-3 py-2.5">Group</th>
                   <th className="px-3 py-2.5">Full Name</th>
                   <th className="px-3 py-2.5">Passport / Visa</th>
@@ -914,7 +1914,16 @@ export function UmrahOpsHub({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {manifestRows.map((r) => (
-                  <tr key={r.passengerId} className="hover:bg-slate-50">
+                  <tr key={r.passengerId} className={manifestSel.isSelected(r.passengerId) ? "bg-orange-50/50" : "hover:bg-slate-50"}>
+                    <td className="px-3 py-2 text-center">
+                      <input
+                        type="checkbox"
+                        aria-label={`Pilih manifest ${r.fullName}`}
+                        checked={manifestSel.isSelected(r.passengerId)}
+                        onChange={() => manifestSel.toggle(r.passengerId)}
+                        className="h-3.5 w-3.5 accent-[#002B8F] cursor-pointer"
+                      />
+                    </td>
                     <td className="px-3 py-2 font-semibold text-[#0A1628]">{r.groupCode}</td>
                     <td className="px-3 py-2 font-medium text-slate-800">{r.fullName} <span className="text-slate-400">({r.gender})</span></td>
                     <td className="px-3 py-2 font-mono">{r.passportNumber} · {r.visaNumber}</td>
@@ -926,7 +1935,7 @@ export function UmrahOpsHub({
                 ))}
                 {manifestRows.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="px-4 py-6">
+                    <td colSpan={8} className="px-4 py-6">
                       <EmptyState
                         title="No passengers in this manifest view"
                         detail="The consolidated manifest combines each Jamaah with their group, hotel room, bus seat, flights, and HHR ticket. Add Jamaah in People or switch group filter."
@@ -1448,9 +2457,20 @@ export function UmrahOpsHub({
             <h2 className="flex items-center gap-2 text-sm font-bold text-[#0A1628]">
               <Wallet size={15} className="text-[#FF5A00]" /> Operational &amp; Vendor Cost Reports
             </h2>
-            <button type="button" onClick={exportCostReport} disabled={data.costs.length === 0} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-[#0A1628] disabled:opacity-50">
-              <Download size={12} /> Export CSV
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {activePaketGroup && (
+                <button
+                  type="button"
+                  onClick={() => openGroupPaketInfoModal(activePaketGroup.id, "paket-info")}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#0F172A] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#1e293b]"
+                >
+                  <FileText size={12} /> Paket Info ({activePaketGroup.groupCode})
+                </button>
+              )}
+              <button type="button" onClick={exportCostReport} disabled={data.costs.length === 0} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-[#0A1628] disabled:opacity-50">
+                <Download size={12} /> Export CSV
+              </button>
+            </div>
           </div>
           {canWrite && (
           <form
@@ -1512,9 +2532,86 @@ export function UmrahOpsHub({
           </div>
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-            <table className="w-full min-w-[700px] text-left text-xs">
+            <BatchActionBar
+              count={costSel.count}
+              totalFiltered={data.costs.length}
+              label="biaya"
+              onSelectAll={() => costSel.toggleAll(data.costs.map((c) => c.id))}
+              onClear={() => {
+                costSel.clear();
+                setBatchConfirmKind(null);
+              }}
+              onExportCsv={() => {
+                const picked = data.costs.filter((c) => costSel.selectedSet.has(c.id));
+                downloadBatchCsv(
+                  `tamima-umrah-costs-${todayDate}`,
+                  ["Tanggal", "Group", "Kategori", "Deskripsi", "Mata Uang", "Nominal", "IDR Base", "Status Bayar"],
+                  picked.map((c) => [
+                    c.costDate,
+                    groupMap.get(c.groupId)?.groupCode || String(c.groupId),
+                    c.category,
+                    c.description,
+                    c.currency,
+                    Number(c.amount),
+                    Number(c.baseAmountIdr),
+                    c.paymentStatus,
+                  ])
+                );
+              }}
+              extraActions={
+                canDelete ? (
+                  batchConfirmKind === "costs" ? (
+                    <div className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[11px] font-bold">
+                      <span>Hapus {costSel.count} biaya?</span>
+                      <button
+                        type="button"
+                        disabled={busyKey === "batch-del-costs"}
+                        onClick={() => {
+                          const ids = [...costSel.selectedIds];
+                          setBatchConfirmKind(null);
+                          void runBatchRequests(
+                            "batch-del-costs",
+                            ids.map((id) => ({ url: `/api/umrah/costs/${id}`, method: "DELETE" })),
+                            (ok, fail) => `${ok} baris biaya dihapus${fail ? `, ${fail} gagal` : ""}.`,
+                            costSel.clear
+                          );
+                        }}
+                        className="rounded bg-white px-2 py-0.5 text-rose-700 hover:bg-rose-50"
+                      >
+                        Ya
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBatchConfirmKind(null)}
+                        className="rounded px-1.5 py-0.5 text-white/90 hover:bg-white/10"
+                      >
+                        Batal
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setBatchConfirmKind("costs")}
+                      className="inline-flex items-center gap-1 rounded-md bg-rose-500/90 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-600 cursor-pointer"
+                    >
+                      <Trash2 size={12} /> Hapus
+                    </button>
+                  )
+                ) : undefined
+              }
+            />
+            <table className="w-full min-w-[740px] text-left text-xs">
               <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
                 <tr>
+                  <th className="w-9 px-3 py-3 text-center">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua biaya operasional"
+                      checked={costSel.areAllSelected(data.costs.map((c) => c.id))}
+                      onChange={() => costSel.toggleAll(data.costs.map((c) => c.id))}
+                      className="h-3.5 w-3.5 accent-[#FF5A00] cursor-pointer"
+                    />
+                  </th>
                   <th className="px-4 py-3">Date / Group</th>
                   <th className="px-4 py-3">Category &amp; Description</th>
                   <th className="px-4 py-3 text-right">Amount</th>
@@ -1524,7 +2621,16 @@ export function UmrahOpsHub({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {data.costs.map((c) => (
-                  <tr key={c.id}>
+                  <tr key={c.id} className={costSel.isSelected(c.id) ? "bg-orange-50/50" : undefined}>
+                    <td className="px-3 py-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        aria-label={`Pilih biaya ${c.description}`}
+                        checked={costSel.isSelected(c.id)}
+                        onChange={() => costSel.toggle(c.id)}
+                        className="h-3.5 w-3.5 accent-[#002B8F] cursor-pointer"
+                      />
+                    </td>
                     <td className="px-4 py-2.5"><strong>{groupMap.get(c.groupId)?.groupCode || c.groupId}</strong><div className="text-[11px] text-slate-400">{c.costDate}</div></td>
                     <td className="px-4 py-2.5"><span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold">{c.category}</span> <span className="ml-1 text-slate-800">{c.description}</span></td>
                     <td className="px-4 py-2.5 text-right font-semibold tabular-nums">{c.currency} {Number(c.amount).toLocaleString("en-US")}</td>
@@ -1539,7 +2645,7 @@ export function UmrahOpsHub({
                 ))}
                 {data.costs.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="px-4 py-6">
+                    <td colSpan={6} className="px-4 py-6">
                       <EmptyState
                         title="No operational costs recorded yet"
                         detail="Track vendor and ground operational costs in SAR, USD, or IDR alongside their exact IDR base rate per group. Prerequisite: create an Umrah Group first."
@@ -1556,6 +2662,116 @@ export function UmrahOpsHub({
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* ================= GROUP PAKET INFO & ITINERARY PREVIEW MODAL ================= */}
+      {paketModalState.open && modalPaketRecord && modalPaketGroup && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-3 backdrop-blur-xs sm:p-5"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Preview Paket Info Group Umrah"
+        >
+          <div className="flex h-[92vh] w-full max-w-[1160px] flex-col overflow-hidden rounded-xl border border-slate-300 bg-white shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0F172A] px-4 py-3 text-white">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded bg-[#F97316] px-2 py-0.5 text-[9.5px] font-extrabold uppercase tracking-wider">
+                    Umrah Ops · {paketModalState.docKind === "paket-info" ? "Paket Info" : "Itinerary"}
+                  </span>
+                  <strong className="truncate text-sm">
+                    {modalPaketGroup.groupCode} — {modalPaketGroup.name}
+                  </strong>
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-300">
+                  {modalPaketRecord.data.general.programDuration} · {modalPaketRecord.data.general.totalPax} Pax · {modalPaketRecord.data.flights.length} Flight · {modalPaketRecord.data.hotels.length} Hotel · {modalPaketRecord.data.transports.length} Bus
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="inline-flex rounded-md border border-white/20 bg-white/10 p-0.5 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setPaketModalState((s) => ({ ...s, docKind: "paket-info" }))}
+                    className={`cursor-pointer rounded px-2.5 py-1 transition ${
+                      paketModalState.docKind === "paket-info" ? "bg-[#F97316] text-white" : "text-slate-200 hover:bg-white/10"
+                    }`}
+                  >
+                    01. Paket Info
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaketModalState((s) => ({ ...s, docKind: "itinerary" }))}
+                    className={`cursor-pointer rounded px-2.5 py-1 transition ${
+                      paketModalState.docKind === "itinerary" ? "bg-[#F97316] text-white" : "text-slate-200 hover:bg-white/10"
+                    }`}
+                  >
+                    02. Itinerary ({modalPaketRecord.itinerary.length} Hr)
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handlePrintGroupDoc(modalPaketRecord, paketModalState.docKind)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-[#F97316] px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#ea580c]"
+                >
+                  <Printer size={12} /> Cetak / PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadGroupDoc(modalPaketRecord, paketModalState.docKind, "doc")}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-white/25 bg-white/10 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/20"
+                >
+                  <FileDown size={12} /> .DOC
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadGroupDoc(modalPaketRecord, paketModalState.docKind, "html")}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-white/25 bg-white/10 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/20"
+                >
+                  <Download size={12} /> .HTML
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaketModalState((s) => ({ ...s, open: false }))}
+                  className="ml-1 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded border border-white/20 bg-white/10 text-white hover:bg-white/20"
+                  aria-label="Tutup preview"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-hidden bg-slate-200 p-3 sm:p-4">
+              <iframe
+                title={`Preview ${paketModalState.docKind === "paket-info" ? "Paket Info" : "Itinerary"} ${modalPaketGroup.groupCode}`}
+                sandbox=""
+                srcDoc={modalLiveHtml}
+                className="mx-auto h-full w-full max-w-[1040px] rounded-md border border-slate-300 bg-white shadow-sm"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-2.5 text-xs">
+              <span className="text-slate-600">
+                Terintegrasi langsung dengan modul <strong>Paket Info &amp; Itinerary</strong> (standalone).
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSyncGroupToVisaModule(modalPaketRecord, "/visa/paket-info/form-paket")}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-bold text-[#0F172A] hover:bg-slate-50"
+                >
+                  <ExternalLink size={12} /> Edit di Form Paket Info
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSyncGroupToVisaModule(modalPaketRecord, "/visa/paket-info")}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-emerald-700 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800"
+                >
+                  <Send size={12} /> Simpan &amp; Buka di Modul Paket Info Visa
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

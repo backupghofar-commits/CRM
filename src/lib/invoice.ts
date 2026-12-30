@@ -30,6 +30,8 @@ import {
   sanitizeExternalText,
   stripServiceCompositionAndPrice,
   SERVICE_FORMULAS,
+  normalizeBookingAdjustments,
+  type BookingAdjustmentType,
   type DocumentAudience,
   type PaymentTenor,
   type PaymentTenorMilestone,
@@ -51,6 +53,10 @@ export type InvoiceLine = {
   lineTotal: number;
   /** When true (e.g. LA B2B Summary), lineTotal = qty × price × (1 - discount/100) without multiplying by day. */
   ignoreDayMultiplier?: boolean;
+  /** Marks a line as a booking/invoice adjustment (penambahan / pengurangan biaya lain). */
+  isAdjustment?: boolean;
+  /** ADD increases total; DEDUCT preserves signed negative lineTotal. */
+  adjustmentType?: BookingAdjustmentType;
 };
 
 export type InvoiceSnapshot = {
@@ -196,9 +202,22 @@ export function nightsBetween(checkIn: string, checkOut: string): number {
 export function computeLine(item: Partial<InvoiceLine>): InvoiceLine {
   const quantity = Math.max(0, Number(item.quantity) || 0);
   const day = Math.max(0, Number(item.day) || 0);
-  const price = Math.max(0, Number(item.price) || 0);
-  const discount = Math.min(100, Math.max(0, Number(item.discount) || 0));
-  const ignoreDayMultiplier = item.ignoreDayMultiplier === true;
+  const rawPrice = Number(item.price) || 0;
+  const isDeduct = item.adjustmentType === "DEDUCT" || (item.isAdjustment === true && rawPrice < 0);
+  const isAdd = item.adjustmentType === "ADD";
+  const isAdjustment = item.isAdjustment === true || isDeduct || isAdd;
+  const adjustmentType: BookingAdjustmentType | undefined = isDeduct
+    ? "DEDUCT"
+    : isAdd
+      ? "ADD"
+      : undefined;
+  const price = isDeduct
+    ? -Math.abs(rawPrice)
+    : isAdjustment
+      ? rawPrice
+      : Math.max(0, rawPrice);
+  const discount = isAdjustment ? 0 : Math.min(100, Math.max(0, Number(item.discount) || 0));
+  const ignoreDayMultiplier = item.ignoreDayMultiplier === true || isAdjustment;
   const multiplier = ignoreDayMultiplier ? quantity : (day || 1) * quantity;
   const lineTotal = Math.round(multiplier * price * (1 - discount / 100) * 100) / 100;
   return {
@@ -209,6 +228,8 @@ export function computeLine(item: Partial<InvoiceLine>): InvoiceLine {
     checkOut: /^\d{4}-\d{2}-\d{2}$/.test(String(item.checkOut || "")) ? String(item.checkOut) : "",
     day, price, discount, lineTotal,
     ...(ignoreDayMultiplier ? { ignoreDayMultiplier: true } : {}),
+    ...(isAdjustment ? { isAdjustment: true } : {}),
+    ...(adjustmentType ? { adjustmentType } : {}),
   };
 }
 
@@ -285,6 +306,8 @@ export function normalizeInvoice(raw: Record<string, unknown>): InvoiceSnapshot 
     price: Number(item.price ?? item.unitPrice),
     discount: Number(item.discount),
     ignoreDayMultiplier: item.ignoreDayMultiplier === true,
+    isAdjustment: item.isAdjustment === true,
+    adjustmentType: item.adjustmentType === "DEDUCT" ? "DEDUCT" : item.adjustmentType === "ADD" ? "ADD" : undefined,
   }));
   const rawRate = fxPair === "IDR" ? 1 : (Number(raw.fxRate) || Number(raw.manualExchangeRate) || 0);
   const rawAuthFees = Array.isArray(raw.authorizedClientFees)
@@ -1171,6 +1194,35 @@ export function buildBookingServiceDescription(booking: BookingLike, details: Se
   return `${sp.cleanOrderDescription || getServiceDisplayLabel(booking.service)} · ${q.pax || 1} Pax × ${q.days || 1} Hari`;
 }
 
+function appendBookingAdjustmentLines(
+  baseLines: InvoiceLine[],
+  details: ServiceDetails | null | undefined,
+  baseDate: string
+): InvoiceLine[] {
+  const adjustments = normalizeBookingAdjustments(details?.adjustments).filter(
+    (adj) => adj.appliesTo === "SELL" || adj.appliesTo === "BOTH"
+  );
+  if (adjustments.length === 0) return baseLines;
+  const startNo = baseLines.length;
+  const adjLines = adjustments.map((adj, idx) =>
+    computeLine({
+      itemNo: String(startNo + idx + 1),
+      description: `${adj.type === "DEDUCT" ? "[PENGURANGAN] " : "[BIAYA LAIN] "}${adj.description}`,
+      quantity: adj.quantity,
+      unit: adj.unit || "paket",
+      checkIn: baseDate,
+      checkOut: "",
+      day: 1,
+      price: adj.type === "DEDUCT" ? -Math.abs(adj.unitPrice) : Math.abs(adj.unitPrice),
+      discount: 0,
+      ignoreDayMultiplier: true,
+      isAdjustment: true,
+      adjustmentType: adj.type,
+    })
+  );
+  return [...baseLines, ...adjLines];
+}
+
 export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[] {
   const details = safeParseServiceDetails(booking.serviceDetails);
   const sp = resolveBookingSpecProfile({ ...booking, hpp: booking.hpp ?? 0 }, details);
@@ -1186,6 +1238,7 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
     details?.startEta || details?.endEtd
       ? ` [${[details?.startEta, details?.endEtd].filter(Boolean).join(" → ")}]`
       : "";
+  const finalize = (lines: InvoiceLine[]) => appendBookingAdjustmentLines(lines, details, baseDate);
 
   if (booking.service === "Hotel") {
     const isVilla = sp.hotelPropertyType === "Villa";
@@ -1193,7 +1246,7 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
     const hotelLabel = [sp.hotelName, sp.hotelCity ? `(${sp.hotelCity})` : ""].filter(Boolean).join(" ");
     const unitWord = isVilla ? "unit" : "kamar";
     if (sp.hotelRoomItems && sp.hotelRoomItems.length > 0) {
-      return sp.hotelRoomItems.map((item, idx) => {
+      return finalize(sp.hotelRoomItems.map((item, idx) => {
         const nights = Math.max(1, Number(item.nights) || defaultNights);
         const itemLabel = isVilla
           ? `Villa Unit${sp.villaPax ? ` (${sp.villaPax} Pax · Max ${(Number(item.rooms) || 1) * 45} Pax)` : ` (Max ${(Number(item.rooms) || 1) * 45} Pax)`}`
@@ -1209,11 +1262,11 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
           price: item.sellRate,
           discount: 0,
         });
-      });
+      }));
     }
     const rooms = Math.max(1, Number(q.rooms) || 1);
     const rate = sp.unitSellRate > 0 ? sp.unitSellRate : sellNum / rooms / defaultNights;
-    return [
+    return finalize([
       computeLine({
         itemNo: "1",
         description: `${hotelLabel ? `${isVilla ? "Villa" : "Hotel"} ${hotelLabel}` : sp.cleanOrderDescription || (isVilla ? "Akomodasi Villa" : "Akomodasi Hotel")}${sp.roomBreakdownText ? ` [${sp.roomBreakdownText}]` : ""}${etaEtdSuffix}`,
@@ -1225,7 +1278,7 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
         price: rate,
         discount: 0,
       }),
-    ];
+    ]);
   }
 
   if (
@@ -1234,7 +1287,7 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
     details?.laSummaryItems &&
     details.laSummaryItems.length > 0
   ) {
-    return details.laSummaryItems.map((item, idx) => {
+    return finalize(details.laSummaryItems.map((item, idx) => {
       const start = item.checkIn && /^\d{4}-\d{2}-\d{2}$/.test(item.checkIn) ? item.checkIn : baseDate;
       const dur = Math.max(1, Number(item.duration) || 1);
       const end =
@@ -1253,11 +1306,11 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
         discount: item.discountPercent,
         ignoreDayMultiplier: true,
       });
-    });
+    }));
   }
 
   if ((booking.service === "LA B2B" || isOtherService(booking.service) || details?.isLaB2B) && details?.laComponents && details.laComponents.length > 0) {
-    return details.laComponents.map((comp, idx) => {
+    return finalize(details.laComponents.map((comp, idx) => {
       const start = comp.startDate || baseDate;
       const dur = Math.max(1, Number(comp.daysOrNights) || 1);
       const end = comp.endDate || (dur > 1 || comp.type.startsWith("hotel") || comp.type === "vehicle" ? addDays(start, dur) : "");
@@ -1277,14 +1330,14 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
         price: comp.sellRate,
         discount: 0,
       });
-    });
+    }));
   }
 
   if (booking.service === "Vehicle") {
     const units = Math.max(1, Number(q.units ?? q.qty) || 1);
     const days = Math.max(1, Number(q.days) || 1);
     const rate = Number(details?.sellRate) > 0 ? Number(details?.sellRate) : sellNum / units / days;
-    return [
+    return finalize([
       computeLine({
         itemNo: "1",
         description: `${details?.armadaRoute ? `Armada: ${details.armadaRoute}${details.vehicleType ? ` (${details.vehicleType})` : ""}` : (booking.description || "Armada / Transport")}${etaEtdSuffix}`,
@@ -1296,14 +1349,14 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
         price: rate,
         discount: 0,
       }),
-    ];
+    ]);
   }
 
   if (isOtherService(booking.service)) {
     const pax = Math.max(1, Number(q.pax) || 1);
     const days = Math.max(1, Number(q.days) || 1);
     const rate = Number(details?.sellRate) > 0 ? Number(details?.sellRate) : sellNum / pax / days;
-    return [
+    return finalize([
       computeLine({
         itemNo: "1",
         description: `${booking.description || "Other"}${etaEtdSuffix}`,
@@ -1315,7 +1368,7 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
         price: rate,
         discount: 0,
       }),
-    ];
+    ]);
   }
 
   // Visa, Ticket, Haramain, or fallback LA B2B without component array: formula is pax * sellRate (day = 1)
@@ -1329,7 +1382,7 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
   } else if (booking.service === "Visa" && details?.visaProduct && !desc.toLowerCase().includes(details.visaProduct.toLowerCase())) {
     desc = `${desc} · ${details.visaProduct}`;
   }
-  return [
+  return finalize([
     computeLine({
       itemNo: "1",
       description: `${desc}${etaEtdSuffix}`,
@@ -1341,7 +1394,7 @@ export function buildInvoiceLinesFromBooking(booking: BookingLike): InvoiceLine[
       price: rate,
       discount: 0,
     }),
-  ];
+  ]);
 }
 
 export function buildInvoiceFromBooking(params: {

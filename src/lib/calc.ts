@@ -1588,7 +1588,146 @@ export type ServiceDetails = {
   laB2bParentReference?: string;
   laB2bParentPackageName?: string;
   laB2bRevenueMode?: LaB2bRevenueMode;
+  // Additional Cost / Deduction Adjustments (penambahan / pengurangan biaya lain)
+  adjustments?: BookingAdjustmentItem[];
+  baseSellTotal?: number;
+  baseHppTotal?: number;
+  adjustmentSellTotal?: number;
+  adjustmentHppTotal?: number;
 };
+
+export type BookingAdjustmentType = "ADD" | "DEDUCT";
+export type BookingAdjustmentTarget = "SELL" | "HPP" | "BOTH";
+
+export interface BookingAdjustmentItem {
+  id: string;
+  type: BookingAdjustmentType;
+  appliesTo: BookingAdjustmentTarget;
+  description: string;
+  quantity: number;
+  unit?: string;
+  unitPrice: number; // Always non-negative magnitude; sign determined by `type`
+  amount: number;    // Signed subtotal (+ for ADD, - for DEDUCT)
+  notes?: string;
+}
+
+export function createBookingAdjustmentItem(
+  type: BookingAdjustmentType = "ADD",
+  appliesTo: BookingAdjustmentTarget = "SELL"
+): BookingAdjustmentItem {
+  return {
+    id: `adj-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    type,
+    appliesTo,
+    description: "",
+    quantity: 1,
+    unit: "paket",
+    unitPrice: 0,
+    amount: 0,
+    notes: "",
+  };
+}
+
+export function normalizeBookingAdjustments(raw: unknown): BookingAdjustmentItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BookingAdjustmentItem[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i] as Record<string, unknown> | null | undefined;
+    if (!item || typeof item !== "object") continue;
+    const rawType = String(item.type || "ADD").trim().toUpperCase();
+    const type: BookingAdjustmentType =
+      rawType === "DEDUCT" || rawType === "DISCOUNT" || rawType === "MINUS" || rawType === "PENGURANGAN"
+        ? "DEDUCT"
+        : "ADD";
+    const rawTarget = String(item.appliesTo || "SELL").trim().toUpperCase();
+    const appliesTo: BookingAdjustmentTarget =
+      rawTarget === "HPP" || rawTarget === "VENDOR" || rawTarget === "COST"
+        ? "HPP"
+        : rawTarget === "BOTH" || rawTarget === "KEDUANYA"
+        ? "BOTH"
+        : "SELL";
+    const description = String(item.description || "").trim().slice(0, 240);
+    const qtyRaw = Number(item.quantity);
+    const quantity = Number.isFinite(qtyRaw) && qtyRaw > 0 ? Math.round(qtyRaw * 100) / 100 : 1;
+    const unitRaw = String(item.unit || "paket").trim().slice(0, 40) || "paket";
+    const unitPriceRaw = Number(item.unitPrice ?? item.price ?? 0);
+    const absUnitPrice = Number.isFinite(unitPriceRaw)
+      ? Math.round(Math.abs(unitPriceRaw) * 100) / 100
+      : 0;
+    const rawMag = Math.round(quantity * absUnitPrice * 100) / 100;
+    const amount = type === "DEDUCT" ? -rawMag : rawMag;
+    const id = String(item.id || `adj-${i + 1}`).trim().slice(0, 80) || `adj-${i + 1}`;
+    const notes = item.notes ? String(item.notes).trim().slice(0, 240) : undefined;
+    if (!description && absUnitPrice === 0) continue;
+    out.push({
+      id,
+      type,
+      appliesTo,
+      description: description || (type === "DEDUCT" ? "Pengurangan / Diskon" : "Penambahan Biaya Lain"),
+      quantity,
+      unit: unitRaw,
+      unitPrice: absUnitPrice,
+      amount,
+      ...(notes ? { notes } : {}),
+    });
+  }
+  return out;
+}
+
+export function computeBookingAdjustments(items: BookingAdjustmentItem[] | undefined | null): {
+  addSell: number;
+  deductSell: number;
+  netSell: number;
+  addHpp: number;
+  deductHpp: number;
+  netHpp: number;
+  count: number;
+} {
+  let addSell = 0;
+  let deductSell = 0;
+  let addHpp = 0;
+  let deductHpp = 0;
+  const list = Array.isArray(items) ? items : [];
+  for (const item of list) {
+    const qty = Number.isFinite(Number(item.quantity)) && Number(item.quantity) > 0 ? Number(item.quantity) : 1;
+    const unitPrice = Number.isFinite(Number(item.unitPrice)) ? Math.abs(Number(item.unitPrice)) : 0;
+    const mag = Math.round(qty * unitPrice * 100) / 100;
+    const isDeduct = item.type === "DEDUCT";
+    const target = item.appliesTo || "SELL";
+    if (target === "SELL" || target === "BOTH") {
+      if (isDeduct) deductSell += mag;
+      else addSell += mag;
+    }
+    if (target === "HPP" || target === "BOTH") {
+      if (isDeduct) deductHpp += mag;
+      else addHpp += mag;
+    }
+  }
+  addSell = Math.round(addSell * 100) / 100;
+  deductSell = Math.round(deductSell * 100) / 100;
+  addHpp = Math.round(addHpp * 100) / 100;
+  deductHpp = Math.round(deductHpp * 100) / 100;
+  return {
+    addSell,
+    deductSell,
+    netSell: Math.round((addSell - deductSell) * 100) / 100,
+    addHpp,
+    deductHpp,
+    netHpp: Math.round((addHpp - deductHpp) * 100) / 100,
+    count: list.length,
+  };
+}
+
+export function formatBookingAdjustmentsSummary(items: BookingAdjustmentItem[] | undefined | null): string {
+  if (!Array.isArray(items) || items.length === 0) return "Tidak ada";
+  return items
+    .map((a) => {
+      const sign = a.type === "DEDUCT" ? "-" : "+";
+      const tgt = a.appliesTo === "BOTH" ? "Sell+HPP" : a.appliesTo === "HPP" ? "HPP" : "Sell";
+      return `[${tgt}] ${sign}${Math.abs(a.amount || a.quantity * a.unitPrice).toLocaleString("en-US")} (${a.description})`;
+    })
+    .join("; ");
+}
 
 export type LaB2bRevenueMode = "INCLUDED_IN_PARENT" | "SEPARATE_BILLING";
 

@@ -143,9 +143,13 @@ import {
   normalizeSeatClass,
   formatTripTypeLabel,
   formatSeatClassLabel,
+  normalizeBookingAdjustments,
+  computeBookingAdjustments,
+  formatBookingAdjustmentsSummary,
   extractBookingContactPerson,
   extractBookingHcnResv,
   VILLA_MAX_PAX_PER_UNIT,
+  type BookingAdjustmentItem,
   type BookingEditLogChange,
   type BookingEditLogEntry,
   type HotelPropertyType,
@@ -169,9 +173,11 @@ import {
 import { umrahRouter } from './umrah-routes.ts';
 import { travelDocsRouter } from './travel-docs-routes.ts';
 import { cashDeskRouter } from './cash-desk-routes.ts';
+import { refundSaldoRouter } from './refund-saldo-routes.ts';
 import { accountingStatementsRouter } from './accounting-statements-routes.ts';
 import { managementReportsRouter } from './management-reports-routes.ts';
 import { approvalsOcrRouter } from './approvals-ocr-routes.ts';
+import { hotelEsignProtectedRouter } from './hotel-esign-routes.ts';
 import { adminSettingsRouter } from './admin-settings-routes.ts';
 import { detectDuplicatePaymentAllocation } from '../lib/cash-desk.ts';
 import {
@@ -397,9 +403,11 @@ apiRouter.use(blockViewerWrites);
 apiRouter.use('/umrah', umrahRouter);
 apiRouter.use('/travel-docs', travelDocsRouter);
 apiRouter.use('/cash-desk', cashDeskRouter);
+apiRouter.use('/refund-saldo', refundSaldoRouter);
 apiRouter.use('/accounting/statements', accountingStatementsRouter);
 apiRouter.use('/management-reports', managementReportsRouter);
 apiRouter.use('/approvals', approvalsOcrRouter);
+apiRouter.use('/', hotelEsignProtectedRouter);
 apiRouter.use('/admin-settings', adminSettingsRouter);
 
 // Authenticated user session & RBAC administration
@@ -903,11 +911,26 @@ apiRouter.post('/bookings', async (req, res) => {
       };
     }
 
+    // Optional additional cost / deduction rows (penambahan / pengurangan biaya lain)
+    const normalizedAdjustments: BookingAdjustmentItem[] = normalizeBookingAdjustments(b.adjustments);
+    const adjSummary = computeBookingAdjustments(normalizedAdjustments);
+    const baseSellTotal = sell;
+    const baseHppTotal = hpp;
+    if (normalizedAdjustments.length > 0) {
+      sell = Math.round((sell + adjSummary.netSell) * 100) / 100;
+      hpp = Math.round((hpp + adjSummary.netHpp) * 100) / 100;
+      if (exactSellStr !== null) exactSellStr = toDbNumeric2(sell);
+      if (exactHppStr !== null) exactHppStr = toDbNumeric2(hpp);
+    }
+
     const isRevenueIncludedInLaB2b =
       linkedLaB2bMeta !== null && linkedLaB2bMeta.laB2bRevenueMode === 'INCLUDED_IN_PARENT';
 
     if (sell < 0) {
       return res.status(400).json({ error: 'Calculated sell amount cannot be negative.' });
+    }
+    if (hpp < 0) {
+      return res.status(400).json({ error: 'Calculated HPP amount cannot be negative.' });
     }
     if (!isRevenueIncludedInLaB2b && sell <= 0) {
       return res.status(400).json({ error: 'Calculated sell amount must be greater than zero.' });
@@ -1034,6 +1057,15 @@ apiRouter.post('/bookings', async (req, res) => {
       ...(hcnResvNumber ? { hcnResvNumber } : {}),
       ...(contactPersonName ? { contactPersonName } : {}),
       ...(contactPersonPhone ? { contactPersonPhone } : {}),
+      ...(normalizedAdjustments.length > 0
+        ? {
+            adjustments: normalizedAdjustments,
+            baseSellTotal,
+            baseHppTotal,
+            adjustmentSellTotal: adjSummary.netSell,
+            adjustmentHppTotal: adjSummary.netHpp,
+          }
+        : {}),
     };
 
     if (service === 'Visa') {
@@ -2502,6 +2534,30 @@ async function handleDirectBookingEdit(req: Request, res: Response) {
         nextDetails.laB2bRevenueMode = revenueMode;
       }
 
+      // Optional additional cost / deduction rows (penambahan / pengurangan biaya lain)
+      const nextAdjustments: BookingAdjustmentItem[] =
+        body.adjustments !== undefined
+          ? normalizeBookingAdjustments(body.adjustments)
+          : normalizeBookingAdjustments(oldDetails.adjustments);
+      const nextAdjSummary = computeBookingAdjustments(nextAdjustments);
+      const baseSellBeforeAdj = sell;
+      const baseHppBeforeAdj = hpp;
+      if (nextAdjustments.length > 0) {
+        sell = Math.round((sell + nextAdjSummary.netSell) * 100) / 100;
+        hpp = Math.round((hpp + nextAdjSummary.netHpp) * 100) / 100;
+        nextDetails.adjustments = nextAdjustments;
+        nextDetails.baseSellTotal = baseSellBeforeAdj;
+        nextDetails.baseHppTotal = baseHppBeforeAdj;
+        nextDetails.adjustmentSellTotal = nextAdjSummary.netSell;
+        nextDetails.adjustmentHppTotal = nextAdjSummary.netHpp;
+      } else {
+        delete nextDetails.adjustments;
+        delete nextDetails.baseSellTotal;
+        delete nextDetails.baseHppTotal;
+        delete nextDetails.adjustmentSellTotal;
+        delete nextDetails.adjustmentHppTotal;
+      }
+
       const patchIsIncludedInLaB2b =
         nextService !== 'LA B2B' &&
         Boolean(nextDetails.isPartOfLaB2b) &&
@@ -2509,6 +2565,9 @@ async function handleDirectBookingEdit(req: Request, res: Response) {
 
       if (sell < 0) {
         throw new ApiHttpError(400, 'Total nilai jual (Sell) tidak boleh negatif.');
+      }
+      if (hpp < 0) {
+        throw new ApiHttpError(400, 'Total nilai HPP tidak boleh negatif.');
       }
       if (!patchIsIncludedInLaB2b && sell <= 0) {
         throw new ApiHttpError(400, 'Total nilai jual (Sell) harus lebih besar dari 0.');
@@ -2711,6 +2770,14 @@ async function handleDirectBookingEdit(req: Request, res: Response) {
       }
       if (String(oldDetails.notes || '') !== String(nextDetails.notes || '')) {
         pushDiff('notes', 'Catatan Item', String(oldDetails.notes || ''), String(nextDetails.notes || ''));
+      }
+      if (JSON.stringify(oldDetails.adjustments || []) !== JSON.stringify(nextDetails.adjustments || [])) {
+        pushDiff(
+          'adjustments',
+          'Penyesuaian Biaya Lain / Pengurangan',
+          formatBookingAdjustmentsSummary(oldDetails.adjustments),
+          formatBookingAdjustmentsSummary(nextDetails.adjustments)
+        );
       }
       if (String(oldDetails.hcnResvNumber || '') !== String(nextDetails.hcnResvNumber || '')) {
         pushDiff(
@@ -3004,20 +3071,48 @@ apiRouter.post('/bookings/batch-edit', requireRole('admin', 'finance'), async (r
       setData.description = String(updates.description).trim().slice(0, 240);
     }
 
-    if (Object.keys(setData).length === 0) {
+    const rawTripType =
+      updates.tripType !== undefined && String(updates.tripType).trim() !== ''
+        ? String(updates.tripType).trim()
+        : null;
+    const nextTripType = rawTripType !== null ? normalizeTripType(rawTripType) : null;
+    if (rawTripType !== null && !nextTripType) {
+      return res.status(400).json({ error: 'Tipe perjalanan tidak valid (ONE_WAY, RETURN, atau MULTI).' });
+    }
+    const rawSeatClass =
+      updates.seatClass !== undefined && String(updates.seatClass).trim() !== ''
+        ? String(updates.seatClass).trim()
+        : null;
+    const nextSeatClass = rawSeatClass !== null ? normalizeSeatClass(rawSeatClass) : null;
+    if (rawSeatClass !== null && !nextSeatClass) {
+      return res.status(400).json({ error: 'Kelas layanan tidak valid (ECONOMY atau BUSINESS).' });
+    }
+
+    if (Object.keys(setData).length === 0 && !nextTripType && !nextSeatClass) {
       return res.status(400).json({ error: 'Isi minimal satu kolom perubahan untuk diterapkan.' });
     }
 
     const updatedRows = await db.transaction(async (tx) => {
-      const existing = await tx.select({ id: bookings.id }).from(bookings).where(inArray(bookings.id, bookingIds));
+      const existing = await tx.select().from(bookings).where(inArray(bookings.id, bookingIds));
       const foundIds = new Set(existing.map((r) => r.id));
       const missing = bookingIds.filter((id) => !foundIds.has(id));
       if (missing.length > 0) {
         throw new ApiHttpError(404, `Booking #${missing[0]} tidak ditemukan.`);
       }
-      const updated = await tx.update(bookings).set(setData).where(inArray(bookings.id, bookingIds)).returning();
-      for (const row of updated) {
-        await syncBookingAverageExchangeRates(tx, row.id);
+      const updated = [];
+      for (const row of existing) {
+        const patch: Partial<typeof bookings.$inferInsert> = { ...setData };
+        if (nextTripType || nextSeatClass) {
+          const details = parseServiceDetails(row.serviceDetails);
+          if (nextTripType) details.tripType = nextTripType;
+          if (nextSeatClass) details.seatClass = nextSeatClass;
+          patch.serviceDetails = JSON.stringify(details);
+        }
+        const [saved] = await tx.update(bookings).set(patch).where(eq(bookings.id, row.id)).returning();
+        if (saved) {
+          await syncBookingAverageExchangeRates(tx, saved.id);
+          updated.push(saved);
+        }
       }
       return updated;
     });

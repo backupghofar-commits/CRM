@@ -1,10 +1,13 @@
 "use client";
 
 import { apiFetch } from "@/lib/api-auth";
+import { useElementHeightVar, useScreenSync } from "@/lib/use-screen-sync";
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { EmptyState, ErrorState, FeedbackToast, PageLoadingState, ThemeToggleButton, useTamimaTheme } from "@/components/ui-states";
-import { Activity, Archive, ArrowDownLeft, ArrowRight, ArrowUpRight, BarChart3, Building2, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, Clock, CreditCard, Download, Eye, EyeOff, FileBarChart2, FileSpreadsheet, FileText, Filter, HardDrive, LayoutDashboard, LayoutGrid, Menu, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Plus, Printer, RotateCcw, Search, Settings2, Target, Users, Wallet, X, Plane, Hotel, Stamp, TrainFront, BusFront, QrCode, Paperclip, ReceiptText, Bot, Send, ArrowLeftRight, ScanLine, UsersIcon, Upload, TrendingUp, TrendingDown, DollarSign, Layers, ShieldCheck, AlertCircle, AlertTriangle, MessageSquareText, Copy, MessageCircle, Mail, ExternalLink, Sparkles, Smartphone } from "lucide-react";
+import { FontSettingsPopover } from "@/components/font-settings-control";
+import { BatchActionBar, downloadBatchCsv, ROW_ICON_BTN, ROW_ICON_BTN_ACCENT, ROW_ICON_BTN_SUCCESS, ROW_ICON_BTN_WARNING, useTableSelection } from "@/components/table-batch-kit";
+import { Activity, Archive, ArrowDownLeft, ArrowRight, ArrowUpRight, BarChart3, Building2, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, Clock, CreditCard, Download, Eye, EyeOff, FileBarChart2, FileSpreadsheet, FileText, Filter, HardDrive, LayoutDashboard, LayoutGrid, Menu, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PenTool, Plus, Printer, RotateCcw, Search, Settings2, Target, Users, Wallet, X, Plane, Hotel, Stamp, TrainFront, BusFront, QrCode, Paperclip, ReceiptText, Bot, Send, ArrowLeftRight, ScanLine, UsersIcon, Upload, TrendingUp, TrendingDown, DollarSign, Layers, ShieldCheck, AlertCircle, AlertTriangle, MessageSquareText, Copy, MessageCircle, Mail, ExternalLink, Sparkles, Smartphone } from "lucide-react";
 import {
   SERVICE_FORMULAS,
   SERVICE_KEYS,
@@ -23,6 +26,7 @@ import {
   computeHotelRoomItems,
   computeLaComponents,
   computeLaSummaryItems,
+  computeBookingAdjustments,
   createDefaultLaSummaryItem,
   createOtherComponentItem,
   detectLaDoubleBookings,
@@ -74,6 +78,7 @@ import {
   sanitizeExternalDocumentNumber,
   sanitizeExternalPaymentMethod,
   hasServiceCompositionOrPrice,
+  type BookingAdjustmentItem,
   type DocumentAudience,
   type HotelPropertyType,
   type HotelRoomItem,
@@ -153,12 +158,24 @@ import {
   type GlobalDatePreset,
   type GlobalDateRange,
 } from "@/lib/date-range";
+import {
+  BOARD_BASIS_OPTIONS,
+  buildPackageInfoSummaryText,
+  extractPackageInfoFromBooking,
+  getServiceFormMeta,
+  saveBookingPaketInfoCache,
+  upsertVisaPackageFromBooking,
+  type InvoicePackageInfoMeta,
+} from "@/lib/service-form-config";
 import { summarizeLeadDashboard, type BusinessLead } from "@/lib/lead-tracker";
 import { isRouteRelevantForBooking } from "@/lib/product-components";
+import BookingAdjustmentsEditor from "@/components/booking-adjustments-editor";
+import { lazyWithRetry } from "@/lib/lazy-with-retry";
 
 const BookingModule = lazy(() => import("@/components/booking-module").then((m) => ({ default: m.BookingModule })));
 const BookingDetailSlideOver = lazy(() => import("@/components/booking-module").then((m) => ({ default: m.BookingDetailSlideOver })));
 const DocumentTemplateViewerModal = lazy(() => import("@/components/document-templates").then((m) => ({ default: m.DocumentTemplateViewerModal })));
+const ModernInvoiceBuilderModal = lazy(() => import("@/components/modern-commercial-invoice").then((m) => ({ default: m.ModernInvoiceBuilderModal })));
 const InvoiceForm = lazy(() => import("@/components/invoice-form").then((m) => ({ default: m.InvoiceForm })));
 const StatementPreviewModal = lazy(() => import("@/components/statement-template").then((m) => ({ default: m.StatementPreviewModal })));
 const FeeLedgerPanel = lazy(() => import("@/components/fee-ledger-panel").then((m) => ({ default: m.FeeLedgerPanel })));
@@ -178,12 +195,28 @@ const MasterBookingModal = lazy(() => import("@/components/master-booking-modal"
 const ErpDashboardAnalytics = lazy(() => import("@/components/erp-dashboard-analytics").then((m) => ({ default: m.ErpDashboardAnalytics })));
 const ErpGlobalSearchModal = lazy(() => import("@/components/erp-global-search").then((m) => ({ default: m.ErpGlobalSearchModal })));
 const CrmHub = lazy(() => import("@/components/crm-hub").then((m) => ({ default: m.CrmHub })));
-const UmrahOpsHub = lazy(() => import("@/components/umrah-ops-hub").then((m) => ({ default: m.UmrahOpsHub })));
+const UmrahOpsHub = lazyWithRetry(() => import("@/components/umrah-ops-hub").then((m) => ({ default: m.UmrahOpsHub })));
 const TravelDocsHub = lazy(() => import("@/components/travel-docs-hub").then((m) => ({ default: m.TravelDocsHub })));
 const CashDeskHub = lazy(() => import("@/components/cash-desk-hub").then((m) => ({ default: m.CashDeskHub })));
+const RefundSaldoHub = lazy(() => import("@/components/refund-saldo-hub").then((m) => ({ default: m.RefundSaldoHub })));
 const ManagementReportsHub = lazy(() => import("@/components/management-reports-hub").then((m) => ({ default: m.ManagementReportsHub })));
 const ApprovalsOcrHub = lazy(() => import("@/components/approvals-ocr-hub").then((m) => ({ default: m.ApprovalsOcrHub })));
 const SettingsAdminHub = lazy(() => import("@/components/settings-admin-hub").then((m) => ({ default: m.SettingsAdminHub })));
+const LiveCalendarHub = lazy(() => import("@/components/live-calendar-hub").then((m) => ({ default: m.LiveCalendarHub })));
+const LiveOpsSettingsPanel = lazy(() => import("@/components/live-ops-settings-panel").then((m) => ({ default: m.LiveOpsSettingsPanel })));
+const HotelAgreementModal = lazy(() => import("@/components/hotel-agreement-modal").then((m) => ({ default: m.HotelAgreementModal })));
+const InvoiceEsignModal = lazy(() => import("@/components/invoice-esign-modal").then((m) => ({ default: m.InvoiceEsignModal })));
+import type { InvoiceEsignDraftSeed } from "@/components/invoice-esign-modal";
+import { extractHotelAgreementFromDetails, getHotelAgreementBadgeClasses } from "@/lib/hotel-agreement";
+import { LiveWorldClockStrip } from "@/components/live-world-clocks";
+import {
+  getDateKeyInTimeZone,
+  loadLiveOpsPrefs,
+  saveLiveOpsPrefs,
+  subscribeLiveOpsPrefs,
+  type LiveCalendarViewMode,
+  type LiveOpsPrefs,
+} from "@/lib/live-clock-settings";
 import { findDuplicateParties, type BookingSeedFromPackage } from "@/lib/crm-consolidation";
 import {
   ERP_NAV_GROUPS,
@@ -615,7 +648,7 @@ const num = (v: number | string | null | undefined) => Number(v || 0);
 const dateText = (d: string) => new Date(`${d}T12:00:00`).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
 const shortDate = (d: string) => new Date(`${d}T12:00:00`).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
 const today = () => getLocalTodayYmd();
-const labels: Record<string, string> = { invoice: "Invoice", storage: "Ruang Penyimpanan", dashboard: "Dashboard", bookings: "Bookings", crm: "CRM", leads: "Lead Tracker", visa: "Visa", hotel: "Hotel", ticket: "Ticket", haramain: "Haramain", vehicle: "Vehicle", other: "Other", "city-tour": "Other", "la-b2b": "LA B2B", "boarding-pass": "Boarding Pass Mobile", "haramain-boarding-pass": "Boarding Pass Mobile", "vehicle-boarding-pass": "Boarding Pass Mobile", "other-boarding-pass": "Boarding Pass Mobile", "la-b2b-boarding-pass": "Boarding Pass Mobile", "hhr-import": "Import Ticket", "hhr-tickets": "HHR Ticket View", "hhr-booking": "Booking", "hhr-passenger": "Passenger", "hhr-ticket-list": "Ticket List", "hhr-scan": "QR Scanner", "hhr-history": "Scan History", payment: "Dashboard", "pay-in": "Pay In", "pay-out": "Pay Out", "fee-ledger": "Fee Ledger", accounting: "Accounting & Financial Reports", "profit-loss": "Profit & Loss Penjualan", accounts: "Chart of Account", report: "Report", assistant: "AI Assistant", reports: "Reports", remittance: "Remittance", settings: "Settings" };
+const labels: Record<string, string> = { invoice: "Invoice", storage: "Ruang Penyimpanan", dashboard: "Dashboard", calendar: "Live Calendar & Today", bookings: "Bookings", crm: "CRM", leads: "Lead Tracker", visa: "Visa", hotel: "Hotel", ticket: "Ticket", haramain: "Haramain", vehicle: "Vehicle", other: "Other", "city-tour": "Other", "la-b2b": "LA B2B", "boarding-pass": "Boarding Pass Mobile", "haramain-boarding-pass": "Boarding Pass Mobile", "vehicle-boarding-pass": "Boarding Pass Mobile", "other-boarding-pass": "Boarding Pass Mobile", "la-b2b-boarding-pass": "Boarding Pass Mobile", "hhr-import": "Import Ticket", "hhr-tickets": "HHR Ticket View", "hhr-booking": "Booking", "hhr-passenger": "Passenger", "hhr-ticket-list": "Ticket List", "hhr-scan": "QR Scanner", "hhr-history": "Scan History", payment: "Dashboard", "pay-in": "Pay In", "pay-out": "Pay Out", "fee-ledger": "Fee Ledger", accounting: "Accounting & Financial Reports", "profit-loss": "Profit & Loss Penjualan", accounts: "Chart of Account", report: "Report", assistant: "AI Assistant", reports: "Reports", remittance: "Remittance", settings: "Settings" };
 const services = [{ key: "visa", icon: Stamp }, { key: "hotel", icon: Hotel }, { key: "ticket", icon: Plane }, { key: "haramain", icon: TrainFront }, { key: "vehicle", icon: BusFront }, { key: "other", icon: LayoutGrid }, { key: "la-b2b", icon: Layers }];
 const SERVICE_PAGE_TO_KEY: Record<string, ServiceKey> = { visa: "Visa", hotel: "Hotel", ticket: "Ticket", haramain: "Haramain", vehicle: "Vehicle", other: "LA / City Tour", "city-tour": "LA / City Tour", "la-b2b": "LA B2B" };
 function bookingPaid(b: Booking, data: Data, direction: string) { return computeBookingSideProgress(b, data.payments, direction === "out" ? "out" : "in").paidOriginal; }
@@ -741,22 +774,35 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
   const rawSection = parts[0] || "dashboard";
   const section = rawSection === "city-tour" ? "other" : rawSection;
   const subpage = parts[1] || "";
+  const subsubpage = parts[2] || "";
   const page =
     section === "payment"
       ? (subpage || "payment")
       : section === "ticket"
         ? ({ "boarding-pass": "boarding-pass", hhr: "hhr-import", "hhr-tickets": "hhr-tickets", "hhr-booking": "hhr-booking", "hhr-passenger": "hhr-passenger", "hhr-ticket-list": "hhr-ticket-list", "hhr-scan": "hhr-scan", "hhr-history": "hhr-history" } as Record<string, string>)[subpage] || section
-        : subpage === "boarding-pass" && ["haramain", "vehicle", "other", "la-b2b"].includes(section)
-          ? `${section}-boarding-pass`
-          : section;
+        : section === "visa" && subpage === "paket-info"
+          ? subsubpage === "form-paket"
+            ? "visa-form-paket"
+            : subsubpage === "form-itinerary"
+              ? "visa-form-itinerary"
+              : "visa-paket-info"
+          : subpage === "boarding-pass" && ["haramain", "vehicle", "other", "la-b2b"].includes(section)
+            ? `${section}-boarding-pass`
+            : section;
   const [data, setData] = useState<Data | null>(workspaceCache);
   const [loading, setLoading] = useState(!workspaceCache);
   const [loadError, setLoadError] = useState<string>("");
   const { theme, toggleTheme } = useTamimaTheme();
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const screenSync = useScreenSync();
+  const topbarRef = useRef<HTMLElement | null>(null);
+  useElementHeightVar(topbarRef, "--erp-topbar-h", 60);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth > 900 : true
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try { return window.localStorage.getItem("tamima_sidebar_collapsed") === "1"; } catch { return false; }
   });
+  const desktopCollapsePrefRef = useRef<boolean>(sidebarCollapsed);
   const [dashboardMode, setDashboardMode] = useState<"analytics" | "classic">(() => {
     try { return window.localStorage.getItem("tamima_dashboard_mode") === "classic" ? "classic" : "analytics"; } catch { return "analytics"; }
   });
@@ -817,8 +863,11 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
     setExpandedGroups((prev) => (prev[activeNavLoc.group.id] ? prev : { ...prev, [activeNavLoc.group.id]: true }));
   }, [activeNavLoc.group.id]);
   useEffect(() => {
-    try { window.localStorage.setItem("tamima_sidebar_collapsed", sidebarCollapsed ? "1" : "0"); } catch { /* ignore */ }
-  }, [sidebarCollapsed]);
+    if (screenSync.isDesktop) {
+      desktopCollapsePrefRef.current = sidebarCollapsed;
+      try { window.localStorage.setItem("tamima_sidebar_collapsed", sidebarCollapsed ? "1" : "0"); } catch { /* ignore */ }
+    }
+  }, [sidebarCollapsed, screenSync.isDesktop]);
   useEffect(() => {
     try { window.localStorage.setItem("tamima_dashboard_mode", dashboardMode); } catch { /* ignore */ }
   }, [dashboardMode]);
@@ -898,8 +947,12 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
   const [draftTextToggle, setDraftTextToggle] = useState(false);
   const [draftModalTarget, setDraftModalTarget] = useState<DraftTarget | null>(null);
 
-  // Visa module 'Tambahkan Paket Info' toggle state
-  const [visaPackageInfoToggle, setVisaPackageInfoToggle] = useState(true);
+  // Standalone Paket Info & Itinerary document builder signals (independent from bookings)
+  const [visaCreateSignal, setVisaCreateSignal] = useState(0);
+  const [visaTabSignal, setVisaTabSignal] = useState<{
+    tab: "paket-info" | "itinerary" | "form-paket" | "form-itinerary" | "whatsapp";
+    seq: number;
+  }>({ tab: "paket-info", seq: 0 });
 
   // Document Templates Viewer Modal (Invoice, CL, Cash Receipt, Reservation Voucher)
   const [templateViewer, setTemplateViewer] = useState<{
@@ -914,13 +967,46 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
     vendorInfo?: { name?: string | null; city?: string | null };
   } | null>(null);
 
-  // Settings sub-navigation tab: profile, new-company, visa, hotels, data-master, accounts
-  const [settingsTab, setSettingsTab] = useState<"profile" | "policies" | "access" | "entitlements" | "new-company" | "visa" | "hotels" | "data-master" | "accounts">("profile");
+  // Live World Clocks & Live Calendar preferences (synced globally via localStorage + pub/sub)
+  const [liveOpsPrefs, setLiveOpsPrefs] = useState<LiveOpsPrefs>(() => loadLiveOpsPrefs());
+  const [liveTodayKey, setLiveTodayKey] = useState<string>(() =>
+    getDateKeyInTimeZone(new Date(), loadLiveOpsPrefs().primaryZone)
+  );
+  useEffect(() => {
+    return subscribeLiveOpsPrefs((incoming) => {
+      setLiveOpsPrefs(incoming);
+      setLiveTodayKey(getDateKeyInTimeZone(new Date(), incoming.primaryZone));
+    });
+  }, []);
+  useEffect(() => {
+    setLiveTodayKey(getDateKeyInTimeZone(new Date(), liveOpsPrefs.primaryZone));
+    const id = window.setInterval(() => {
+      const next = getDateKeyInTimeZone(new Date(), liveOpsPrefs.primaryZone);
+      setLiveTodayKey((prev) => (prev === next ? prev : next));
+    }, 30000);
+    return () => window.clearInterval(id);
+  }, [liveOpsPrefs.primaryZone]);
+  const handleUpdateLiveOpsPrefs = useCallback((next: LiveOpsPrefs) => {
+    setLiveOpsPrefs(next);
+    saveLiveOpsPrefs(next);
+  }, []);
+
+  // Settings sub-navigation tab: profile, new-company, visa, hotels, data-master, accounts, clock-calendar
+  const [settingsTab, setSettingsTab] = useState<"profile" | "clock-calendar" | "policies" | "access" | "entitlements" | "new-company" | "visa" | "hotels" | "data-master" | "accounts">("profile");
   useEffect(() => {
     if (!canRoleAccessSettingsTab(settingsTab, currentUser?.role, accessMatrix)) {
       setSettingsTab("profile");
     }
   }, [settingsTab, currentUser?.role, accessMatrix]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (page === "settings") {
+      const qTab = new URLSearchParams(window.location.search).get("tab");
+      if (qTab === "clock-calendar" || qTab === "policies" || qTab === "profile" || qTab === "visa" || qTab === "hotels" || qTab === "data-master" || qTab === "accounts" || qTab === "access" || qTab === "entitlements" || qTab === "new-company") {
+        setSettingsTab(qTab);
+      }
+    }
+  }, [page, pathname]);
 
   // Statement of Account (SOA) filters & document preview modal state
   const [statementFilter, setStatementFilter] = useState<StatementFilterState>({
@@ -1061,7 +1147,18 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
-  useEffect(() => { const mq = window.matchMedia("(max-width: 900px)"); const update = () => { setMobile(mq.matches); if (mq.matches) setSidebarOpen(false); }; update(); mq.addEventListener("change", update); return () => mq.removeEventListener("change", update); }, []);
+  useEffect(() => {
+    setMobile(screenSync.isMobile);
+    if (screenSync.isMobile) {
+      setSidebarOpen(false);
+    } else if (screenSync.isTablet) {
+      setSidebarOpen(true);
+      setSidebarCollapsed(true);
+    } else {
+      setSidebarOpen(true);
+      setSidebarCollapsed(desktopCollapsePrefRef.current);
+    }
+  }, [screenSync.mode, screenSync.isMobile, screenSync.isTablet]);
   const refresh = useCallback(async (force = false) => {
     if (workspaceCache && !force) {
       setData(workspaceCache);
@@ -1237,6 +1334,11 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
     [allPayments]
   );
   const allBookings = useMemo(() => data?.bookings || [], [data?.bookings]);
+  const liveTodayActiveCount = useMemo(() => {
+    return allBookings.filter(
+      (b) => b.status !== "Archived" && getBookingTemporalInfo(b, liveTodayKey).isToday
+    ).length;
+  }, [allBookings, liveTodayKey]);
 
   const allLeads = useMemo(() => data?.leads || [], [data?.leads]);
 
@@ -2184,7 +2286,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
 
   const title = activeNavLoc.subLabel || activeNavLoc.item.label || (page === "payment" ? "Payment overview" : labels[page] || "Dashboard");
 
-  return <MotionProvider><div className={`app-shell erp-shell ${sidebarOpen ? "sidebar-is-open" : "sidebar-is-closed"}${!mobile && sidebarCollapsed ? " sidebar-is-collapsed" : ""}`}>
+  return <MotionProvider><div data-screen-mode={screenSync.mode} className={`app-shell erp-shell screen-${screenSync.mode} ${sidebarOpen ? "sidebar-is-open" : "sidebar-is-closed"}${!mobile && sidebarCollapsed ? " sidebar-is-collapsed" : ""}`}>
     {mobile && sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => setSidebarOpen(false)} />}
     <aside className="sidebar erp-sidebar" aria-label="ERP navigation sidebar">
       <div className="brand erp-brand">
@@ -2354,7 +2456,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       </div>
     </aside>
 
-    <div className="main-area"><header className={`topbar erp-topbar${topbarScrolled ? " is-scrolled" : ""}`}><div className="topbar-left"><button className="icon-btn menu-trigger" onClick={() => { if (mobile) setSidebarOpen(x => !x); else setSidebarCollapsed(c => !c); }} aria-label="Toggle navigation"><Menu size={19} /></button><span className="topbar-divider" /><nav aria-label="Breadcrumb" className="topbar-breadcrumb"><span className="breadcrumb">{activeNavLoc.group.label}</span><ChevronRight size={14} className="breadcrumb-chevron" aria-hidden="true" /><strong>{title}</strong></nav></div><div className="topbar-right">
+    <div className="main-area"><header ref={topbarRef} className={`topbar erp-topbar${topbarScrolled ? " is-scrolled" : ""}`}><div className="topbar-left"><button className="icon-btn menu-trigger" onClick={() => { if (mobile) setSidebarOpen(x => !x); else setSidebarCollapsed(c => !c); }} aria-label="Toggle navigation"><Menu size={19} /></button><span className="topbar-divider" /><nav aria-label="Breadcrumb" className="topbar-breadcrumb"><span className="breadcrumb">{activeNavLoc.group.label}</span><ChevronRight size={14} className="breadcrumb-chevron" aria-hidden="true" /><strong>{title}</strong></nav></div><div className="topbar-right">
       <button
         type="button"
         className="erp-search-trigger"
@@ -2429,6 +2531,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         onOpenApprovals={() => navigate("/payment/assistant")}
         onOpenLeads={() => navigate("/leads")}
       />
+      <FontSettingsPopover />
       <ThemeToggleButton theme={theme} onToggle={toggleTheme} />
       <ErpUserMenu
         currentUser={currentUser}
@@ -2440,8 +2543,60 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         onSignOut={() => void handleErpSignOut()}
       />
     </div></header>
+      {liveOpsPrefs.showClockStrip && liveOpsPrefs.clockStripPlacement === "topbar" && (
+        <LiveWorldClockStrip
+          prefs={liveOpsPrefs}
+          activeTodayCount={liveTodayActiveCount}
+          onOpenCalendar={() => navigate("/calendar?view=today")}
+          onOpenSettings={() => {
+            setSettingsTab("clock-calendar");
+            navigate("/settings?tab=clock-calendar");
+          }}
+        />
+      )}
       <main className="content">{loading ? <PageLoadingState /> : !data ? <ErrorState title="Workspace unavailable" detail={loadError || "Could not load workspace data. Please try again."} onRetry={() => { setLoading(true); setLoadError(""); void refresh(true); }} /> : !canAccessCurrentPage ? <ErrorState title="Access restricted" detail={`Your current role (${(currentUser?.role || "viewer").toUpperCase()}) does not have permission to access this module. Contact an administrator if you need access.`} onRetry={() => navigate("/dashboard")} retryLabel="Back to Dashboard" /> : <div key={page} className="page-transition-stage">
+        {page === "calendar" && (
+          <Suspense fallback={<LazyModuleFallback />}>
+            <LiveCalendarHub
+              bookings={allBookings}
+              data={data}
+              prefs={liveOpsPrefs}
+              partyName={partyName}
+              onSelectBooking={(id, list) => openBookingDrawer(id, list || allBookings)}
+              onOpenPayment={(dir, booking) => openPayment(dir, booking)}
+              onOpenBookingDocument={(type, b) => openBookingDocumentViewer(type, b)}
+              onNewBooking={canCreateBooking ? () => setBookingModal(true) : undefined}
+              onNavigate={navigate}
+              canCreateBooking={canCreateBooking}
+              canRecordPayment={canRecordPayment}
+              initialViewMode={
+                typeof window !== "undefined"
+                  ? (() => {
+                      const v = new URLSearchParams(window.location.search).get("view");
+                      return v === "today" || v === "week" || v === "month"
+                        ? (v as LiveCalendarViewMode)
+                        : undefined;
+                    })()
+                  : undefined
+              }
+            />
+          </Suspense>
+        )}
         {page === "dashboard" && <div ref={dashboardAnimRef}>
+          {liveOpsPrefs.showClockStrip && liveOpsPrefs.clockStripPlacement === "dashboard" && (
+            <div className="mb-3 overflow-hidden rounded-xl border border-slate-200 shadow-xs dark:border-slate-700/80">
+              <LiveWorldClockStrip
+                prefs={liveOpsPrefs}
+                activeTodayCount={liveTodayActiveCount}
+                onOpenCalendar={() => navigate("/calendar?view=today")}
+                onOpenSettings={() => {
+                  setSettingsTab("clock-calendar");
+                  navigate("/settings?tab=clock-calendar");
+                }}
+                compact
+              />
+            </div>
+          )}
           <div className="page-heading erp-dashboard-head">
             <div>
               <div className="eyebrow">MANAGEMENT / OVERVIEW</div>
@@ -2783,6 +2938,19 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
             />
           </Suspense>
         )}
+        {page === "refund-saldo" && (
+          <Suspense fallback={<LazyModuleFallback />}>
+            <RefundSaldoHub
+              currentUserRole={currentUser?.role}
+              allBookings={allBookings}
+              allPayments={allPayments}
+              allParties={data?.parties || []}
+              onOpenBooking={(bookingId) => openBookingDrawer(bookingId, allBookings)}
+              onRefreshWorkspace={() => void refresh(true)}
+              onToast={setToast}
+            />
+          </Suspense>
+        )}
         {page === "analytics" && (
           <Suspense fallback={<LazyModuleFallback />}>
             <ManagementReportsHub
@@ -2807,30 +2975,98 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
             />
           </Suspense>
         )}
+        {(page === "visa-paket-info" || page === "visa-form-paket" || page === "visa-form-itinerary") && (
+          <>
+            <div className="page-heading">
+              <div>
+                <div className="eyebrow">UMRAH / STANDALONE DOCUMENT SERVICE</div>
+                <h1>
+                  {page === "visa-form-paket"
+                    ? "Form Paket Info (Visa Umroh)"
+                    : page === "visa-form-itinerary"
+                      ? "Form Itinerary (Agenda Jamaah)"
+                      : "Paket Info & Itinerary"}
+                </h1>
+                <p>Layanan dokumen berdiri sendiri (tanpa terikat booking) — input form berdampingan langsung dengan hasil dokumen aktual siap cetak &amp; unduh.</p>
+              </div>
+              <div className="action-row" style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <span
+                  style={{
+                    fontSize: "10.5px",
+                    fontWeight: 700,
+                    padding: "4px 10px",
+                    borderRadius: "6px",
+                    background: "#FFF7ED",
+                    border: "1px solid #FDBA74",
+                    color: "#C2410C",
+                  }}
+                >
+                  Standalone · Tidak Terkait Booking
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => setVisaCreateSignal(n => n + 1)}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "6px", borderColor: "#FF5A00", color: "#c2410c", background: "#fff7ed" }}
+                >
+                  <Plus size={15} />
+                  <span>Buat Baru</span>
+                </button>
+                <button type="button" className="btn btn-outline" onClick={() => navigate("/visa")}>
+                  <Stamp size={14} /> Visa Processing
+                </button>
+                <button type="button" className="btn btn-outline" onClick={() => navigate("/umrah")}>
+                  <Users size={14} /> Umrah Ops
+                </button>
+              </div>
+            </div>
+            <Suspense fallback={<LazyModuleFallback />}>
+              <VisaPackageInfoModule
+                hotelMaster={data.settings?.hotelMaster}
+                initialTab={
+                  page === "visa-form-paket"
+                    ? "form-paket"
+                    : page === "visa-form-itinerary"
+                      ? "form-itinerary"
+                      : "paket-info"
+                }
+                openCreateSignal={visaCreateSignal}
+                openTabSignal={visaTabSignal}
+                onToast={setToast}
+                onSaveData={(saved) => setToast(`Dokumen "${saved.general.agencyOrPackageName}" berhasil disimpan!`)}
+              />
+            </Suspense>
+          </>
+        )}
         {page === "visa" && (
           <>
             <div className="page-heading">
               <div>
                 <div className="eyebrow">SERVICES / VISA</div>
                 <h1>Visa</h1>
-                <p>Service bookings, client payments, vendor obligations, dan manajemen paket info Umroh.</p>
+                <p>Service bookings, client payments, dan vendor obligations untuk layanan Visa.</p>
               </div>
               <div className="action-row" style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                {canCreateBooking && (
-                  <button
-                    type="button"
-                    className={`btn ${visaPackageInfoToggle ? "btn-primary" : "btn-outline"}`}
-                    onClick={() => setVisaPackageInfoToggle(v => !v)}
-                    style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-                    title="Toggle form dan brosur paket info Umroh"
-                  >
-                    <Sparkles size={15} />
-                    <span>Tambahkan Paket Info</span>
-                    <span style={{ fontSize: "9px", fontWeight: 800, padding: "1px 5px", borderRadius: "8px", background: visaPackageInfoToggle ? "#22c55e" : "#e2e8f0", color: visaPackageInfoToggle ? "#ffffff" : "#64748b" }}>
-                      {visaPackageInfoToggle ? "ON" : "OFF"}
-                    </span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => navigate("/visa/paket-info/form-paket")}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "6px", borderColor: "#FF5A00", color: "#c2410c", background: "#fff7ed" }}
+                  title="Buka menu mandiri Form Paket Info (tidak terikat booking)"
+                >
+                  <FileText size={15} />
+                  <span>Form Paket Info</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => navigate("/visa/paket-info/form-itinerary")}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                  title="Buka menu mandiri Form Itinerary (tidak terikat booking)"
+                >
+                  <CalendarDays size={15} />
+                  <span>Form Itinerary</span>
+                </button>
                 {canCreateBooking && (
                   <button className="btn btn-primary" onClick={() => setBookingModal(true)}>
                     <Plus size={16}/> New Booking
@@ -2840,6 +3076,30 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
             </div>
             <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700/80 dark:bg-[#0F1E36]">
               <span className="font-semibold text-slate-500 dark:text-slate-400">Related workflows:</span>
+              <button
+                type="button"
+                className="btn btn-outline"
+                style={{ height: "28px", fontSize: "11px", padding: "0 10px" }}
+                onClick={() => navigate("/visa/paket-info")}
+              >
+                <Sparkles size={13} /> Paket Info &amp; Itinerary (Standalone)
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                style={{ height: "28px", fontSize: "11px", padding: "0 10px" }}
+                onClick={() => navigate("/visa/paket-info/form-paket")}
+              >
+                <FileText size={13} /> Form Paket Info
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                style={{ height: "28px", fontSize: "11px", padding: "0 10px" }}
+                onClick={() => navigate("/visa/paket-info/form-itinerary")}
+              >
+                <CalendarDays size={13} /> Form Itinerary
+              </button>
               <button type="button" className="btn btn-outline" style={{ height: "28px", fontSize: "11px", padding: "0 10px" }} onClick={() => navigate("/travel-docs?tab=visas")}>
                 <Stamp size={13} /> Visa Applications
               </button>
@@ -2853,15 +3113,6 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 <HardDrive size={13} /> Document Vault
               </button>
             </div>
-
-            {visaPackageInfoToggle && (
-              <Suspense fallback={<LazyModuleFallback />}>
-                <VisaPackageInfoModule
-                  hotelMaster={data.settings?.hotelMaster}
-                  onSaveData={() => setToast("Paket Info Umroh ALFATH PUTRA UTAMA berhasil disimpan!")}
-                />
-              </Suspense>
-            )}
 
             <ServicePage
               bookings={dashboardBookings.filter(b => b.service.toLowerCase() === "visa")}
@@ -3107,6 +3358,15 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
               </button>
               <button
                 type="button"
+                className={settingsTab === "clock-calendar" ? "selected" : ""}
+                onClick={() => setSettingsTab("clock-calendar")}
+                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+              >
+                <Clock size={15} />
+                <span>Jam Dunia &amp; Kalender</span>
+              </button>
+              <button
+                type="button"
                 className={settingsTab === "policies" ? "selected" : ""}
                 onClick={() => setSettingsTab("policies")}
                 style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
@@ -3153,6 +3413,16 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                   onToast={setToast}
                 />
               </>
+            )}
+            {settingsTab === "clock-calendar" && (
+              <Suspense fallback={<LazyModuleFallback />}>
+                <LiveOpsSettingsPanel
+                  prefs={liveOpsPrefs}
+                  onChange={handleUpdateLiveOpsPrefs}
+                  onNavigate={navigate}
+                  onToast={setToast}
+                />
+              </Suspense>
             )}
             {settingsTab === "new-company" && canRoleAccessSettingsTab("new-company", currentUser?.role, accessMatrix) && (
               <SetAsNewCompanyPanel data={data} onSaved={onSaved} />
@@ -4272,8 +4542,8 @@ function DashboardTimetable({
           <button
             type="button"
             className="text-link text-xs font-semibold flex items-center gap-1"
-            onClick={() => onNavigate("/bookings")}
-            title="Buka modul booking lengkap dengan kalender live 7 hari"
+            onClick={() => onNavigate("/calendar")}
+            title="Buka Live Calendar & Booking Aktif Hari Ini"
           >
             <span>Buka Live Calendar</span>
             <ArrowRight size={14} />
@@ -6000,6 +6270,19 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
   const [sellRate,setSellRate]=useState(() => packageSeed && packageSeed.sellRate > 0 ? String(packageSeed.sellRate) : "");
   const [costRate,setCostRate]=useState(() => packageSeed && packageSeed.costRate > 0 ? String(packageSeed.costRate) : "");
   const [visaProduct,setVisaProduct]=useState(""); const [fullGroup,setFullGroup]=useState(""); const [chargeSeat,setChargeSeat]=useState(""); const [hppVisaOnly,setHppVisaOnly]=useState("");
+  const serviceFormMeta = useMemo(() => getServiceFormMeta(service), [service]);
+  const [paketInfo, setPaketInfo] = useState<InvoicePackageInfoMeta>(() => ({
+    boardBasis: "BB",
+    packageName: packageSeed?.description || "",
+    paxAdult: packageSeed ? String(packageSeed.pax) : "",
+    paxChild: "0",
+    paxInfant: "0",
+  }));
+  const [syncToVisaPaketInfo, setSyncToVisaPaketInfo] = useState<boolean>(
+    (packageSeed?.service || defaultService) === "Visa"
+  );
+  const updatePaketInfo = (patch: Partial<InvoicePackageInfoMeta>) =>
+    setPaketInfo((prev) => ({ ...prev, ...patch }));
 
   // Payment Tenor & Manual Kurs Acuan state (all services)
   const [manualExchangeRate, setManualExchangeRate] = useState<string>(() =>
@@ -6216,6 +6499,7 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
   // Optional explicit Client-borne Admin Fee toggle (OFF by default; never automatic)
   const canAuthorizeAdminFee = !currentUserRole || ["admin", "finance"].includes(currentUserRole);
   const [adminFeeEnabled, setAdminFeeEnabled] = useState(false);
+  const [adjustments, setAdjustments] = useState<BookingAdjustmentItem[]>([]);
   const [adminFeeCurrency, setAdminFeeCurrency] = useState<string>("SAR");
   const [adminFeeCurrencyTouched, setAdminFeeCurrencyTouched] = useState(false);
   const [adminFeeAmount, setAdminFeeAmount] = useState<string>("");
@@ -6424,8 +6708,11 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
 
   const qNumbers = Object.fromEntries(formula.quantityFields.map(f=>[f.key, Number(quantities[f.key])||0]));
   const computed = formula.compute(qNumbers, Number(sellRate)||0, Number(costRate)||0);
-  const activeTotalSell = service === "Hotel" ? totalHotelSell : service === "LA B2B" ? (laMode === "SUMMARY" ? laSummaryCalc.totalSell : laCalc.totalSell) : service === "LA / City Tour" ? otherCalc.totalSell : computed.sell;
-  const activeTotalHpp = service === "Hotel" ? totalHotelHpp : service === "LA B2B" ? (laMode === "SUMMARY" ? laSummaryCalc.totalHpp : laCalc.totalHpp) : service === "LA / City Tour" ? otherCalc.totalHpp : computed.hpp;
+  const baseTotalSell = service === "Hotel" ? totalHotelSell : service === "LA B2B" ? (laMode === "SUMMARY" ? laSummaryCalc.totalSell : laCalc.totalSell) : service === "LA / City Tour" ? otherCalc.totalSell : computed.sell;
+  const baseTotalHpp = service === "Hotel" ? totalHotelHpp : service === "LA B2B" ? (laMode === "SUMMARY" ? laSummaryCalc.totalHpp : laCalc.totalHpp) : service === "LA / City Tour" ? otherCalc.totalHpp : computed.hpp;
+  const adjTotals = useMemo(() => computeBookingAdjustments(adjustments), [adjustments]);
+  const activeTotalSell = Math.round((baseTotalSell + adjTotals.netSell) * 100) / 100;
+  const activeTotalHpp = Math.round((baseTotalHpp + adjTotals.netHpp) * 100) / 100;
 
   const durationMeta = useMemo(
     () =>
@@ -6484,14 +6771,16 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
       }
       const normStartTime = normalizeTimeHHmm(startTime);
       const normEndTime = normalizeTimeHHmm(endTime);
-      const resolvedStartEta =
-        startEta.trim() ||
-        (service === "Ticket" ? ticketStart.trim() : service === "Vehicle" ? armadaStart.trim() : "") ||
-        normStartTime;
-      const resolvedEndEtd =
-        endEtd.trim() ||
-        (service === "Ticket" ? ticketEnd.trim() : service === "Vehicle" ? armadaEnd.trim() : "") ||
-        normEndTime;
+      const resolvedStartEta = serviceFormMeta.showEtaEtdFields
+        ? startEta.trim() ||
+          (service === "Ticket" ? ticketStart.trim() : service === "Vehicle" ? armadaStart.trim() : "") ||
+          normStartTime
+        : "";
+      const resolvedEndEtd = serviceFormMeta.showEtaEtdFields
+        ? endEtd.trim() ||
+          (service === "Ticket" ? ticketEnd.trim() : service === "Vehicle" ? armadaEnd.trim() : "") ||
+          normEndTime
+        : "";
 
       const payload:Record<string,unknown>={
         ...common,
@@ -6505,6 +6794,7 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
         endTime: normEndTime,
         startEta: resolvedStartEta,
         endEtd: resolvedEndEtd,
+        adjustments: adjustments.filter((a) => a.description.trim() || (Number(a.unitPrice) || 0) > 0),
       };
       if(service==="Visa"){
         payload.visaProduct=visaProduct;
@@ -6696,8 +6986,100 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
 
       const r=await apiFetch("/api/bookings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
       const j=await r.json();if(!r.ok)throw new Error(j.error);
+      const createdBookingRef = String(j.booking?.reference || common.hcnResvNumber || `BK-${Date.now()}`);
+      const enrichedMeta: InvoicePackageInfoMeta = {
+        ...paketInfo,
+        packageName:
+          paketInfo.packageName?.trim() ||
+          (service === "LA B2B" ? laPackageName.trim() : "") ||
+          common.description.trim(),
+        tourCode: common.hcnResvNumber.trim() || paketInfo.tourCode,
+        pnrCode: (service === "Ticket" || service === "Haramain") ? (common.hcnResvNumber.trim() || paketInfo.pnrCode) : paketInfo.pnrCode,
+        airlineOrVehicle:
+          service === "Ticket"
+            ? ticketAirline.trim()
+            : service === "Haramain"
+            ? "Haramain HHR"
+            : service === "Vehicle"
+            ? paketInfo.airlineOrVehicle
+            : paketInfo.airlineOrVehicle,
+        seatClass:
+          service === "Ticket"
+            ? ticketSeatClass
+            : service === "Haramain"
+            ? hhrSeatClass
+            : service === "Vehicle"
+            ? armadaSeatClass
+            : paketInfo.seatClass,
+        tripType:
+          service === "Ticket"
+            ? ticketTripType
+            : service === "Haramain"
+            ? hhrTripType
+            : service === "Vehicle"
+            ? armadaTripType
+            : paketInfo.tripType,
+        route:
+          service === "Ticket"
+            ? ticketRoute.trim()
+            : service === "Haramain"
+            ? hhrRoute.trim()
+            : service === "Vehicle"
+            ? armadaRoute.trim()
+            : paketInfo.route,
+        hotelCity: service === "Hotel" ? activeCity : paketInfo.hotelCity,
+        hotelSummary:
+          service === "Hotel"
+            ? [hotelName.trim(), hotelPropertyType === "Villa" ? `${villaUnitsNum} Unit` : roomSummaryText].filter(Boolean).join(" · ")
+            : paketInfo.hotelSummary,
+        visaProduct: service === "Visa" ? visaProduct : paketInfo.visaProduct,
+        pickupLocation: service === "Vehicle" ? resolvedStartEta : paketInfo.pickupLocation,
+        dropoffLocation: service === "Vehicle" ? resolvedEndEtd : paketInfo.dropoffLocation,
+        flightDepart: paketInfo.flightDepart?.trim() || (serviceFormMeta.showEtaEtdFields ? resolvedStartEta : ""),
+        flightReturn: paketInfo.flightReturn?.trim() || (serviceFormMeta.showEtaEtdFields ? resolvedEndEtd : ""),
+        paxAdult:
+          paketInfo.paxAdult?.trim() ||
+          String(service === "LA B2B" ? totalLaPax : qNumbers.pax || 0),
+        tourLeaderName: paketInfo.tourLeaderName?.trim() || common.contactPersonName.trim(),
+      };
+      saveBookingPaketInfoCache(createdBookingRef, enrichedMeta);
+      if (j.booking?.id) {
+        saveBookingPaketInfoCache(j.booking.id, enrichedMeta);
+      }
+
+      let visaSyncNote = "";
+      if (serviceFormMeta.supportsVisaPaketSync && syncToVisaPaketInfo) {
+        const synced = upsertVisaPackageFromBooking({
+          bookingRef: createdBookingRef,
+          service,
+          packageName: enrichedMeta.packageName || common.description.trim(),
+          startDate: bookingStartDate,
+          endDate: bookingEndDate,
+          paxAdult: Math.max(1, Number(enrichedMeta.paxAdult) || Number(qNumbers.pax) || 1),
+          paxChild: Number(enrichedMeta.paxChild) || 0,
+          paxInfant: Number(enrichedMeta.paxInfant) || 0,
+          visaProvider: enrichedMeta.visaProvider || "",
+          tourLeaderName: enrichedMeta.tourLeaderName || common.contactPersonName.trim(),
+          tourLeaderPhone: common.contactPersonPhone.trim(),
+          muthawwifName: enrichedMeta.muthawwifName || "",
+          hotelMakkah: enrichedMeta.hotelMakkah || "",
+          hotelMadinah: enrichedMeta.hotelMadinah || "",
+          flightDepart: enrichedMeta.flightDepart || "",
+          flightReturn: enrichedMeta.flightReturn || "",
+          departureAirport: enrichedMeta.departureAirport || "",
+          notes: `Auto-sync dari Booking ${createdBookingRef} (${service}).`,
+        });
+        if (synced.ok) {
+          visaSyncNote = synced.isNew
+            ? " · Paket Info disinkronkan ke Modul Visa"
+            : " · Paket Info Modul Visa diperbarui";
+        }
+      }
+
       const feeNum = j.adminFee?.feeEntry?.feeNumber;
-      onSaved(feeNum ? `Booking created successfully (Biaya Admin ${feeNum} terposting ke Fee Ledger).` : "Booking created successfully.");
+      onSaved(
+        `Booking created successfully${feeNum ? ` (Biaya Admin ${feeNum} terposting ke Fee Ledger)` : ""}${visaSyncNote}.`
+      );
     }catch(err){setError(err instanceof Error?err.message:"Could not save booking.");}
     finally{setSaving(false);}
   };
@@ -6705,16 +7087,60 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
   return <form className="payment-form" onSubmit={submit}>
     <div className="form-grid">
       <Field label="Invoice date"><input required type="date" value={common.invoiceDate} onChange={e=>updateCommon("invoiceDate",e.target.value)}/></Field>
-      <Field label="Service"><select value={service} onChange={e=>setService(e.target.value as ServiceKey)}>{SERVICE_KEYS.map(s=><option key={s} value={s}>{getServiceDisplayLabel(s)}</option>)}</select></Field>
+      <Field label="Service"><select value={service} onChange={e=>{const next = e.target.value as ServiceKey; setService(next); if (next === "Visa") setSyncToVisaPaketInfo(true);}}>{SERVICE_KEYS.map(s=><option key={s} value={s}>{getServiceDisplayLabel(s)}</option>)}</select></Field>
       {service === "Visa" && <Field label="Jenis Produk Visa"><select value={visaProduct} onChange={e=>setVisaProduct(e.target.value)}>{products.map(x=><option key={x}>{x}</option>)}</select></Field>}
       <Field label="Client / Agent"><select required value={common.clientId} onChange={e=>updateCommon("clientId",e.target.value)}><option value="">Select client</option>{data.parties.filter(p=>p.kind==="client").map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></Field>
       <Field label="Vendor / Supplier"><select required value={common.vendorId} onChange={e=>updateCommon("vendorId",e.target.value)}><option value="">Select vendor</option>{data.parties.filter(p=>p.kind==="vendor").map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></Field>
-      <div className="full"><Field label="Description"><input required placeholder="Describe the service or booking" value={common.description} onChange={e=>updateCommon("description",e.target.value)}/></Field></div>
-      <Field label="HCN / RESV Number (Opsional)" hint="Kosong secara default — isi jika nomor konfirmasi / reservasi sudah ada"><input type="text" maxLength={120} placeholder="Kosong — isi HCN / RESV..." value={common.hcnResvNumber} onChange={e=>updateCommon("hcnResvNumber",e.target.value)}/></Field>
+      <div className="full"><Field label={serviceFormMeta.descriptionLabel}><input required placeholder={serviceFormMeta.descriptionPlaceholder} value={common.description} onChange={e=>updateCommon("description",e.target.value)}/></Field></div>
+      <Field label={serviceFormMeta.refLabel} hint={serviceFormMeta.refHint}><input type="text" maxLength={120} placeholder={serviceFormMeta.refPlaceholder} value={common.hcnResvNumber} onChange={e=>updateCommon("hcnResvNumber",e.target.value)}/></Field>
       <Field label="Nama Contact Person Voucher (Opsional)" hint="Tampil pada Voucher Reservasi (default mengikuti PIC Client)"><input type="text" maxLength={120} placeholder="cth: Ustadz Ahmad Fauzi / PIC Lapangan" value={common.contactPersonName} onChange={e=>updateCommon("contactPersonName",e.target.value)}/></Field>
       <Field label="No. Telp / WA Contact Person (Opsional)" hint="Nomor HP/WA PIC check-in pada Voucher Reservasi"><input type="text" maxLength={80} placeholder="cth: +62 812-3456-7890" value={common.contactPersonPhone} onChange={e=>updateCommon("contactPersonPhone",e.target.value)}/></Field>
       <Field label="Client currency (Sell)"><select value={common.clientCurrency} onChange={e=>updateCommon("clientCurrency",e.target.value)}><option>SAR</option><option>USD</option><option>IDR</option></select></Field>
       <Field label="Vendor currency (HPP)"><select value={common.vendorCurrency} onChange={e=>updateCommon("vendorCurrency",e.target.value)}><option>SAR</option><option>USD</option><option>IDR</option></select></Field>
+    </div>
+
+    {/* WORKFLOW SUMMARY STRIP */}
+    <div
+      style={{
+        display: "flex",
+        flexWrap: "wrap",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "8px",
+        margin: "12px 0 4px",
+        padding: "9px 12px",
+        background: "#0F172A",
+        color: "#F8FAFC",
+        borderRadius: "8px",
+        fontSize: "11px",
+      }}
+    >
+      <div style={{ minWidth: "200px", flex: 1 }}>
+        <strong style={{ color: "#F97316", marginRight: "6px" }}>
+          {serviceFormMeta.displayBadge.toUpperCase()}
+        </strong>
+        <span style={{ color: "#CBD5E1" }}>{serviceFormMeta.workflowSummary}</span>
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
+        <span style={{ fontSize: "9.5px", fontWeight: 700, padding: "2px 7px", borderRadius: "4px", background: "#F97316", color: "#FFFFFF" }}>
+          INVOICE: {serviceFormMeta.invoiceCategory}
+        </span>
+        {serviceFormMeta.workflowDocs.slice(1).map((docLabel) => (
+          <span
+            key={docLabel}
+            style={{
+              fontSize: "9.5px",
+              fontWeight: 600,
+              padding: "2px 7px",
+              borderRadius: "4px",
+              background: "rgba(255,255,255,0.12)",
+              color: "#E2E8F0",
+            }}
+          >
+            {docLabel}
+          </span>
+        ))}
+      </div>
     </div>
 
     {service !== "LA B2B" && (
@@ -6755,7 +7181,7 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
     )}
 
     <div className="form-divider">
-      <span>DURASI TANGGAL &amp; WAKTU (DATE &amp; TIME PICKER) · START / ETA – END / ETD</span>
+      <span>{serviceFormMeta.scheduleSectionTitle}</span>
     </div>
     <div
       style={{
@@ -6767,62 +7193,206 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
       }}
     >
       <div className="form-grid" style={{ gap: "10px 12px" }}>
-        <Field label="Tanggal Mulai (Start Date)" hint="Awal periode layanan">
+        <Field label={serviceFormMeta.startDateLabel} hint={serviceFormMeta.startDateHint}>
           <input
             required
             type="date"
-            aria-label="Booking Start Date"
+            aria-label={serviceFormMeta.startDateLabel}
             value={bookingStartDate}
             onChange={(e) => handleBookingRangeChange(e.target.value, bookingEndDate)}
           />
         </Field>
-        <Field label="Waktu Mulai (Start Time)" hint="Jam check-in / mulai layanan">
+        <Field label={serviceFormMeta.startTimeLabel} hint={serviceFormMeta.startTimeHint}>
           <input
             type="time"
-            aria-label="Booking Start Time"
+            aria-label={serviceFormMeta.startTimeLabel}
             value={startTime}
             onChange={(e) => handleBookingRangeChange(bookingStartDate, bookingEndDate, e.target.value, endTime)}
           />
         </Field>
-        <Field label="Tanggal Selesai (End Date)" hint={`Durasi otomatis: ${durationMeta.label}`}>
+        <Field label={serviceFormMeta.endDateLabel} hint={`${serviceFormMeta.endDateHintPrefix}: ${durationMeta.label}`}>
           <input
             required
             type="date"
-            aria-label="Booking End Date"
+            aria-label={serviceFormMeta.endDateLabel}
             min={bookingStartDate}
             value={bookingEndDate}
             onChange={(e) => handleBookingRangeChange(bookingStartDate, e.target.value)}
           />
         </Field>
-        <Field label="Waktu Selesai (End Time)" hint="Jam check-out / selesai layanan">
+        <Field label={serviceFormMeta.endTimeLabel} hint={serviceFormMeta.endTimeHint}>
           <input
             type="time"
-            aria-label="Booking End Time"
+            aria-label={serviceFormMeta.endTimeLabel}
             value={endTime}
             onChange={(e) => handleBookingRangeChange(bookingStartDate, bookingEndDate, startTime, e.target.value)}
           />
         </Field>
       </div>
-      <div className="form-grid" style={{ gap: "10px 12px", marginTop: "14px", paddingTop: "12px", borderTop: "1px solid #E2E8F0" }}>
-        <Field label="Start / ETA (Titik Asal · Kedatangan)" hint="Contoh: Bandara JED (ETA 14:30)">
-          <input
-            type="text"
-            aria-label="Start or ETA"
-            placeholder="e.g. Bandara CGK / JED (ETA 14:30)"
-            value={startEta}
-            onChange={(e) => setStartEta(e.target.value)}
-          />
-        </Field>
-        <Field label="End / ETD (Titik Tujuan · Keberangkatan)" hint="Contoh: Hotel Makkah / MED (ETD 21:00)">
-          <input
-            type="text"
-            aria-label="End or ETD"
-            placeholder="e.g. Hotel Makkah / MED (ETD 21:00)"
-            value={endEtd}
-            onChange={(e) => setEndEtd(e.target.value)}
-          />
-        </Field>
-      </div>
+
+      {serviceFormMeta.showEtaEtdFields && (
+        <div className="form-grid" style={{ gap: "10px 12px", marginTop: "14px", paddingTop: "12px", borderTop: "1px solid #E2E8F0" }}>
+          <Field label={serviceFormMeta.startEtaLabel} hint={serviceFormMeta.startEtaHint}>
+            <input
+              type="text"
+              aria-label={serviceFormMeta.startEtaLabel}
+              placeholder={serviceFormMeta.startEtaPlaceholder}
+              value={startEta}
+              onChange={(e) => setStartEta(e.target.value)}
+            />
+          </Field>
+          <Field label={serviceFormMeta.endEtdLabel} hint={serviceFormMeta.endEtdHint}>
+            <input
+              type="text"
+              aria-label={serviceFormMeta.endEtdLabel}
+              placeholder={serviceFormMeta.endEtdPlaceholder}
+              value={endEtd}
+              onChange={(e) => setEndEtd(e.target.value)}
+            />
+          </Field>
+        </div>
+      )}
+
+      {/* SERVICE-SPECIFIC PAKET INFO BLOCK */}
+      {service === "Hotel" && (
+        <div className="form-grid" style={{ gap: "10px 12px", marginTop: "14px", paddingTop: "12px", borderTop: "1px solid #E2E8F0" }}>
+          <Field label="Board Basis (Paket Makan)" hint="Otomatis masuk ke Invoice Modern A4 & CL Hotel">
+            <select
+              value={paketInfo.boardBasis || "BB"}
+              onChange={(e) => updatePaketInfo({ boardBasis: e.target.value })}
+            >
+              {BOARD_BASIS_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Catatan Akomodasi / Request Kamar" hint="cth: Non-smoking, Connecting, View Haram">
+            <input
+              type="text"
+              placeholder="Request khusus tamu / rombongan"
+              value={paketInfo.packageName || ""}
+              onChange={(e) => updatePaketInfo({ packageName: e.target.value })}
+            />
+          </Field>
+        </div>
+      )}
+
+      {service === "Vehicle" && (
+        <div className="form-grid" style={{ gap: "10px 12px", marginTop: "14px", paddingTop: "12px", borderTop: "1px solid #E2E8F0" }}>
+          <Field label="Jenis Armada / Kapasitas" hint="Tampil pada Invoice Modern A4 & Voucher Transport">
+            <input
+              type="text"
+              placeholder="cth: Bus Mercedes Travego 49 Seat / Hiace"
+              value={paketInfo.airlineOrVehicle || ""}
+              onChange={(e) => updatePaketInfo({ airlineOrVehicle: e.target.value })}
+            />
+          </Field>
+          <Field label="Ref Driver / No. Polisi / SPK" hint="Opsional — diisi jika armada sudah di-assign">
+            <input
+              type="text"
+              placeholder="cth: Driver Abu Ahmad · SPK-08"
+              value={paketInfo.driverRef || ""}
+              onChange={(e) => updatePaketInfo({ driverRef: e.target.value })}
+            />
+          </Field>
+        </div>
+      )}
+
+      {(service === "Visa" || service === "LA B2B") && (
+        <div style={{ marginTop: "14px", paddingTop: "12px", borderTop: "1px solid #E2E8F0" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "10px" }}>
+            <strong style={{ fontSize: "11px", color: "#0F172A", letterSpacing: "0.06em" }}>
+              {serviceFormMeta.paketSectionTitle}
+            </strong>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "11px", fontWeight: 700, color: "#C2410C", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={syncToVisaPaketInfo}
+                onChange={(e) => setSyncToVisaPaketInfo(e.target.checked)}
+                style={{ accentColor: "#F97316" }}
+              />
+              Auto-sync ke Modul Visa Paket Info
+            </label>
+          </div>
+          <div className="form-grid" style={{ gap: "10px 12px" }}>
+            <Field label={service === "Visa" ? "Nama Paket / Grup Visa" : "Nama Program / Grup Umroh"}>
+              <input
+                type="text"
+                placeholder="cth: Grup Umroh Syawal 9 Hari — PT. Mitra Travel"
+                value={paketInfo.packageName || ""}
+                onChange={(e) => updatePaketInfo({ packageName: e.target.value })}
+              />
+            </Field>
+            {service === "Visa" ? (
+              <Field label="Provider Visa / Muasasah">
+                <input
+                  type="text"
+                  placeholder="cth: Muasasah Al-Maqbul / Provider Resmi"
+                  value={paketInfo.visaProvider || ""}
+                  onChange={(e) => updatePaketInfo({ visaProvider: e.target.value })}
+                />
+              </Field>
+            ) : (
+              <Field label="Tour Leader / Muthowif">
+                <input
+                  type="text"
+                  placeholder="Nama TL / Muthowif pendamping"
+                  value={paketInfo.tourLeaderName || ""}
+                  onChange={(e) => updatePaketInfo({ tourLeaderName: e.target.value })}
+                />
+              </Field>
+            )}
+            <Field label="Komposisi Pax (Dewasa / Anak / Bayi)">
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "6px" }}>
+                <input type="number" min="0" placeholder="Dws" title="Dewasa" value={paketInfo.paxAdult || ""} onChange={(e) => updatePaketInfo({ paxAdult: e.target.value })} />
+                <input type="number" min="0" placeholder="Ank" title="Anak" value={paketInfo.paxChild || ""} onChange={(e) => updatePaketInfo({ paxChild: e.target.value })} />
+                <input type="number" min="0" placeholder="Byi" title="Bayi" value={paketInfo.paxInfant || ""} onChange={(e) => updatePaketInfo({ paxInfant: e.target.value })} />
+              </div>
+            </Field>
+            <Field label="Bandara Asal (Keberangkatan)">
+              <input
+                type="text"
+                placeholder="cth: CGK / SUB / KNO"
+                value={paketInfo.departureAirport || ""}
+                onChange={(e) => updatePaketInfo({ departureAirport: e.target.value })}
+              />
+            </Field>
+            <Field label="Hotel Makkah (Ringkas)">
+              <input
+                type="text"
+                placeholder="cth: Pullman Zamzam Makkah"
+                value={paketInfo.hotelMakkah || ""}
+                onChange={(e) => updatePaketInfo({ hotelMakkah: e.target.value })}
+              />
+            </Field>
+            <Field label="Hotel Madinah (Ringkas)">
+              <input
+                type="text"
+                placeholder="cth: Frontel Al Harithia Madinah"
+                value={paketInfo.hotelMadinah || ""}
+                onChange={(e) => updatePaketInfo({ hotelMadinah: e.target.value })}
+              />
+            </Field>
+            <Field label="Penerbangan Berangkat">
+              <input
+                type="text"
+                placeholder="cth: Saudia SV 817 CGK–JED"
+                value={paketInfo.flightDepart || ""}
+                onChange={(e) => updatePaketInfo({ flightDepart: e.target.value })}
+              />
+            </Field>
+            <Field label="Penerbangan Pulang">
+              <input
+                type="text"
+                placeholder="cth: Saudia SV 820 MED–CGK"
+                value={paketInfo.flightReturn || ""}
+                onChange={(e) => updatePaketInfo({ flightReturn: e.target.value })}
+              />
+            </Field>
+          </div>
+        </div>
+      )}
+
       <div
         style={{
           marginTop: "10px",
@@ -6838,18 +7408,28 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
         }}
       >
         <span>
-          Rentang Jadwal:{" "}
+          {service === "Hotel" ? "Periode Menginap:" : service === "Visa" ? "Periode Pengajuan:" : "Rentang Jadwal:"}{" "}
           <strong className="mono" style={{ color: "#002B8F" }}>
             {bookingStartDate} {startTime} → {bookingEndDate} {endTime}
           </strong>{" "}
           (<strong>{durationMeta.label}</strong>)
         </span>
-        <span style={{ color: "#475569" }}>
-          Rute / Jarak Tujuan:{" "}
-          <strong style={{ color: "#002B8F" }}>
-            {startEta.trim() || startTime || "—"} → {endEtd.trim() || endTime || "—"}
-          </strong>
-        </span>
+        {serviceFormMeta.showEtaEtdFields ? (
+          <span style={{ color: "#475569" }}>
+            Rute / Jarak Tujuan:{" "}
+            <strong style={{ color: "#002B8F" }}>
+              {startEta.trim() || startTime || "—"} → {endEtd.trim() || endTime || "—"}
+            </strong>
+          </span>
+        ) : (
+          <span style={{ color: "#475569" }}>
+            {service === "Hotel" ? (
+              <>Board Basis: <strong style={{ color: "#0F172A" }}>{paketInfo.boardBasis || "BB"}</strong></>
+            ) : (
+              <>Paket Info: <strong style={{ color: syncToVisaPaketInfo ? "#C2410C" : "#475569" }}>{syncToVisaPaketInfo ? "Auto-sync Visa Aktif" : "Manual"}</strong></>
+            )}
+          </span>
+        )}
       </div>
     </div>
 
@@ -8103,12 +8683,19 @@ function BookingForm({data,onSaved,defaultService="Visa",packageSeed=null,curren
     </div>
     <div className="conversion-strip armada-strip"><span>HPP ALL-IN / PAX (USD) <small>{`(( ${Number(fullGroup)||0} − ${qNumbers.pax||0} ) × ${money(Number(chargeSeat)||0,"USD")}) ÷ ${qNumbers.pax||0} + ${money(Number(hppVisaOnly)||0,"USD")}`}</small></span><strong>{money(visaArmadaPerPax(Number(fullGroup)||0, qNumbers.pax||0, Number(chargeSeat)||0, Number(hppVisaOnly)||0), "USD")}</strong></div></>}
 
+    <BookingAdjustmentsEditor
+      items={adjustments}
+      onChange={setAdjustments}
+      clientCurrency={common.clientCurrency}
+      vendorCurrency={common.vendorCurrency}
+    />
+
     <div className="conversion-strip">
-      <span>SELL · AUTO-CALCULATED <small>{service !== "LA B2B" && laB2bLink.enabled && laB2bLink.revenueMode === "INCLUDED_IN_PARENT" ? "Masuk Omzet Induk LA B2B · Tidak dihitung ganda di Total Omzet & AR" : service === "Hotel" ? `Total ${totalHotelRooms} kamar × ${nightsNum} malam (berbagai rate)` : service === "LA B2B" ? (laMode === "SUMMARY" ? `Total ${laSummaryItems.length} item produk LA B2B · Qty × Harga Satuan${laSummaryCalc.discountTotal > 0 ? ` (diskon ${money(laSummaryCalc.discountTotal, common.clientCurrency)})` : ""}` : `Total ${laComponents.length} komponen (${totalLaPax} pax / ${totalLaDays} hari)`) : service === "LA / City Tour" ? `Total ${otherComponents.length} komponen kustom (${totalOtherPax} pax)` : formula.formulaText}</small></span>
+      <span>SELL · AUTO-CALCULATED <small>{service !== "LA B2B" && laB2bLink.enabled && laB2bLink.revenueMode === "INCLUDED_IN_PARENT" ? "Masuk Omzet Induk LA B2B · Tidak dihitung ganda di Total Omzet & AR" : service === "Hotel" ? `Total ${totalHotelRooms} kamar × ${nightsNum} malam (berbagai rate)` : service === "LA B2B" ? (laMode === "SUMMARY" ? `Total ${laSummaryItems.length} item produk LA B2B · Qty × Harga Satuan${laSummaryCalc.discountTotal > 0 ? ` (diskon ${money(laSummaryCalc.discountTotal, common.clientCurrency)})` : ""}` : `Total ${laComponents.length} komponen (${totalLaPax} pax / ${totalLaDays} hari)`) : service === "LA / City Tour" ? `Total ${otherComponents.length} komponen kustom (${totalOtherPax} pax)` : formula.formulaText}{adjTotals.netSell !== 0 ? ` · Penyesuaian ${adjTotals.netSell > 0 ? "+" : ""}${money(adjTotals.netSell, common.clientCurrency)}` : ""}</small></span>
       <strong>{service !== "LA B2B" && laB2bLink.enabled && laB2bLink.revenueMode === "INCLUDED_IN_PARENT" ? `${money(activeTotalSell, common.clientCurrency)} (Induk LA)` : money(activeTotalSell, common.clientCurrency)}</strong>
     </div>
     <div className="conversion-strip cost-strip">
-      <span>HPP · AUTO-CALCULATED <small>{service === "Hotel" ? `Total HPP ${totalHotelRooms} kamar × ${nightsNum} malam` : service === "LA B2B" ? (laMode === "SUMMARY" ? `Total HPP ${laSummaryItems.length} item produk LA B2B · Qty × HPP Satuan` : `Total HPP ${laComponents.length} komponen`) : service === "LA / City Tour" ? `Total HPP ${otherComponents.length} komponen kustom` : formula.formulaText}</small></span>
+      <span>HPP · AUTO-CALCULATED <small>{service === "Hotel" ? `Total HPP ${totalHotelRooms} kamar × ${nightsNum} malam` : service === "LA B2B" ? (laMode === "SUMMARY" ? `Total HPP ${laSummaryItems.length} item produk LA B2B · Qty × HPP Satuan` : `Total HPP ${laComponents.length} komponen`) : service === "LA / City Tour" ? `Total HPP ${otherComponents.length} komponen kustom` : formula.formulaText}{adjTotals.netHpp !== 0 ? ` · Penyesuaian ${adjTotals.netHpp > 0 ? "+" : ""}${money(adjTotals.netHpp, common.vendorCurrency)}` : ""}</small></span>
       <strong>{money(activeTotalHpp, common.vendorCurrency)}</strong>
     </div>
     <div className="conversion-strip profit-strip">
@@ -8636,6 +9223,8 @@ function RemittanceForm({remittance,onSaved}:{remittance:Remittance|"new";onSave
 }
 function TransferLegs({data,onSaved}:{data:Data;onSaved:(s:string)=>void}) {
   const legs = [...(data.transfers || [])].sort((a,b) => b.sentDate.localeCompare(a.sentDate) || b.id - a.id);
+  const legSel = useTableSelection<number>();
+  const legIds = legs.map((l) => l.id);
   const copyDispatchSlip = async (leg: Transfer) => {
     const pay = data.payments.find((x) => x.id === leg.paymentId);
     const rem = data.remittances.find((x) => x.id === leg.remittanceId);
@@ -8745,7 +9334,30 @@ function TransferLegs({data,onSaved}:{data:Data;onSaved:(s:string)=>void}) {
         })}
       />
     </div>
-    <div className="table-wrap"><table><thead><tr><th>Pay Out</th><th>Vendor, Billing &amp; Invoice</th><th>Remittance</th><th className="right">Cash Riyal (SAR)</th><th className="right">Kurs &amp; Bayar (IDR)</th><th className="right">Biaya Admin</th><th>Tanggal</th><th>Status</th><th>Action</th></tr></thead><tbody>{legs.map(leg => {
+    <BatchActionBar
+      count={legSel.count}
+      totalFiltered={legs.length}
+      label="pengiriman"
+      onSelectAll={() => legSel.toggleAll(legIds)}
+      onClear={legSel.clear}
+      onExportCsv={() => {
+        const picked = legs.filter((l) => legSel.selectedSet.has(l.id));
+        downloadBatchCsv(
+          `tamima-remittance-selected-${today()}`,
+          ["Pay Out", "Invoice / Ref", "Vendor", "Remittance", "Cash Riyal (SAR)", "Kurs", "Bayar (IDR)", "Biaya Admin (IDR)", "Tanggal", "Status"],
+          picked.map((leg) => {
+            const pay = data.payments.find((x) => x.id === leg.paymentId);
+            const booking = data.bookings.find((x) => x.id === pay?.bookingId);
+            const vendor = leg.vendorName || data.parties.find((x) => x.id === (leg.vendorId || pay?.partyId))?.name || "-";
+            const sarCash = num(leg.requestedSarAmount) > 0 ? num(leg.requestedSarAmount) : pay ? num(pay.amount) : 0;
+            const rateUsed = num(leg.exchangeRate) > 0 ? num(leg.exchangeRate) : pay ? num(pay.actualRate) : 0;
+            const admIdr = num(leg.adminFeeBaseIdr) > 0 ? num(leg.adminFeeBaseIdr) : pay ? computePaymentAdminFeeBaseIdr(pay) : 0;
+            return [pay?.number || "-", leg.invoiceReference || booking?.reference || "-", vendor, remitName(data, leg.remittanceId), sarCash, rateUsed, pay ? num(pay.baseAmount) : 0, admIdr, leg.sentDate, transferBadge(leg.status).label];
+          })
+        );
+      }}
+    />
+    <div className="table-wrap"><table><thead><tr><th style={{ width: "32px", textAlign: "center" }}><input type="checkbox" aria-label="Pilih semua pengiriman" checked={legSel.areAllSelected(legIds)} onChange={() => legSel.toggleAll(legIds)} className="h-3.5 w-3.5 accent-[#FF5A00] cursor-pointer" /></th><th>Pay Out</th><th>Vendor, Billing &amp; Invoice</th><th>Remittance</th><th className="right">Cash Riyal (SAR)</th><th className="right">Kurs &amp; Bayar (IDR)</th><th className="right">Biaya Admin</th><th>Tanggal</th><th>Status</th><th style={{ width: "52px", textAlign: "center" }}>Aksi</th></tr></thead><tbody>{legs.map(leg => {
       const pay = data.payments.find(x => x.id === leg.paymentId);
       const isAdminFee = pay ? isRemittanceAdminFeePayment(pay) : false;
       const booking = data.bookings.find(x => x.id === pay?.bookingId);
@@ -8756,7 +9368,10 @@ function TransferLegs({data,onSaved}:{data:Data;onSaved:(s:string)=>void}) {
       const rateUsed = num(leg.exchangeRate) > 0 ? num(leg.exchangeRate) : pay ? num(pay.actualRate) : 0;
       const admIdr = num(leg.adminFeeBaseIdr) > 0 ? num(leg.adminFeeBaseIdr) : pay ? computePaymentAdminFeeBaseIdr(pay) : 0;
       const admAcc = pay ? (data.accounts.find(a => a.id === pay.adminFeeAllocationAccountId) || resolveDefaultAdminAllocationAccount(data.accounts, { isRemittance: true })) : null;
-      return <tr key={leg.id}>
+      return <tr key={leg.id} className={legSel.isSelected(leg.id) ? "bg-orange-50/50" : undefined}>
+        <td style={{ width: "32px", textAlign: "center" }}>
+          <input type="checkbox" aria-label={`Pilih pengiriman ${pay?.number || leg.id}`} checked={legSel.isSelected(leg.id)} onChange={() => legSel.toggle(leg.id)} className="h-3.5 w-3.5 accent-[#002B8F] cursor-pointer" />
+        </td>
         <td>
           <strong className="mono">{pay?.number || "—"}</strong>
           <small className="block-muted">{isAdminFee ? "Biaya Admin (Non-Booking)" : `Termin ${pay?.termin || "-"}`}</small>
@@ -8781,18 +9396,17 @@ function TransferLegs({data,onSaved}:{data:Data;onSaved:(s:string)=>void}) {
         </td>
         <td className="muted">{dateText(leg.sentDate)}{leg.confirmedDate && <small className="block-muted" style={{ color: "#047857", fontWeight: 600 }}>✓ {dateText(leg.confirmedDate)}</small>}</td>
         <td><Badge tone={badge.tone}>{badge.label}</Badge></td>
-        <td>
-          <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-            <span className="muted" style={{ fontSize: "11px", color: leg.status === "FAILED" ? "#b91c1c" : "#047857", fontWeight: 600 }}>
-              {leg.status === "FAILED" ? "Dibatalkan / Void" : "✓ Otomatis Tersinkron"}
-            </span>
+        <td style={{ width: "52px", textAlign: "center" }}>
+          <div className="inline-flex items-center justify-center gap-1">
             {!isAdminFee && (
               <button
                 type="button"
                 onClick={() => copyDispatchSlip(leg)}
-                style={{ fontSize: "10px", padding: "3px 7px", borderRadius: "5px", border: "1px solid var(--line-strong)", background: "var(--surface)", color: "var(--navy)", cursor: "pointer", alignSelf: "flex-start" }}
+                title="Salin instruksi pengantaran cash Riyal"
+                aria-label={`Salin instruksi ${pay?.number || leg.id}`}
+                className={ROW_ICON_BTN_ACCENT}
               >
-                Salin Instruksi
+                <Copy size={13} />
               </button>
             )}
           </div>
@@ -8801,7 +9415,7 @@ function TransferLegs({data,onSaved}:{data:Data;onSaved:(s:string)=>void}) {
     })}</tbody>
     <tfoot>
       <tr>
-        <td colSpan={3} style={{ textAlign: "right", fontWeight: 800 }}>TOTAL REMITTANCE AKTIF ({activeLegs.length})</td>
+        <td colSpan={4} style={{ textAlign: "right", fontWeight: 800 }}>TOTAL REMITTANCE AKTIF ({activeLegs.length})</td>
         <td className="right" style={{ fontWeight: 800, fontVariantNumeric: "tabular-nums" }}>{money(totalLegSar, "SAR")}</td>
         <td className="right" style={{ fontWeight: 800, fontVariantNumeric: "tabular-nums" }}>{money(totalLegBaseIdr)}</td>
         <td className="right" style={{ fontWeight: 800, color: "#b45309", fontVariantNumeric: "tabular-nums" }}>{money(totalLegAdminIdr)}</td>
@@ -8823,6 +9437,9 @@ function DocumentsModule({data,onToast}:{data:Data;onToast:(s:string)=>void}) {
   const [presetBookingId,setPresetBookingId]=useState("");
   const [preview,setPreview]=useState<BookingDocument|null>(null);
   const [loadingPreviewId,setLoadingPreviewId]=useState<number|null>(null);
+  const [showModernInvModal,setShowModernInvModal]=useState(false);
+  const [esignSeed,setEsignSeed]=useState<InvoiceEsignDraftSeed|null>(null);
+  const docSel = useTableSelection<number>();
   const pageSize=15;
   const load=useCallback(async()=>{
     setLoading(true);setError("");
@@ -8906,6 +9523,7 @@ function DocumentsModule({data,onToast}:{data:Data;onToast:(s:string)=>void}) {
         <p>Template resmi presisi cetak A4: Commercial Invoice, Confirmation Letter (CL), Kwitansi Kas, dan Voucher Reservasi (tanpa harga).</p>
       </div>
       <div className="action-row" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+        <button type="button" className="btn btn-outline" onClick={()=>setShowModernInvModal(true)} style={{ display: "inline-flex", alignItems: "center", gap: "6px", borderColor: "#F97316", color: "#C2410C", background: "#FFF7ED" }} title="Buka template Commercial Invoice / Official Receipt A4 Modern PT. TAMIMA JAYA WISATA"><Sparkles size={15}/> Template Modern A4</button>
         <button type="button" className="btn btn-outline" onClick={()=>compose("VOUCHER")} style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}><Printer size={15}/> Buat Voucher</button>
         <button type="button" className="btn btn-outline" onClick={()=>compose("RECEIPT")} style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}><ReceiptText size={15}/> Buat Kwitansi</button>
         <button type="button" className="btn btn-outline" onClick={()=>compose("CL")} style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}><FileBarChart2 size={15}/> Buat CL</button>
@@ -8916,11 +9534,32 @@ function DocumentsModule({data,onToast}:{data:Data;onToast:(s:string)=>void}) {
     <div className="doc-summary"><div><span>Documents stored</span><strong>{total.toLocaleString("en-US")}</strong></div><div><span>Bookings</span><strong>{data.bookings.length}</strong></div><div className="doc-storage-note"><Download size={17}/><span>Template cetak presisi default A4 (210×297mm) dengan digital signature &amp; stempel resmi.</span></div></div>
     <section className="panel table-panel doc-list-panel"><div className="panel-heading"><div><h2>Booking document register</h2><p>Document number includes type, year, booking reference, and sequence.</p></div><div className="doc-filters"><select aria-label="Filter document type" value={type} onChange={e=>{setType(e.target.value);setPage(1);}}><option value="ALL">Semua Tipe Dokumen</option><option value="INVOICE">Invoice (Tagihan)</option><option value="CL">Confirmation Letter (CL)</option><option value="RECEIPT">Kwitansi Kas (Receipt)</option><option value="VOUCHER">Voucher Reservasi</option><option value="LETTER">Letter</option><option value="OTHER">Other</option></select><SearchBox value={query} onChange={v=>{setQuery(v);setPage(1);}}/><TableExportButton size="xs" disabled={!documents.length} getData={() => ({ filename: `tamima-documents-${today()}`, sheetName: "Documents", title: "Daftar Dokumen Booking", subtitle: `${documents.length} dokumen ditampilkan`, headers: ["No. Dokumen", "Tipe", "Judul", "Booking Ref", "Layanan", "Client / Agent", "Tanggal Terbit", "Mata Uang", "Nominal Total", "Nama File"], rows: documents.map(doc => { const b = booking(doc.bookingId); const p = party(doc.partyId); return [doc.documentNumber, typeLabel(doc.documentType), doc.title, b?.reference || "-", b?.service || "-", p?.name || "-", doc.issueDate, doc.invoiceCurrency || "-", doc.invoiceTotal ?? "-", doc.fileName || "-"]; }) })} /></div></div>
       {error&&<div className="form-error doc-error">{error}</div>}
-      {loading?<div className="loading-state doc-loading"><div className="skeleton sk-block"/></div>:documents.length?<div className="table-wrap"><table><thead><tr><th>Document number / type</th><th>Booking / product</th><th>Client / Agent</th><th>Date</th><th>File / total</th><th>Action</th></tr></thead><tbody>{documents.map(doc=>{const b=booking(doc.bookingId);const p=party(doc.partyId);let invoice:InvoiceSnapshot|null=null;if(doc.invoiceTotal==null&&doc.invoiceData&&doc.documentType==="INVOICE"){try{invoice=JSON.parse(doc.invoiceData);}catch{invoice=null;}}const canPreview=doc.documentType==="INVOICE"||doc.documentType==="CL"||doc.documentType==="RECEIPT"||(doc.documentType==="VOUCHER"&&Boolean(doc.hasInvoiceData||doc.invoiceData))||Boolean(doc.hasInvoiceData);return <tr key={doc.id}><td><div className="doc-number-cell"><strong className="mono">{doc.documentNumber}</strong><span><Badge tone={tone(doc.documentType)}>{typeLabel(doc.documentType)}</Badge></span><small>{doc.title}</small></div></td><td><strong className="mono">{b?.reference||"—"}</strong><small className="block-muted">{b?`${b.service} · ${b.description}`:"Booking unavailable"}</small></td><td>{p?.name||"—"}<small className="block-muted">{p?.code||""}</small></td><td className="muted">{dateText(doc.issueDate)}</td><td>{doc.documentType==="VOUCHER"&&!doc.fileName?<span className="muted">Voucher · Tanpa Harga</span>:doc.invoiceTotal!=null?<strong>{money(doc.invoiceTotal,doc.invoiceCurrency||"IDR")}</strong>:invoice?<strong>{money(invoice.total,invoice.currency)}</strong>:doc.fileName?<><span className="file-name-cell"><Paperclip size={13}/>{doc.fileName}</span><small className="block-muted">{formatBytes(doc.fileSize||0)}</small></>:"—"}</td><td><div className="inline-actions">{canPreview?<><button type="button" disabled={loadingPreviewId===doc.id} onClick={()=>{void openPreview(doc);}} title="Pratinjau & Cetak A4"><FileText size={13}/> {loadingPreviewId===doc.id?"Loading…":"View / PDF"}</button>{doc.documentType==="INVOICE"&&<a className="doc-download" href={`/api/documents/${doc.id}/export?format=xls`}><Download size={13}/> XLS</a>}</>:doc.fileName?<a className="doc-download" href={`/api/documents/${doc.id}/file`}><Download size={13}/> Download</a>:<span className="muted">No file</span>}</div></td></tr>;})}</tbody></table></div>:<Empty title="No booking documents yet" detail="Create an invoice, Confirmation Letter (CL), Kwitansi, Voucher Reservasi, or upload a booking file."/>}
+      <BatchActionBar
+        count={docSel.count}
+        totalFiltered={documents.length}
+        label="dokumen"
+        onSelectAll={() => docSel.toggleAll(documents.map((d) => d.id))}
+        onClear={docSel.clear}
+        onExportCsv={() => {
+          const picked = documents.filter((d) => docSel.selectedSet.has(d.id));
+          downloadBatchCsv(
+            `tamima-documents-selected-${today()}`,
+            ["No. Dokumen", "Tipe", "Judul", "Booking Ref", "Layanan", "Client / Agent", "Tanggal Terbit", "Mata Uang", "Nominal Total", "Nama File"],
+            picked.map((doc) => {
+              const b = booking(doc.bookingId);
+              const p = party(doc.partyId);
+              return [doc.documentNumber, typeLabel(doc.documentType), doc.title, b?.reference || "-", b?.service || "-", p?.name || "-", doc.issueDate, doc.invoiceCurrency || "-", doc.invoiceTotal ?? "-", doc.fileName || "-"];
+            })
+          );
+        }}
+      />
+      {loading?<div className="loading-state doc-loading"><div className="skeleton sk-block"/></div>:documents.length?<div className="table-wrap"><table><thead><tr><th style={{ width: "32px", textAlign: "center" }}><input type="checkbox" aria-label="Pilih semua dokumen" checked={docSel.areAllSelected(documents.map((d) => d.id))} onChange={() => docSel.toggleAll(documents.map((d) => d.id))} className="h-3.5 w-3.5 accent-[#FF5A00] cursor-pointer" /></th><th>Document number / type</th><th>Booking / product</th><th>Client / Agent</th><th>Date</th><th>File / total</th><th style={{ width: "106px", textAlign: "center" }}>Aksi</th></tr></thead><tbody>{documents.map(doc=>{const b=booking(doc.bookingId);const p=party(doc.partyId);let invoice:InvoiceSnapshot|null=null;if(doc.invoiceData&&doc.documentType==="INVOICE"){try{invoice=JSON.parse(doc.invoiceData);}catch{invoice=null;}}const canPreview=doc.documentType==="INVOICE"||doc.documentType==="CL"||doc.documentType==="RECEIPT"||(doc.documentType==="VOUCHER"&&Boolean(doc.hasInvoiceData||doc.invoiceData))||Boolean(doc.hasInvoiceData);const openEsign=()=>{const totalAmt=doc.invoiceTotal!=null?Number(doc.invoiceTotal):invoice?Number(invoice.total||0):Number(b?.sell||0);const invCur=doc.invoiceCurrency||invoice?.currency||b?.clientCurrency||b?.currency||"IDR";const lineItems=invoice&&Array.isArray(invoice.lineItems)?invoice.lineItems.slice(0,12).map(li=>{const c=computeLine(li);return {description:c.description||"-",quantity:c.quantity,unit:c.unit||"pax",price:c.price,discount:c.discount,total:c.lineTotal};}):b?[{description:b.description||b.service,quantity:1,unit:"paket",price:Number(b.sell||0),total:Number(b.sell||0)}]:[];setEsignSeed({documentId:doc.id,documentNumber:doc.documentNumber,bookingId:b?.id??doc.bookingId??null,bookingRef:b?.reference||"",clientName:p?.name||invoice?.customerCompany||invoice?.customerName||"-",serviceName:b?.service||doc.title||"Layanan",currency:invCur,grandTotal:totalAmt,issueDate:doc.issueDate||today(),dueDate:invoice?.dueDate||undefined,notes:invoice?.notes||doc.description||"",lineItems,defaultDirectorName:data.settings.companyProfile.signerName||"JITO",defaultDirectorTitle:"Direktur Utama"});};return <tr key={doc.id} className={docSel.isSelected(doc.id)?"bg-orange-50/50":undefined}><td style={{ width: "32px", textAlign: "center" }}><input type="checkbox" aria-label={`Pilih dokumen ${doc.documentNumber}`} checked={docSel.isSelected(doc.id)} onChange={() => docSel.toggle(doc.id)} className="h-3.5 w-3.5 accent-[#002B8F] cursor-pointer" /></td><td><div className="doc-number-cell"><strong className="mono">{doc.documentNumber}</strong><span><Badge tone={tone(doc.documentType)}>{typeLabel(doc.documentType)}</Badge></span><small>{doc.title}</small></div></td><td><strong className="mono">{b?.reference||"—"}</strong><small className="block-muted">{b?`${b.service} · ${b.description}`:"Booking unavailable"}</small></td><td>{p?.name||"—"}<small className="block-muted">{p?.code||""}</small></td><td className="muted">{dateText(doc.issueDate)}</td><td>{doc.documentType==="VOUCHER"&&!doc.fileName?<span className="muted">Voucher · Tanpa Harga</span>:doc.invoiceTotal!=null?<strong>{money(doc.invoiceTotal,doc.invoiceCurrency||"IDR")}</strong>:invoice?<strong>{money(invoice.total,invoice.currency)}</strong>:doc.fileName?<><span className="file-name-cell"><Paperclip size={13}/>{doc.fileName}</span><small className="block-muted">{formatBytes(doc.fileSize||0)}</small></>:"—"}</td><td style={{ width: "106px", textAlign: "center" }}><div className="inline-flex items-center justify-center gap-1">{canPreview?<><button type="button" disabled={loadingPreviewId===doc.id} onClick={()=>{void openPreview(doc);}} title="Pratinjau & Cetak A4" aria-label={`Pratinjau ${doc.documentNumber}`} className={ROW_ICON_BTN}><Eye size={13}/></button>{doc.documentType==="INVOICE"&&<button type="button" onClick={openEsign} title="E-Sign Approval Direksi" aria-label={`E-Sign Direksi ${doc.documentNumber}`} className={ROW_ICON_BTN_WARNING}><PenTool size={13}/></button>}{doc.documentType==="INVOICE"&&<a className={ROW_ICON_BTN_SUCCESS} href={`/api/documents/${doc.id}/export?format=xls`} title="Export Excel (XLS)" aria-label={`Export XLS ${doc.documentNumber}`}><FileSpreadsheet size={13}/></a>}</>:doc.fileName?<a className={ROW_ICON_BTN_ACCENT} href={`/api/documents/${doc.id}/file`} title="Unduh File" aria-label={`Unduh ${doc.fileName}`}><Download size={13}/></a>:<span className="muted">—</span>}</div></td></tr>;})}</tbody></table></div>:<Empty title="No booking documents yet" detail="Create an invoice, Confirmation Letter (CL), Kwitansi, Voucher Reservasi, or upload a booking file."/>}
       <div className="table-footer"><span>Showing {total?((page-1)*pageSize+1):0}–{Math.min(page*pageSize,total)} of {total} documents</span><div className="pagination"><button disabled={page<=1||loading} onClick={()=>setPage(x=>x-1)} aria-label="Previous page"><ChevronLeft size={16}/></button><span>{page} / {pageCount}</span><button disabled={page>=pageCount||loading} onClick={()=>setPage(x=>x+1)} aria-label="Next page"><ChevronRight size={16}/></button></div></div>
     </section>
     {composeType&&<Modal wide title={composeType==="INVOICE"?"Create booking invoice":composeType==="CL"?"Create Confirmation Letter (CL)":composeType==="RECEIPT"?"Create Cash Receipt (Kwitansi)":composeType==="VOUCHER"?"Buat Voucher Reservasi (Tanpa Harga)":"Upload booking document"} subtitle="Setiap dokumen terhubung nomor unik dan terkelompok sesuai data booking." onClose={()=>setComposeType(null)}><DocumentForm key={`${composeType}-${presetBookingId}`} data={data} initialKind={composeType} initialBookingId={presetBookingId} onSaved={onSaved}/></Modal>}
     {preview&&<InvoicePreview doc={preview} data={data} onClose={()=>setPreview(null)}/>}
+    {showModernInvModal&&<Suspense fallback={<LazyModuleFallback />}><ModernInvoiceBuilderModal onClose={()=>setShowModernInvModal(false)} onToast={onToast}/></Suspense>}
+    {esignSeed&&<Suspense fallback={null}><InvoiceEsignModal seed={esignSeed} onClose={()=>setEsignSeed(null)} onToast={onToast}/></Suspense>}
   </>;
 }
 function formatBytes(bytes:number){if(!bytes)return "";return bytes<1024*1024?`${Math.max(1,Math.round(bytes/1024))} KB`:`${(bytes/1024/1024).toFixed(1)} MB`;}
@@ -8934,6 +9573,8 @@ function DocumentForm({data,initialKind,initialBookingId,onSaved}:{data:Data;ini
   const [saving,setSaving]=useState(false);const [error,setError]=useState("");
   const blankLine=():InvoiceLine=>({description:"",quantity:"1",unit:"pax",checkIn:"",checkOut:"",day:"1",price:"0",discount:"0"});
   const [lineItems,setLineItems]=useState<InvoiceLine[]>([blankLine()]);
+  const [invoiceService, setInvoiceService] = useState<string>("LA B2B");
+  const [invoicePackageInfo, setInvoicePackageInfo] = useState<InvoicePackageInfoMeta>({});
   const company=data.settings.companyProfile;
   const [invoice,setInvoice]=useState(()=>({invoiceDate:today(),dueDate:plusDays(today(),14),fxPair:"SAR" as InvoiceCurrency,fxRate:"",deposit:"0",poNumber:"",refPo:"",hcnResvNumber:"",customerName:"",customerCompany:"",customerCity:"",customerPoNote:"",sellerName:company.companyName,sellerLegalName:company.legalName,sellerRegistrationNumber:company.registrationNumber,sellerTaxNumber:company.taxNumber,sellerAddress:company.address,sellerCity:company.city,sellerCountry:company.country,sellerPostalCode:company.postalCode,sellerEmail:company.email,sellerPhone:company.phone,sellerFax:company.fax||"",sellerWebsite:company.website,bankName:company.bankName,bankAccountName:company.bankAccountName,bankAccountNumber:company.bankAccountNumber,iban:company.iban,invoiceFooter:company.invoiceFooter,productDetail:company.productDetail||"",terms:company.termsText||"",importantNotice:company.importantNotice||"",preparedBy:"",approvedBy:company.signerName||"",receivedBy:"",notes:""}));
   const [clDraft, setClDraft] = useState({
@@ -8978,6 +9619,10 @@ function DocumentForm({data,initialKind,initialBookingId,onSaved}:{data:Data;ini
     const builtRc = buildReceiptFromBookingOrPayment({ booking: selectedBooking, payment: firstPay, payments: relatedPayments, party: client, company, feeLedger: data.feeLedger, receiptDate: issueDate });
 
     setPartyId(String(selectedBooking.clientId||""));
+    const extractedPkg = extractPackageInfoFromBooking(selectedBooking);
+    const pkgSummary = buildPackageInfoSummaryText(selectedBooking.service, extractedPkg);
+    setInvoiceService(selectedBooking.service || "LA B2B");
+    setInvoicePackageInfo(extractedPkg);
     const pair = normalizeInvoiceCurrency(sellCur(selectedBooking));
     setInvoice(v=>({
       ...v,
@@ -8995,8 +9640,8 @@ function DocumentForm({data,initialKind,initialBookingId,onSaved}:{data:Data;ini
       billToTaxNumber: builtInv.billToTaxNumber,
       poNumber: "",
       refPo: selectedBooking.reference,
-      hcnResvNumber: builtInv.hcnResvNumber || "",
-      productDetail: builtInv.productDetail || company.productDetail || "",
+      hcnResvNumber: builtInv.hcnResvNumber || extractedPkg.tourCode || extractedPkg.pnrCode || "",
+      productDetail: builtInv.productDetail || pkgSummary || company.productDetail || "",
       receivedBy: builtInv.receivedBy || client?.picName || client?.name || "",
     }));
     setLineItems(
@@ -9120,8 +9765,12 @@ function DocumentForm({data,initialKind,initialBookingId,onSaved}:{data:Data;ini
       const relatedPayments = selectedBooking ? data.payments.filter((p) => p.bookingId === selectedBooking.id) : [];
 
       if (documentType === "INVOICE") {
+        const pkgSummaryText = buildPackageInfoSummaryText(invoiceService, invoicePackageInfo);
         invoiceDataObj = {
           ...invoice,
+          service: invoiceService || selectedBooking?.service || "LA B2B",
+          packageInfo: invoicePackageInfo,
+          productDetail: invoice.productDetail.trim() || pkgSummaryText || company.productDetail || "",
           paymentTenor: bTenor || undefined,
           manualExchangeRate: invoice.fxPair === "IDR" ? 1 : (Number(invoice.fxRate) || bTenor?.manualExchangeRate),
           invoiceDate:issueDate,
@@ -9354,7 +10003,7 @@ function DocumentForm({data,initialKind,initialBookingId,onSaved}:{data:Data;ini
 
       {documentType!=="INVOICE"&&documentType!=="CL"&&documentType!=="RECEIPT"&&documentType!=="VOUCHER"&&<><div className="full"><Field label="Description / notes"><textarea rows={2} value={description} onChange={e=>setDescription(e.target.value)} placeholder="Optional document description"/></Field></div><div className="full"><Field label="Choose file from device (PDF, image, Word, Excel, text · max 8 MB)"><input required type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.xls,.xlsx,.txt,application/pdf,image/png,image/jpeg,image/webp" onChange={e=>setFile(e.target.files?.[0]||null)}/></Field>{file&&<small className="local-file-hint"><Check size={13}/> {file.name} · {formatBytes(file.size)} — ready to store with this booking.</small>}</div></>}
     </div>
-    {documentType==="INVOICE"&&<Suspense fallback={<LazyModuleFallback />}><InvoiceForm header={invoice} onHeaderChange={(patch)=>Object.entries(patch).forEach(([key,value])=>updateInvoice(key,String(value)))} rows={lineItems} onRowsChange={setLineItems} bookingLabel={selectedBooking?`${selectedBooking.reference} · ${selectedBooking.service}`:""}/></Suspense>}
+    {documentType==="INVOICE"&&<Suspense fallback={<LazyModuleFallback />}><InvoiceForm header={invoice} onHeaderChange={(patch)=>Object.entries(patch).forEach(([key,value])=>updateInvoice(key,String(value)))} rows={lineItems} onRowsChange={setLineItems} bookingLabel={selectedBooking?`${selectedBooking.reference} · ${selectedBooking.service}`:""} service={invoiceService} onServiceChange={setInvoiceService} packageInfo={invoicePackageInfo} onPackageInfoChange={(patch)=>setInvoicePackageInfo((prev)=>({...prev,...patch}))}/></Suspense>}
     {error&&<div className="form-error">{error}</div>}
     <div className="form-submit"><span>{documentType==="INVOICE"||documentType==="CL"||documentType==="RECEIPT"||documentType==="VOUCHER"?"Template presisi cetak default kertas A4. Cetak PDF atau export langsung setelah disimpan.":"File is stored securely with the linked booking."}</span><button type="submit" data-enter-approve="true" className="btn btn-primary" disabled={saving}>{saving?"Saving...":documentType==="INVOICE"?"Save invoice":documentType==="CL"?"Save Confirmation Letter":documentType==="RECEIPT"?"Save Kwitansi":documentType==="VOUCHER"?"Save Voucher Reservasi":"Upload & save"}<ArrowRight size={16}/></button></div>
   </form>;
@@ -11421,6 +12070,8 @@ function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher
   const [paymentStatus, setPaymentStatus] = useState("ALL");
   const [clientFilter, setClientFilter] = useState("ALL");
   const [hideFilterBar, setHideFilterBar] = useState(false);
+  const [hotelAgreementBooking, setHotelAgreementBooking] = useState<Booking | null>(null);
+  const svcSel = useTableSelection<number>();
 
   const clientsInService = useMemo(() => {
     const ids = Array.from(new Set(bookings.map((b) => b.clientId).filter(Boolean)));
@@ -11588,18 +12239,45 @@ function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher
       </div>
       )}
 
+      <BatchActionBar
+        count={svcSel.count}
+        totalFiltered={filtered.length}
+        label="booking"
+        onSelectAll={() => svcSel.toggleAll(filtered.map((b) => b.id))}
+        onClear={svcSel.clear}
+        onExportCsv={() => {
+          const picked = filtered.filter((b) => svcSel.selectedSet.has(b.id));
+          downloadBatchCsv(
+            `tamima-service-bookings-selected-${today()}`,
+            ["Referensi", "HCN / RESV No.", "Layanan", "Tanggal", "Client / Agent", "Vendor", "Sell", "Mata Uang Jual", "HPP", "Mata Uang HPP", "Status", "Deskripsi"],
+            picked.map((b) => {
+              const sDetails = parseServiceDetails(b);
+              return [b.reference, extractBookingHcnResv(b, sDetails) || "-", b.service, b.invoiceDate, partyName(b.clientId), partyName(b.vendorId), b.sell, sellCur(b), b.hpp, costCur(b), b.status, b.description];
+            })
+          );
+        }}
+      />
       {filtered.length ? (
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
+                <th style={{ width: "32px", textAlign: "center" }}>
+                  <input
+                    type="checkbox"
+                    aria-label="Pilih semua booking layanan"
+                    checked={svcSel.areAllSelected(filtered.map((b) => b.id))}
+                    onChange={() => svcSel.toggleAll(filtered.map((b) => b.id))}
+                    className="h-3.5 w-3.5 accent-[#FF5A00] cursor-pointer"
+                  />
+                </th>
                 <th>Reference</th>
                 <th>HCN / RESV No.</th>
                 <th>Client / Vendor</th>
                 <th className="right">Sell</th>
                 <th className="right">HPP</th>
                 <th>Client balance</th>
-                <th>Actions</th>
+                <th style={{ width: "160px", textAlign: "center" }}>Aksi</th>
               </tr>
             </thead>
             <tbody>
@@ -11611,7 +12289,16 @@ function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher
                   ? data.bookings.find((x) => x.id === laLink.parentBookingId)
                   : undefined;
                 return (
-                <tr key={b.id}>
+                <tr key={b.id} className={svcSel.isSelected(b.id) ? "bg-orange-50/50" : undefined}>
+                  <td style={{ width: "32px", textAlign: "center" }}>
+                    <input
+                      type="checkbox"
+                      aria-label={`Pilih booking ${b.reference}`}
+                      checked={svcSel.isSelected(b.id)}
+                      onChange={() => svcSel.toggle(b.id)}
+                      className="h-3.5 w-3.5 accent-[#002B8F] cursor-pointer"
+                    />
+                  </td>
                   <td>
                     <button className="table-link" onClick={() => onSelect(b, filtered)}>{b.reference}</button>
                     <small className="block-muted">{b.description}</small>
@@ -11664,20 +12351,103 @@ function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher
                       </Badge>
                     )}
                     <small className="block-muted">Vendor {formatPaymentPct(outProg.percentage)}</small>
+                    {b.service.toLowerCase().includes("hotel") && (() => {
+                      const ag = extractHotelAgreementFromDetails(b.serviceDetails);
+                      const agStatus = ag?.status || "Unconfirmed";
+                      return (
+                        <div style={{ marginTop: "4px", display: "flex", alignItems: "center", gap: "4px", flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            onClick={() => setHotelAgreementBooking(b)}
+                            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold transition hover:opacity-85 cursor-pointer ${getHotelAgreementBadgeClasses(agStatus)}`}
+                            title={
+                              ag?.agreementNo
+                                ? `Agreement: ${ag.agreementNo}${ag.syarikahName ? ` · ${ag.syarikahName}` : ""}`
+                                : "Klik untuk input status & dokumen Agreement Hotel"
+                            }
+                          >
+                            {agStatus}
+                          </button>
+                          {(ag?.agreementNo || ag?.syarikahName) && (
+                            <span
+                              className="max-w-[125px] truncate text-[10px] font-mono text-slate-500"
+                              title={[ag.agreementNo, ag.syarikahName].filter(Boolean).join(" · ")}
+                            >
+                              {ag.agreementNo || ag.syarikahName}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </td>
-                  <td>
-                    <div className="inline-actions">
+                  <td style={{ textAlign: "center" }}>
+                    <div className="inline-flex items-center justify-center gap-1">
+                      {b.service.toLowerCase().includes("hotel") && (
+                        <button
+                          type="button"
+                          onClick={() => setHotelAgreementBooking(b)}
+                          title="Status Approval Agreement Hotel"
+                          aria-label={`Status approval agreement hotel ${b.reference}`}
+                          className={ROW_ICON_BTN_WARNING}
+                        >
+                          <ShieldCheck size={13} />
+                        </button>
+                      )}
                       {onOpenDocs && (
-                        <button onClick={() => onOpenDocs(b)} title="Open booking documents & workflow links" style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-                          <FileText size={12} /> Docs
+                        <button
+                          type="button"
+                          onClick={() => onOpenDocs(b)}
+                          title="Dokumen & Link Workflow"
+                          aria-label={`Dokumen ${b.reference}`}
+                          className={ROW_ICON_BTN}
+                        >
+                          <FileText size={13} />
                         </button>
                       )}
                       {onOpenMobilePass && isRouteRelevantForBooking(b) && (
-                        <button onClick={() => onOpenMobilePass(b)} title="View Boarding Pass Mobile" style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}><Smartphone size={12} /> Mobile Pass</button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenMobilePass(b)}
+                          title="Boarding Pass Mobile"
+                          aria-label={`Boarding pass ${b.reference}`}
+                          className={ROW_ICON_BTN_WARNING}
+                        >
+                          <Smartphone size={13} />
+                        </button>
                       )}
-                      {onOpenVoucher && <button onClick={() => onOpenVoucher(b)} title="Cetak Voucher Reservasi tanpa informasi harga">Voucher</button>}
-                      {canRecordPayment && <button onClick={() => openPayment("in", b)}>Pay In</button>}
-                      {canRecordPayment && <button onClick={() => openPayment("out", b)}>Pay Out</button>}
+                      {onOpenVoucher && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenVoucher(b)}
+                          title="Cetak Voucher Reservasi"
+                          aria-label={`Voucher ${b.reference}`}
+                          className={ROW_ICON_BTN_ACCENT}
+                        >
+                          <Printer size={13} />
+                        </button>
+                      )}
+                      {canRecordPayment && (
+                        <button
+                          type="button"
+                          onClick={() => openPayment("in", b)}
+                          title="Catat Pay In (Penerimaan Client)"
+                          aria-label={`Pay In ${b.reference}`}
+                          className={ROW_ICON_BTN_SUCCESS}
+                        >
+                          <ArrowDownLeft size={13} />
+                        </button>
+                      )}
+                      {canRecordPayment && (
+                        <button
+                          type="button"
+                          onClick={() => openPayment("out", b)}
+                          title="Catat Pay Out (Pembayaran Vendor)"
+                          aria-label={`Pay Out ${b.reference}`}
+                          className={ROW_ICON_BTN_WARNING}
+                        >
+                          <ArrowUpRight size={13} />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -11723,6 +12493,19 @@ function ServicePage({bookings,data,partyName,onSelect,openPayment,onOpenVoucher
             }
           />
         </div>
+      )}
+      {hotelAgreementBooking && (
+        <Suspense fallback={null}>
+          <HotelAgreementModal
+            booking={hotelAgreementBooking}
+            onClose={() => setHotelAgreementBooking(null)}
+            onSaved={async () => {
+              setHotelAgreementBooking(null);
+              await onRefresh?.();
+            }}
+            onToast={(msg) => onToast?.(msg)}
+          />
+        </Suspense>
       )}
     </section>
   );

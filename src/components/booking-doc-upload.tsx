@@ -646,35 +646,37 @@ export function BookingDocUpload({
                     type="button"
                     disabled={busy}
                     onClick={() => handleToggleVerified(docItem)}
-                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-bold transition disabled:opacity-50 ${
+                    className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition disabled:opacity-50 cursor-pointer ${
                       isVerified
                         ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
                         : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
                     }`}
                     title={isVerified ? "Batalkan status terverifikasi" : "Tandai dokumen sudah diperiksa"}
+                    aria-label={isVerified ? `Batalkan verifikasi ${docItem.fileName}` : `Verifikasi ${docItem.fileName}`}
                   >
-                    {isVerified ? <ShieldCheck size={12} /> : <Check size={12} />}
-                    <span>{isVerified ? "Verified" : "Verifikasi"}</span>
+                    {isVerified ? <ShieldCheck size={13} /> : <Check size={13} />}
                   </button>
 
                   <a
                     href={docItem.downloadUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-bold text-[#002B8F] hover:bg-slate-100"
+                    title={`Buka ${docItem.fileName}`}
+                    aria-label={`Buka ${docItem.fileName}`}
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300 bg-white text-[#002B8F] transition hover:bg-blue-50"
                   >
-                    <ExternalLink size={12} />
-                    <span>Buka</span>
+                    <ExternalLink size={13} />
                   </a>
 
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() => handleDelete(docItem)}
-                    className="inline-flex items-center rounded-md border border-red-200 bg-white p-1 text-red-600 hover:bg-red-50 disabled:opacity-50"
+                    title={`Hapus ${docItem.fileName}`}
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-red-200 bg-white text-red-600 transition hover:bg-red-50 disabled:opacity-50 cursor-pointer"
                     aria-label={`Hapus ${docItem.fileName}`}
                   >
-                    {busy ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+                    {busy ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
                   </button>
                 </div>
               </div>

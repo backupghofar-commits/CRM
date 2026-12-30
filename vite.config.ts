@@ -184,6 +184,10 @@ export default defineConfig(() => {
         'html2canvas-pro',
         'jspdf',
         'exceljs',
+        'jszip',
+        'pdfjs-dist',
+        'tesseract.js',
+        'pdf-lib',
       ],
     },
     build: {

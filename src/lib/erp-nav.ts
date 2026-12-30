@@ -27,6 +27,7 @@ import {
   ShieldCheck,
   Building2,
   Compass,
+  RotateCcw,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -93,6 +94,14 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
         icon: LayoutDashboard,
         pages: ["dashboard"],
         keywords: ["home", "kpi", "analytics", "classic", "summary", "ringkasan"],
+      },
+      {
+        id: "calendar",
+        path: "/calendar",
+        label: "Live Calendar & Today",
+        icon: CalendarDays,
+        pages: ["calendar"],
+        keywords: ["kalender", "active today", "booking hari ini", "jadwal", "jam dunia", "world clock", "timezone"],
       },
       {
         id: "analytics",
@@ -337,7 +346,42 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
         label: "Visa Processing",
         icon: Stamp,
         pages: ["visa"],
-        keywords: ["umrah visa", "paket info", "paspor", "tasreh"],
+        keywords: ["umrah visa", "paspor", "tasreh", "visa booking"],
+      },
+      {
+        id: "visa-paket-info",
+        path: "/visa/paket-info",
+        label: "Paket Info & Itinerary",
+        icon: FileText,
+        pages: ["visa-paket-info", "visa-form-paket", "visa-form-itinerary"],
+        keywords: [
+          "paket info",
+          "itinerary",
+          "visa umroh",
+          "agenda jamaah",
+          "standalone",
+          "dokumen visa",
+          "form paket info",
+          "form itinerary",
+        ],
+        subItems: [
+          {
+            id: "visa-form-paket",
+            path: "/visa/paket-info/form-paket",
+            label: "Form Paket Info",
+            icon: FileText,
+            pages: ["visa-form-paket"],
+            keywords: ["form paket info", "syarat visa", "standalone"],
+          },
+          {
+            id: "visa-form-itinerary",
+            path: "/visa/paket-info/form-itinerary",
+            label: "Form Itinerary",
+            icon: CalendarDays,
+            pages: ["visa-form-itinerary"],
+            keywords: ["form itinerary", "jadwal agenda", "jamaah"],
+          },
+        ],
       },
       {
         id: "la-b2b",
@@ -420,6 +464,14 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
         icon: Wallet,
         pages: ["cash-desk"],
         keywords: ["cashbook", "bankbook", "daybook", "receivables", "ar recovery", "payables", "remittance clearing", "aging"],
+      },
+      {
+        id: "refund-saldo",
+        path: "/refund-saldo",
+        label: "Refund & Saldo",
+        icon: RotateCcw,
+        pages: ["refund-saldo"],
+        keywords: ["refund", "saldo", "deposit", "customer advance", "2200", "1110", "1120", "2110", "ledger", "rfnd", "pengembalian dana"],
       },
       {
         id: "payment",
@@ -548,6 +600,13 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
           "subscription",
           "entitlements",
           "audit log",
+          "live clock",
+          "jam dunia",
+          "world clock",
+          "multi negara",
+          "timezone",
+          "live calendar",
+          "kalender",
         ],
       },
     ],
@@ -655,7 +714,7 @@ export function canRoleAccessNavItem(
   const perms = resolvePermissionsForRole(r, matrix);
 
   if (groupId === "management") {
-    if (itemId === "dashboard") return perms.dashboard;
+    if (itemId === "dashboard" || itemId === "calendar") return perms.dashboard || perms.operationsRead;
     if (itemId === "analytics") return perms.financeRead;
     if (itemId === "reports") return perms.financeRead;
     if (itemId === "storage") return perms.operationsRead;

@@ -12,7 +12,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const LARGE_BODY_PATH_RE =
-  /^\/api\/(?:hhr\/import|hhr\/scan|storage\/scan|bookings\/master-import|bookings\/master-import\/preview|documents|payments|settings|settings\/new-company|exports\/)/i;
+  /^\/api\/(?:hhr\/import|hhr\/scan|storage\/scan|bookings\/master-import|bookings\/master-import\/preview|bookings\/\d+\/hotel-agreement\/scan|documents|payments|settings|settings\/new-company|exports\/)/i;
 
 const HEAVY_RATE_LIMIT_PATH_RE =
   /^\/api\/(?:hhr\/import|storage\/scan|bookings\/master-import|settings\/new-company|settings\/backup)/i;
@@ -161,6 +161,27 @@ async function createServer() {
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'private, no-store');
     next();
+  });
+
+  // Public token-verified endpoints for Director Draft Invoice E-Sign (/approve-invoice?token=...)
+  const esignPublicLimiter = createInMemoryRateLimiter({ windowMs: 60_000, maxRequests: 60, bucketName: 'esign-public' });
+  const hotelEsignPublicRouterPromise = import('./src/server/hotel-esign-routes.ts').then((m) => m.hotelEsignPublicRouter);
+  hotelEsignPublicRouterPromise.catch((err) => {
+    logSecurityEvent({
+      level: 'error',
+      event: 'hotel_esign_public_router_load_failed',
+      detail: { err: sanitizeErrorMessage(err) },
+    });
+  });
+  app.use('/api/invoice-esign/public', esignPublicLimiter);
+  app.use('/api', async (req, res, next) => {
+    if (!req.path.startsWith('/invoice-esign/public/')) return next();
+    try {
+      const router = await hotelEsignPublicRouterPromise;
+      return router(req, res, next);
+    } catch (err) {
+      return next(err);
+    }
   });
 
   // Load API router concurrently so port 3000 binds immediately without waiting on heavy imports

@@ -68,42 +68,93 @@ function fmtDate(d: Date | string | null | undefined): string {
   return String(d);
 }
 
+const REQUIRED_UMRAH_TABLES = [
+  'umrah_shirkas',
+  'umrah_groups',
+  'umrah_passengers',
+  'umrah_hotels',
+  'umrah_hotel_stays',
+  'umrah_rooms',
+  'umrah_room_assignments',
+  'umrah_flights',
+  'umrah_buses',
+  'umrah_bus_assignments',
+  'umrah_operational_costs',
+] as const;
+
+async function checkMissingUmrahTables(): Promise<string[]> {
+  const result = await db.execute(sql`
+    SELECT table_name
+    FROM information_schema.tables
+    WHERE table_schema = 'public'
+      AND table_name LIKE 'umrah_%'
+  `);
+  const existing = new Set<string>(
+    ((result as any)?.rows || []).map((r: any) => String(r.table_name || ''))
+  );
+  return REQUIRED_UMRAH_TABLES.filter((t) => !existing.has(t));
+}
+
 /**
- * Idempotently creates Umrah Operations tables from migration 0002 if absent
- * and seeds umrah_hotels from existing app_settings.hotel_master / DEFAULT_HOTEL_MASTER.
+ * Idempotently ensures Umrah Operations tables exist (skipping DDL when already
+ * provisioned) and seeds umrah_hotels from existing app_settings.hotel_master
+ * or DEFAULT_HOTEL_MASTER if empty.
  */
 export async function ensureUmrahSchema(): Promise<void> {
   if (!umrahInitPromise) {
     umrahInitPromise = (async () => {
-      const migrationPath = resolve(process.cwd(), 'migrations/0002_umrah_operations.sql');
-      const ddl = readFileSync(migrationPath, 'utf8');
-      await db.execute(sql.raw(ddl));
+      const missing = await checkMissingUmrahTables();
+      if (missing.length > 0) {
+        const migrationCandidates = [
+          resolve(process.cwd(), 'migrations/0002_umrah_operations.sql'),
+          resolve(process.cwd(), '../migrations/0002_umrah_operations.sql'),
+        ];
+        let ddl = '';
+        for (const candidate of migrationCandidates) {
+          try {
+            ddl = readFileSync(candidate, 'utf8');
+            if (ddl.trim()) break;
+          } catch {
+            // Try next candidate path
+          }
+        }
+        if (!ddl.trim()) {
+          throw new Error(
+            `Umrah Operations schema is incomplete (missing: ${missing.join(', ')}) and migration 0002_umrah_operations.sql was not found.`
+          );
+        }
+        await db.execute(sql.raw(ddl));
+      }
 
       // Seed hotels once from existing master catalog if empty (non-destructive)
-      const existingHotels = await db.select({ id: umrahHotels.id }).from(umrahHotels).limit(1);
-      if (existingHotels.length === 0) {
-        let masterList = DEFAULT_HOTEL_MASTER;
-        try {
-          const settings = await getSettings();
-          if (Array.isArray(settings.hotelMaster) && settings.hotelMaster.length > 0) {
-            masterList = settings.hotelMaster;
+      try {
+        const existingHotels = await db.select({ id: umrahHotels.id }).from(umrahHotels).limit(1);
+        if (existingHotels.length === 0) {
+          let masterList = DEFAULT_HOTEL_MASTER;
+          try {
+            const settings = await getSettings();
+            if (Array.isArray(settings.hotelMaster) && settings.hotelMaster.length > 0) {
+              masterList = settings.hotelMaster;
+            }
+          } catch {
+            masterList = DEFAULT_HOTEL_MASTER;
           }
-        } catch {
-          masterList = DEFAULT_HOTEL_MASTER;
+          for (const h of masterList.slice(0, 200)) {
+            await db
+              .insert(umrahHotels)
+              .values({
+                name: String(h.name).slice(0, 180),
+                city: String(h.city || 'Makkah').slice(0, 60),
+                stars: typeof h.stars === 'number' ? h.stars : null,
+                distance: h.distance ? String(h.distance).slice(0, 100) : null,
+                area: h.area ? String(h.area).slice(0, 100) : null,
+                status: 'ACTIVE',
+              })
+              .onConflictDoNothing();
+          }
         }
-        for (const h of masterList.slice(0, 200)) {
-          await db
-            .insert(umrahHotels)
-            .values({
-              name: String(h.name).slice(0, 180),
-              city: String(h.city || 'Makkah').slice(0, 60),
-              stars: typeof h.stars === 'number' ? h.stars : null,
-              distance: h.distance ? String(h.distance).slice(0, 100) : null,
-              area: h.area ? String(h.area).slice(0, 100) : null,
-              status: 'ACTIVE',
-            })
-            .onConflictDoNothing();
-        }
+      } catch (seedErr) {
+        console.warn('Umrah hotel catalog seed skipped:', seedErr);
       }
     })().catch((err) => {
       umrahInitPromise = null;

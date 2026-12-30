@@ -64,6 +64,7 @@ import {
   ChevronUp,
   Link2,
   HardDrive,
+  PenTool,
 } from "lucide-react";
 import {
   SERVICE_KEYS,
@@ -174,6 +175,23 @@ export {
 const StatementPreviewModal = lazy(() =>
   import("@/components/statement-template").then((m) => ({
     default: m.StatementPreviewModal,
+  }))
+);
+
+import {
+  extractHotelAgreementFromDetails,
+  getHotelAgreementBadgeClasses,
+} from "@/lib/hotel-agreement";
+import type { InvoiceEsignDraftSeed } from "@/components/invoice-esign-modal";
+
+const HotelAgreementModal = lazy(() =>
+  import("@/components/hotel-agreement-modal").then((m) => ({
+    default: m.HotelAgreementModal,
+  }))
+);
+const InvoiceEsignModal = lazy(() =>
+  import("@/components/invoice-esign-modal").then((m) => ({
+    default: m.InvoiceEsignModal,
   }))
 );
 
@@ -569,6 +587,8 @@ function BookingDetailFullscreenModal({
     [data.accounts, quickAdminMethod]
   );
   const [showClientFeeAuthModal, setShowClientFeeAuthModal] = useState(false);
+  const [hotelAgreementModalOpen, setHotelAgreementModalOpen] = useState(false);
+  const [esignDraftSeed, setEsignDraftSeed] = useState<InvoiceEsignDraftSeed | null>(null);
   const [clientFeeAuthCur, setClientFeeAuthCur] = useState<"IDR" | "SAR" | "USD">(() => {
     const c = String(selectedBooking.clientCurrency || selectedBooking.currency || "SAR").toUpperCase();
     return c === "IDR" || c === "USD" || c === "SAR" ? c : "SAR";
@@ -585,6 +605,11 @@ function BookingDetailFullscreenModal({
   const [clientFeeAuthError, setClientFeeAuthError] = useState("");
   const bookingCancelled = isBookingCancelled(selectedBooking);
   const editLogs = useMemo(() => extractBookingEditLogs(selectedBooking), [selectedBooking]);
+  const isHotelBooking = selectedBooking.service.toLowerCase().includes("hotel");
+  const selectedHotelAgreement = useMemo(
+    () => (isHotelBooking ? extractHotelAgreementFromDetails(selectedBooking.serviceDetails) : null),
+    [isHotelBooking, selectedBooking.serviceDetails]
+  );
 
   const handleSaveClientFeeAuthorization = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -805,7 +830,13 @@ function BookingDetailFullscreenModal({
 
   // Keyboard ergonomics inside the slide-over: ArrowLeft/ArrowRight step Prev/Next; Escape closes
   const hasNestedModalOpen =
-    statementModalOpen || showEditBookingModal || showBookingCorrection || Boolean(correctionPayment) || showClientFeeAuthModal;
+    statementModalOpen ||
+    showEditBookingModal ||
+    showBookingCorrection ||
+    Boolean(correctionPayment) ||
+    showClientFeeAuthModal ||
+    hotelAgreementModalOpen ||
+    Boolean(esignDraftSeed);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (hasNestedModalOpen) return;
@@ -3578,7 +3609,47 @@ function BookingDetailFullscreenModal({
                         <span>Pratinjau / Cetak Invoice</span>
                         <ArrowRight size={12} />
                       </button>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const matchedInv = pgDocs.find(
+                              (d) =>
+                                Number(d.bookingId) === Number(selectedBooking.id) &&
+                                d.documentType === "INVOICE"
+                            );
+                            const companyProfile = (data.settings as Record<string, unknown> | undefined)
+                              ?.companyProfile as { signerName?: string } | undefined;
+                            setEsignDraftSeed({
+                              documentId: matchedInv?.id ?? null,
+                              documentNumber: `DRAFT-INV-${selectedBooking.reference}`,
+                              bookingId: selectedBooking.id,
+                              bookingRef: selectedBooking.reference,
+                              clientName: partyName(selectedBooking.clientId),
+                              serviceName: selectedBooking.service,
+                              currency: sellCur(selectedBooking),
+                              grandTotal: Number(selectedBooking.sell || 0),
+                              issueDate: selectedBooking.invoiceDate || today(),
+                              notes: selectedBooking.description || "",
+                              lineItems: [
+                                {
+                                  description: selectedBooking.description || selectedBooking.service,
+                                  quantity: 1,
+                                  unit: "paket",
+                                  price: Number(selectedBooking.sell || 0),
+                                  total: Number(selectedBooking.sell || 0),
+                                },
+                              ],
+                              defaultDirectorName: companyProfile?.signerName || "JITO",
+                              defaultDirectorTitle: "Direktur Utama",
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-orange-300 bg-orange-50 px-2 py-0.5 text-[10.5px] font-bold text-orange-700 hover:bg-orange-100 cursor-pointer"
+                          title="Buat tautan E-Sign Direksi untuk approval draft invoice ini"
+                        >
+                          <PenTool size={10} />
+                          <span>E-Sign Direksi</span>
+                        </button>
                         {!bookingCancelled && selectedBooking.clientId && (
                           <button
                             type="button"
@@ -3604,6 +3675,37 @@ function BookingDetailFullscreenModal({
                       </div>
                     </div>
                   </div>
+
+                  {isHotelBooking && (
+                    <div className="rounded-xl border border-slate-200 p-3 hover:border-orange-300 transition bg-slate-50/50">
+                      <div className="font-bold text-slate-900 text-xs flex items-center justify-between gap-1.5 mb-1">
+                        <span className="inline-flex items-center gap-1.5">
+                          <ShieldCheck size={14} className="text-orange-600" />
+                          <span>Agreement Hotel</span>
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${getHotelAgreementBadgeClasses(
+                            selectedHotelAgreement?.status || "Unconfirmed"
+                          )}`}
+                        >
+                          {selectedHotelAgreement?.status || "Unconfirmed"}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mb-2.5 truncate">
+                        {selectedHotelAgreement?.agreementNo
+                          ? `No. ${selectedHotelAgreement.agreementNo}${selectedHotelAgreement.syarikahName ? ` · ${selectedHotelAgreement.syarikahName}` : ""}`
+                          : "Input manual nomor agreement & syarikah atau scan file dokumen hotel."}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setHotelAgreementModalOpen(true)}
+                        className="inline-flex items-center gap-1 text-xs font-bold text-orange-700 hover:underline cursor-pointer"
+                      >
+                        <span>Kelola Status Agreement</span>
+                        <ArrowRight size={12} />
+                      </button>
+                    </div>
+                  )}
 
                   <div className="rounded-xl border border-slate-200 p-3 hover:border-blue-400 transition bg-slate-50/50">
                     <div className="font-bold text-slate-900 text-xs flex items-center gap-1.5 mb-1">
@@ -4142,6 +4244,30 @@ function BookingDetailFullscreenModal({
           </div>
         )}
 
+        {hotelAgreementModalOpen && (
+          <Suspense fallback={null}>
+            <HotelAgreementModal
+              booking={selectedBooking}
+              onClose={() => setHotelAgreementModalOpen(false)}
+              onSaved={async () => {
+                setHotelAgreementModalOpen(false);
+                await onRefresh?.();
+              }}
+              onToast={(msg) => onToast?.(msg)}
+            />
+          </Suspense>
+        )}
+
+        {esignDraftSeed && (
+          <Suspense fallback={null}>
+            <InvoiceEsignModal
+              seed={esignDraftSeed}
+              onClose={() => setEsignDraftSeed(null)}
+              onToast={(msg) => onToast?.(msg)}
+            />
+          </Suspense>
+        )}
+
         {/* ============================================================= */}
         {/* 7. SAFE PAYMENT & BOOKING CORRECTION MODALS                   */}
         {/* ============================================================= */}
@@ -4361,6 +4487,7 @@ export function BookingModule({
   const [actualPaymentDirection, setActualPaymentDirection] = useState<"ALL" | "IN" | "OUT">("ALL");
   const [actualPaymentSearch, setActualPaymentSearch] = useState("");
   const [copiedRef, setCopiedRef] = useState(false);
+  const [hotelAgreementBooking, setHotelAgreementBooking] = useState<Booking | null>(null);
 
   const copyTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastConsumedInitialIdRef = React.useRef<number | null>(null);
@@ -4477,6 +4604,10 @@ export function BookingModule({
   const [editClientId, setEditClientId] = useState("");
   const [applyVendor, setApplyVendor] = useState(false);
   const [editVendorId, setEditVendorId] = useState("");
+  const [applyTripType, setApplyTripType] = useState(false);
+  const [editTripType, setEditTripType] = useState<string>("");
+  const [applySeatClass, setApplySeatClass] = useState(false);
+  const [editSeatClass, setEditSeatClass] = useState("");
   const [batchEditError, setBatchEditError] = useState<string | null>(null);
 
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
@@ -4872,23 +5003,84 @@ export function BookingModule({
     );
   };
 
+  const allFilteredSelected =
+    filteredBookings.length > 0 &&
+    filteredBookings.every((b) => selectedSet.has(b.id));
+
+  const toggleAllFiltered = () => {
+    if (allFilteredSelected) {
+      const filteredSet = new Set(filteredBookings.map((b) => b.id));
+      setSelectedIds((prev) => prev.filter((id) => !filteredSet.has(id)));
+    } else {
+      selectAllFiltered();
+    }
+  };
+
+  const chunkIds = (ids: number[], size = 50): number[][] => {
+    const out: number[][] = [];
+    for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+    return out;
+  };
+
+  const openBatchEditModal = () => {
+    const list = selectedBookingsList;
+    const sharedValue = (getter: (b: Booking) => string): string => {
+      if (!list.length) return "";
+      const first = getter(list[0]).trim();
+      if (!first) return "";
+      return list.every((b) => getter(b).trim() === first) ? first : "";
+    };
+
+    const commonStatus = sharedValue((b) => b.status || "");
+    const commonDate = sharedValue((b) => b.invoiceDate || "");
+    const commonClientId = sharedValue((b) => (b.clientId ? String(b.clientId) : ""));
+    const commonVendorId = sharedValue((b) => (b.vendorId ? String(b.vendorId) : ""));
+    const commonTripType = sharedValue((b) => {
+      const profile = resolveBookingSpecProfile(b);
+      return profile.tripType || "";
+    });
+    const commonSeatClass = sharedValue((b) => {
+      const profile = resolveBookingSpecProfile(b);
+      return profile.seatClass || "";
+    });
+
+    setEditStatus(commonStatus || list[0]?.status || "Confirmed");
+    setApplyStatus(Boolean(commonStatus) || !commonTripType && !commonSeatClass);
+    setEditDate(commonDate || today());
+    setApplyDate(false);
+    setEditClientId(commonClientId);
+    setApplyClient(false);
+    setEditVendorId(commonVendorId);
+    setApplyVendor(false);
+    setEditTripType(commonTripType);
+    setApplyTripType(Boolean(commonTripType));
+    setEditSeatClass(commonSeatClass);
+    setApplySeatClass(Boolean(commonSeatClass));
+    setBatchEditError(null);
+    setBatchEditOpen(true);
+  };
+
   const handleBatchArchive = async (archived: boolean) => {
     if (!selectedIds.length) return;
     setBatchBusy(true);
     try {
-      const res = await apiFetch("/api/bookings/batch-archive", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bookingIds: selectedIds, archived }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json?.error || "Gagal memproses arsip booking");
+      let totalCount = 0;
+      for (const batch of chunkIds(selectedIds, 50)) {
+        const res = await apiFetch("/api/bookings/batch-archive", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bookingIds: batch, archived }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json?.error || "Gagal memproses arsip booking");
+        totalCount += Number(json.count ?? batch.length);
+      }
       await onRefresh?.();
       setSelectedIds([]);
       onToast?.(
         archived
-          ? `${json.count ?? selectedIds.length} booking diarsipkan.`
-          : `${json.count ?? selectedIds.length} booking dipulihkan dari arsip.`
+          ? `${totalCount} booking diarsipkan.`
+          : `${totalCount} booking dipulihkan dari arsip.`
       );
     } catch (err: unknown) {
       onToast?.(err instanceof Error ? err.message : "Gagal memproses arsip booking");
@@ -4900,13 +5092,15 @@ export function BookingModule({
   const handleBatchEditSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedIds.length) return;
-    const payload: Record<string, unknown> = { bookingIds: selectedIds };
-    if (applyStatus) payload.status = editStatus;
-    if (applyDate) payload.invoiceDate = editDate;
-    if (applyClient && editClientId) payload.clientId = Number(editClientId);
-    if (applyVendor && editVendorId) payload.vendorId = Number(editVendorId);
+    const basePayload: Record<string, unknown> = {};
+    if (applyStatus && editStatus) basePayload.status = editStatus;
+    if (applyDate && editDate) basePayload.invoiceDate = editDate;
+    if (applyClient && editClientId) basePayload.clientId = Number(editClientId);
+    if (applyVendor && editVendorId) basePayload.vendorId = Number(editVendorId);
+    if (applyTripType && editTripType) basePayload.tripType = editTripType;
+    if (applySeatClass && editSeatClass.trim()) basePayload.seatClass = editSeatClass.trim();
 
-    if (!applyStatus && !applyDate && !(applyClient && editClientId) && !(applyVendor && editVendorId)) {
+    if (Object.keys(basePayload).length === 0) {
       setBatchEditError("Centang minimal satu kolom yang ingin diubah.");
       return;
     }
@@ -4914,17 +5108,21 @@ export function BookingModule({
     setBatchBusy(true);
     setBatchEditError(null);
     try {
-      const res = await apiFetch("/api/bookings/batch-edit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json?.error || "Gagal memperbarui booking");
+      let totalCount = 0;
+      for (const batch of chunkIds(selectedIds, 50)) {
+        const res = await apiFetch("/api/bookings/batch-edit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bookingIds: batch, ...basePayload }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json?.error || "Gagal memperbarui booking");
+        totalCount += Number(json.count ?? batch.length);
+      }
       await onRefresh?.();
       setBatchEditOpen(false);
       setSelectedIds([]);
-      onToast?.(`${json.count ?? selectedIds.length} booking berhasil diperbarui.`);
+      onToast?.(`${totalCount} booking berhasil diperbarui.`);
     } catch (err: unknown) {
       setBatchEditError(err instanceof Error ? err.message : "Gagal memperbarui booking");
     } finally {
@@ -4937,17 +5135,21 @@ export function BookingModule({
     setBatchBusy(true);
     setBatchDeleteError(null);
     try {
-      const res = await apiFetch("/api/bookings/batch-delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bookingIds: selectedIds }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json?.error || "Gagal menghapus booking");
+      let totalCount = 0;
+      for (const batch of chunkIds(selectedIds, 50)) {
+        const res = await apiFetch("/api/bookings/batch-delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bookingIds: batch }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json?.error || "Gagal menghapus booking");
+        totalCount += Number(json.count ?? batch.length);
+      }
       await onRefresh?.();
       setBatchDeleteOpen(false);
       setSelectedIds([]);
-      onToast?.(`${json.count ?? selectedIds.length} booking berhasil dihapus permanen.`);
+      onToast?.(`${totalCount} booking berhasil dihapus permanen.`);
     } catch (err: unknown) {
       setBatchDeleteError(err instanceof Error ? err.message : "Gagal menghapus booking");
     } finally {
@@ -5503,6 +5705,20 @@ export function BookingModule({
                 </div>
 
                 <div className="flex items-center gap-2.5">
+                  {filteredBookings.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={toggleAllFiltered}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-bold text-[#002B8F] hover:bg-blue-50 cursor-pointer"
+                      title="Centang atau batalkan semua booking hasil filter di seluruh halaman"
+                    >
+                      <Check size={11} />
+                      {allFilteredSelected
+                        ? `Batalkan (${filteredBookings.length})`
+                        : `Pilih Semua (${filteredBookings.length})`}
+                    </button>
+                  )}
+
                   {isFilterActive && (
                     <button
                       type="button"
@@ -5709,10 +5925,7 @@ export function BookingModule({
                 <button
                   type="button"
                   disabled={batchBusy}
-                  onClick={() => {
-                    setBatchEditError(null);
-                    setBatchEditOpen(true);
-                  }}
+                  onClick={openBatchEditModal}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1.5 text-xs font-bold text-white transition disabled:opacity-50"
                 >
                   <Edit3 size={13} /> Edit
@@ -5772,7 +5985,7 @@ export function BookingModule({
 
           {/* TABLE CONTENT (Adaptive responsive scroll wrapper) */}
           <div className="table-wrap">
-            <table className="w-full min-w-[1040px] text-left text-xs">
+            <table className="w-full min-w-[820px] text-left text-xs">
               <thead>
                 <tr className="border-b border-[#D3E0F7] bg-[#EEF3FC] text-[10px] font-extrabold uppercase tracking-wider text-[#002B8F]">
                   <th className="whitespace-nowrap py-2.5 pl-2.5 pr-1.5 w-8 text-center">
@@ -5792,7 +6005,7 @@ export function BookingModule({
                   <th className="whitespace-nowrap py-2.5 px-2 text-right">Nilai Jual</th>
                   <th className="whitespace-nowrap py-2.5 px-2">Pembayaran</th>
                   <th className="whitespace-nowrap py-2.5 px-2 text-center">Status</th>
-                  <th className="whitespace-nowrap py-2.5 px-2 text-center">Aksi</th>
+                  <th className="whitespace-nowrap py-2.5 px-1.5 w-16 text-center">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E6ED]/70">
@@ -5965,6 +6178,41 @@ export function BookingModule({
                       {/* 7. Booking Status & Dokumen Compliance */}
                       <td className="py-2.5 px-2 text-center">
                         <div className={`text-[10.5px] font-bold ${isBookingCancelled(b) ? "text-rose-700" : "text-slate-800"}`}>{b.status}</div>
+                        {b.service.toLowerCase().includes("hotel") && (() => {
+                          const ag = extractHotelAgreementFromDetails(b.serviceDetails);
+                          const agStatus = ag?.status || "Unconfirmed";
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setHotelAgreementBooking(b);
+                              }}
+                              title={
+                                ag?.agreementNo
+                                  ? `Agreement: ${ag.agreementNo}${ag.syarikahName ? ` · ${ag.syarikahName}` : ""}`
+                                  : "Klik untuk input status & dokumen Agreement Hotel"
+                              }
+                              className={`mt-1 inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-bold transition hover:opacity-85 cursor-pointer ${getHotelAgreementBadgeClasses(
+                                agStatus
+                              )}`}
+                            >
+                              {agStatus}
+                            </button>
+                          );
+                        })()}
+                        {b.service.toLowerCase().includes("hotel") && (() => {
+                          const ag = extractHotelAgreementFromDetails(b.serviceDetails);
+                          if (!ag?.agreementNo && !ag?.syarikahName) return null;
+                          return (
+                            <div
+                              className="mt-0.5 max-w-[130px] mx-auto truncate text-[8.5px] font-mono text-slate-500"
+                              title={[ag.agreementNo, ag.syarikahName].filter(Boolean).join(" · ")}
+                            >
+                              {ag.agreementNo || ag.syarikahName}
+                            </div>
+                          );
+                        })()}
                         {(() => {
                           const docAlert = complianceByBookingId.get(b.id);
                           if (!docAlert || docAlert.requiredCategories.length === 0) return null;
@@ -5994,9 +6242,23 @@ export function BookingModule({
                         })()}
                       </td>
 
-                      {/* 8. Action buttons */}
-                      <td className="py-2.5 px-2 text-center">
+                      {/* 8. Action buttons (compact icon-only) */}
+                      <td className="py-2 px-1.5 w-20 text-center">
                         <div className="inline-flex items-center justify-center gap-1">
+                          {b.service.toLowerCase().includes("hotel") && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setHotelAgreementBooking(b);
+                              }}
+                              title="Status Approval Agreement Hotel"
+                              aria-label={`Status approval agreement hotel ${b.reference}`}
+                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-orange-300 bg-orange-50 text-orange-700 transition hover:bg-orange-100 cursor-pointer"
+                            >
+                              <ShieldCheck size={13} />
+                            </button>
+                          )}
                           {onOpenBookingDocument && (
                             <button
                               type="button"
@@ -6004,10 +6266,11 @@ export function BookingModule({
                                 e.stopPropagation();
                                 onOpenBookingDocument("VOUCHER", b);
                               }}
-                              title="Cetak Voucher Reservasi (HCN/RESV & Contact Person tanpa harga)"
-                              className="inline-flex items-center gap-1 rounded-md border border-[#002B8F]/25 bg-[#F4F4F4] px-2 py-1 text-[10.5px] font-bold text-[#002B8F] hover:bg-[#ECEEF2] whitespace-nowrap"
+                              title="Cetak Voucher Reservasi"
+                              aria-label={`Cetak voucher booking ${b.reference}`}
+                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#002B8F]/25 bg-[#F4F4F4] text-[#002B8F] transition hover:bg-[#E2E8F5] cursor-pointer"
                             >
-                              <Printer size={11} /> Voucher
+                              <Printer size={13} />
                             </button>
                           )}
                           <button
@@ -6016,9 +6279,11 @@ export function BookingModule({
                               e.stopPropagation();
                               handleSelectBooking(b);
                             }}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-bold text-[#0D47C9] hover:bg-slate-50 whitespace-nowrap"
+                            title="Lihat Rincian Booking"
+                            aria-label={`Lihat rincian booking ${b.reference}`}
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300 bg-white text-[#0D47C9] transition hover:bg-blue-50 cursor-pointer"
                           >
-                            <Eye size={11} /> Rincian
+                            <Eye size={13} />
                           </button>
                         </div>
                       </td>
@@ -6678,6 +6943,63 @@ export function BookingModule({
                   </select>
                 )}
               </div>
+
+              <div className="rounded-lg border border-slate-200 p-3 space-y-2">
+                <label className="flex items-center justify-between gap-2 font-bold text-slate-800 cursor-pointer">
+                  <span className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={applyTripType}
+                      onChange={(e) => setApplyTripType(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#002B8F]"
+                    />
+                    Ubah Tipe Perjalanan (Trip Type)
+                  </span>
+                  {editTripType && (
+                    <span className="text-[10px] font-semibold text-emerald-700">Auto-filled</span>
+                  )}
+                </label>
+                {applyTripType && (
+                  <select
+                    value={editTripType}
+                    onChange={(e) => setEditTripType(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium"
+                  >
+                    <option value="">-- Pilih Tipe Perjalanan --</option>
+                    <option value="ONE_WAY">One Way (Sekali Jalan)</option>
+                    <option value="RETURN">Return (Pulang Pergi)</option>
+                    <option value="MULTI">Multi-City</option>
+                  </select>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-slate-200 p-3 space-y-2">
+                <label className="flex items-center justify-between gap-2 font-bold text-slate-800 cursor-pointer">
+                  <span className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={applySeatClass}
+                      onChange={(e) => setApplySeatClass(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#002B8F]"
+                    />
+                    Ubah Tipe / Kelas Layanan (Class)
+                  </span>
+                  {editSeatClass && (
+                    <span className="text-[10px] font-semibold text-emerald-700">Auto-filled</span>
+                  )}
+                </label>
+                {applySeatClass && (
+                  <select
+                    value={editSeatClass}
+                    onChange={(e) => setEditSeatClass(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium"
+                  >
+                    <option value="">-- Pilih Kelas Layanan --</option>
+                    <option value="ECONOMY">Economy</option>
+                    <option value="BUSINESS">Business</option>
+                  </select>
+                )}
+              </div>
             </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
@@ -7182,6 +7504,20 @@ export function BookingModule({
           y={hoveredBooking.y}
           placeAbove={hoveredBooking.placeAbove}
         />
+      )}
+
+      {hotelAgreementBooking && (
+        <Suspense fallback={null}>
+          <HotelAgreementModal
+            booking={hotelAgreementBooking}
+            onClose={() => setHotelAgreementBooking(null)}
+            onSaved={async () => {
+              setHotelAgreementBooking(null);
+              await onRefresh?.();
+            }}
+            onToast={(msg) => onToast?.(msg)}
+          />
+        </Suspense>
       )}
     </div>
   );

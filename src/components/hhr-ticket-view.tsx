@@ -1016,7 +1016,7 @@ function BatchEditTicketsModal({
   onSave,
   onClose,
 }: {
-  tickets: Array<{ id: number; ticketNumber?: string | null; passengerName?: string | null; seat?: string | null; route?: string | null }>;
+  tickets: Array<{ id: number; ticketNumber?: string | null; passengerName?: string | null; seat?: string | null; route?: string | null; travelDate?: string | null }>;
   bookingCode?: string | null;
   onSave: (fields: Record<string, string | number>) => Promise<void>;
   onClose: () => void;
@@ -1033,8 +1033,95 @@ function BatchEditTicketsModal({
   const [vat, setVat] = useState("");
   const [total, setTotal] = useState("");
   const [currency, setCurrency] = useState("SAR");
+  const [prefilling, setPrefilling] = useState(false);
+  const [prefilledCount, setPrefilledCount] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    const commonFromList = (getter: (t: typeof tickets[number]) => string) => {
+      if (!tickets.length) return "";
+      const first = getter(tickets[0]).trim();
+      if (!first) return "";
+      return tickets.every((t) => getter(t).trim() === first) ? first : "";
+    };
+    const splitRoute = (r?: string | null): [string, string] => {
+      if (!r) return ["", ""];
+      const parts = r.split(/→|->|–|—|\s+to\s+/i).map((p) => p.trim()).filter(Boolean);
+      return parts.length >= 2 ? [parts[0], parts[parts.length - 1]] : ["", ""];
+    };
+
+    const initDate = commonFromList((t) => t.travelDate || "");
+    const initOrig = commonFromList((t) => splitRoute(t.route)[0]);
+    const initDest = commonFromList((t) => splitRoute(t.route)[1]);
+    if (initDate) setDate(initDate);
+    if (initOrig) setOrigin(initOrig);
+    if (initDest) setDestination(initDest);
+
+    const sample = tickets.slice(0, 12);
+    if (!sample.length) return;
+    setPrefilling(true);
+    Promise.all(
+      sample.map((t) =>
+        apiFetch(`/api/hhr/tickets/${t.id}`, { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((b) => (b?.ticket ? (b.ticket as HhrTicketView) : null))
+          .catch(() => null)
+      )
+    )
+      .then((views) => {
+        if (!active) return;
+        const valid = views.filter((v): v is HhrTicketView => Boolean(v));
+        if (!valid.length) return;
+
+        const fieldVal = (v: HhrTicketView, keys: string[]): string => {
+          const f = v.fields as Record<string, { value?: string | number | null } | undefined>;
+          for (const k of keys) {
+            const raw = f[k]?.value;
+            if (raw !== null && raw !== undefined && String(raw).trim() !== "") {
+              return String(raw).trim();
+            }
+          }
+          return "";
+        };
+
+        const shared = (keys: string[]): string => {
+          const first = fieldVal(valid[0], keys);
+          if (!first) return "";
+          return valid.every((v) => fieldVal(v, keys) === first) ? first : "";
+        };
+
+        let filled = 0;
+        const apply = (val: string, setter: (s: string) => void) => {
+          if (val) {
+            setter(val);
+            filled += 1;
+          }
+        };
+
+        apply(shared(["origin", "from", "departureStation"]), setOrigin);
+        apply(shared(["destination", "to", "arrivalStation"]), setDestination);
+        apply(shared(["travelDate", "date"]), setDate);
+        apply(shared(["departure", "departureTime", "time"]), setDeparture);
+        apply(shared(["arrival", "arrivalTime"]), setArrival);
+        apply(shared(["train", "trainNumber"]), setTrain);
+        apply(shared(["serviceClass", "class", "travelClass"]), setServiceClass);
+        apply(shared(["coach", "car", "wagon"]), setCoach);
+        apply(shared(["price", "basePrice", "fare"]), setPrice);
+        apply(shared(["vat", "tax"]), setVat);
+        apply(shared(["total", "totalPrice"]), setTotal);
+        apply(shared(["currency"]), setCurrency);
+        setPrefilledCount(filled);
+      })
+      .finally(() => {
+        if (active) setPrefilling(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [tickets]);
 
   const handleApplyPreset = (orig: string, dest: string) => {
     setOrigin(orig);
@@ -1153,10 +1240,21 @@ function BatchEditTicketsModal({
         )}
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
-          <p className="text-[11px] text-slate-500">
-            * Isi hanya field yang ingin Anda seragamkan untuk seluruh tiket di atas. Field yang
-            dibiarkan kosong tidak akan mengubah data masing-masing tiket.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+            <p>
+              * Isi hanya field yang ingin Anda seragamkan untuk seluruh tiket di atas. Field yang
+              dibiarkan kosong tidak akan mengubah data masing-masing tiket.
+            </p>
+            {prefilling ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-[#16325c]">
+                <Loader2 size={11} className="animate-spin" /> Memuat nilai otomatis…
+              </span>
+            ) : prefilledCount > 0 ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                ✓ {prefilledCount} kolom terisi otomatis dari tiket terpilih
+              </span>
+            ) : null}
+          </div>
 
           {/* RUTE & JADWAL */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 space-y-3">
@@ -1288,15 +1386,21 @@ function BatchEditTicketsModal({
               </div>
               <div>
                 <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                  Kelas Layanan (Class)
+                  Kelas Layanan (Type / Class)
                 </label>
                 <input
                   type="text"
+                  list="hhr-batch-service-class-options"
                   value={serviceClass}
                   onChange={(e) => setServiceClass(e.target.value)}
                   placeholder="Economy / Business"
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 focus:border-[#16325c] focus:outline-none"
                 />
+                <datalist id="hhr-batch-service-class-options">
+                  <option value="Economy" />
+                  <option value="Business" />
+                  <option value="First Class" />
+                </datalist>
               </div>
             </div>
           </div>
@@ -1815,20 +1919,24 @@ function TicketRow({
       <StatusBadge status={item.status} />
       <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-bold ${item.qr.state === "FOUND" ? "bg-sky-50 text-sky-700" : "bg-slate-100 text-slate-500"}`}><QrCode size={10} />{item.qr.state === "FOUND" ? `QR asli${item.qr.count > 1 ? ` ×${item.qr.count}` : ""}` : item.qr.state === "NOT_FOUND" ? "tanpa QR" : "QR belum diekstrak"}</span>
       {item.isDuplicate && <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600"><CopyCheck size={10} /> duplikat</span>}
-      <div className="ml-auto flex flex-wrap items-center gap-1.5">
+      <div className="ml-auto flex shrink-0 items-center gap-1">
         <button
           type="button"
           onClick={() => onOpenBoardingPass(item.id)}
-          className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-[#FFE01B]/25 px-2 py-1 text-[10px] font-extrabold text-[#0F172A] transition hover:bg-[#FFE01B]/50"
+          title="Buka Boarding Pass"
+          aria-label={`Buka boarding pass ${item.ticketNumber ?? item.id}`}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-amber-300 bg-[#FFE01B]/25 text-[#0F172A] transition hover:bg-[#FFE01B]/55 cursor-pointer"
         >
-          <TrainFront size={12} /> Boarding Pass
+          <TrainFront size={13} />
         </button>
         <button
           type="button"
           onClick={() => onOpen(item.id)}
-          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[10px] font-bold text-[#1d4f9c] transition hover:bg-slate-50"
+          title="Lihat Dokumen Tiket"
+          aria-label={`Lihat dokumen tiket ${item.ticketNumber ?? item.id}`}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300 bg-white text-[#1d4f9c] transition hover:bg-blue-50 cursor-pointer"
         >
-          <Eye size={12} /> Dokumen
+          <Eye size={13} />
         </button>
       </div>
     </div>
@@ -1860,7 +1968,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
   const [archiveFilter, setArchiveFilter] = useState<"ACTIVE" | "ARCHIVED" | "ALL">("ACTIVE");
   const [selectedTicketIds, setSelectedTicketIds] = useState<Set<number>>(new Set());
   const [batchModalData, setBatchModalData] = useState<{
-    tickets: Array<{ id: number; ticketNumber?: string | null; passengerName?: string | null; seat?: string | null; route?: string | null }>;
+    tickets: Array<{ id: number; ticketNumber?: string | null; passengerName?: string | null; seat?: string | null; route?: string | null; travelDate?: string | null }>;
     bookingCode?: string | null;
   } | null>(null);
   const [previewModalData, setPreviewModalData] = useState<{
@@ -1948,20 +2056,30 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
     [openId, operator, onToast, loadList]
   );
 
+  const chunkTicketIds = (ids: number[], size = 50): number[][] => {
+    const out: number[][] = [];
+    for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+    return out;
+  };
+
   const handleBatchUpdateFields = useCallback(
     async (ticketIds: number[], fields: Record<string, string | number>) => {
-      const res = await apiFetch("/api/hhr/tickets/batch-edit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ticketIds,
-          fields,
-          actor: operator.trim() || "Operator",
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Gagal memperbarui tiket secara massal.");
-      onToast(`${data.updatedCount ?? ticketIds.length} tiket berhasil diperbarui (QR asli terjaga 100%).`);
+      let totalCount = 0;
+      for (const batch of chunkTicketIds(ticketIds, 50)) {
+        const res = await apiFetch("/api/hhr/tickets/batch-edit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ticketIds: batch,
+            fields,
+            actor: operator.trim() || "Operator",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Gagal memperbarui tiket secara massal.");
+        totalCount += Number(data.count ?? data.updatedCount ?? batch.length);
+      }
+      onToast(`${totalCount} tiket berhasil diperbarui (QR asli terjaga 100%).`);
       setSelectedTicketIds(new Set());
       void loadList();
     },
@@ -1973,21 +2091,25 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
       if (!ticketIds.length || batchBusy) return;
       setBatchBusy(true);
       try {
-        const res = await apiFetch("/api/hhr/tickets/batch-archive", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ticketIds,
-            archived,
-            actor: operator.trim() || "Operator",
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || "Gagal memproses arsip tiket.");
+        let totalCount = 0;
+        for (const batch of chunkTicketIds(ticketIds, 50)) {
+          const res = await apiFetch("/api/hhr/tickets/batch-archive", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ticketIds: batch,
+              archived,
+              actor: operator.trim() || "Operator",
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || "Gagal memproses arsip tiket.");
+          totalCount += Number(data.count ?? batch.length);
+        }
         onToast(
           archived
-            ? `${data.count ?? ticketIds.length} tiket dipindahkan ke arsip.`
-            : `${data.count ?? ticketIds.length} tiket dipulihkan dari arsip.`
+            ? `${totalCount} tiket dipindahkan ke arsip.`
+            : `${totalCount} tiket dipulihkan dari arsip.`
         );
         setSelectedTicketIds(new Set());
         void loadList();
@@ -2004,17 +2126,21 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
     if (!deleteConfirmIds?.length || batchBusy) return;
     setBatchBusy(true);
     try {
-      const res = await apiFetch("/api/hhr/tickets/batch-delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ticketIds: deleteConfirmIds,
-          actor: operator.trim() || "Operator",
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Gagal menghapus tiket.");
-      onToast(`${data.count ?? deleteConfirmIds.length} tiket dihapus dari daftar.`);
+      let totalCount = 0;
+      for (const batch of chunkTicketIds(deleteConfirmIds, 50)) {
+        const res = await apiFetch("/api/hhr/tickets/batch-delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ticketIds: batch,
+            actor: operator.trim() || "Operator",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Gagal menghapus tiket.");
+        totalCount += Number(data.count ?? batch.length);
+      }
+      onToast(`${totalCount} tiket dihapus dari daftar.`);
       setDeleteConfirmIds(null);
       setSelectedTicketIds(new Set());
       void loadList();
@@ -2495,7 +2621,7 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
 
       {/* FLOATING BULK ACTIONS TOOLBAR (WHEN TICKETS CHECKED) */}
       {selectedTicketIds.size > 0 && (
-        <div className="hhr-no-print fixed bottom-3 inset-x-3 sm:inset-x-auto sm:bottom-6 sm:left-1/2 sm:-translate-x-1/2 z-40 flex flex-wrap items-center justify-center gap-2 rounded-2xl border-2 border-[#002B8F] bg-white px-3.5 py-2.5 shadow-2xl sm:max-w-[95vw]">
+        <div className="hhr-no-print fixed bottom-[calc(64px+env(safe-area-inset-bottom))] min-[901px]:bottom-6 inset-x-3 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 z-40 flex flex-wrap items-center justify-center gap-2 rounded-2xl border-2 border-[#002B8F] bg-white px-3.5 py-2.5 shadow-2xl sm:max-w-[95vw]">
           <div className="flex items-center gap-2 pr-2 border-r border-slate-200">
             <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#002B8F] text-xs font-black text-white">
               {selectedTicketIds.size}
@@ -2503,6 +2629,15 @@ export function HhrTicketsPage({ onToast }: { onToast: (message: string) => void
             <span className="text-xs font-bold text-slate-800 whitespace-nowrap">
               Tiket Terpilih
             </span>
+            {selectedTicketIds.size < allFilteredItems.length && (
+              <button
+                type="button"
+                onClick={toggleSelectAllFiltered}
+                className="text-[11px] font-bold text-[#002B8F] underline hover:text-blue-700 whitespace-nowrap cursor-pointer"
+              >
+                Pilih semua ({allFilteredItems.length})
+              </button>
+            )}
           </div>
 
           <button
