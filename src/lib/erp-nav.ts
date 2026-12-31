@@ -192,18 +192,8 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
         path: "/ticket",
         label: "Flights & Tickets",
         icon: Plane,
-        pages: [
-          "ticket",
-          "boarding-pass",
-          "hhr-import",
-          "hhr-tickets",
-          "hhr-booking",
-          "hhr-passenger",
-          "hhr-ticket-list",
-          "hhr-scan",
-          "hhr-history",
-        ],
-        keywords: ["airline", "pesawat", "pnr", "flight", "hhr", "qr", "boarding pass"],
+        pages: ["ticket", "boarding-pass"],
+        keywords: ["airline", "pesawat", "pnr", "flight", "boarding pass"],
         subItems: [
           {
             id: "boarding-pass",
@@ -212,6 +202,34 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
             icon: Smartphone,
             pages: ["boarding-pass"],
             keywords: ["mobile pass", "airline pass"],
+          },
+        ],
+      },
+      {
+        id: "haramain",
+        path: "/haramain",
+        label: "Haramain Rail (HHR)",
+        icon: TrainFront,
+        pages: [
+          "haramain",
+          "haramain-boarding-pass",
+          "hhr-import",
+          "hhr-tickets",
+          "hhr-booking",
+          "hhr-passenger",
+          "hhr-ticket-list",
+          "hhr-scan",
+          "hhr-history",
+        ],
+        keywords: ["train", "kereta", "kereta cepat", "hhr", "hhr booking", "station", "qr", "scan"],
+        subItems: [
+          {
+            id: "haramain-boarding-pass",
+            path: "/haramain/boarding-pass",
+            label: "Train Pass Mobile",
+            icon: Smartphone,
+            pages: ["haramain-boarding-pass"],
+            keywords: ["mobile pass", "train pass"],
           },
           {
             id: "hhr-import",
@@ -290,23 +308,6 @@ export const ERP_NAV_GROUPS: ErpNavGroup[] = [
             label: "Vehicle Pass Mobile",
             icon: Smartphone,
             pages: ["vehicle-boarding-pass"],
-          },
-        ],
-      },
-      {
-        id: "haramain",
-        path: "/haramain",
-        label: "Haramain Rail",
-        icon: TrainFront,
-        pages: ["haramain", "haramain-boarding-pass"],
-        keywords: ["train", "kereta", "hhr booking", "station"],
-        subItems: [
-          {
-            id: "haramain-boarding-pass",
-            path: "/haramain/boarding-pass",
-            label: "Train Pass Mobile",
-            icon: Smartphone,
-            pages: ["haramain-boarding-pass"],
           },
         ],
       },
@@ -637,6 +638,36 @@ export function resolveActiveNav(page: string): ActiveNavLocation {
     group: ERP_NAV_GROUPS[0],
     item: ERP_NAV_GROUPS[0].items[0],
   };
+}
+
+/** Check whether a normalized page key corresponds to a real TAMIMA route. */
+export function isKnownErpPage(page: string): boolean {
+  const normalized = page === "city-tour" ? "other" : page;
+  for (const group of ERP_NAV_GROUPS) {
+    for (const item of group.items) {
+      if (item.pages.includes(normalized)) return true;
+      if (item.subItems?.some((s) => s.pages.includes(normalized))) return true;
+    }
+  }
+  return false;
+}
+
+/** Build a clean 2-to-3 level breadcrumb trail preserving parent context. */
+export function resolveBreadcrumbTrail(
+  page: string,
+  activeTabLabel?: string | null
+): string[] {
+  const loc = resolveActiveNav(page);
+  const trail: string[] = [loc.group.label];
+  if (loc.item.label !== loc.group.label) {
+    trail.push(loc.item.label);
+  }
+  if (loc.subLabel) {
+    trail.push(loc.subLabel);
+  } else if (activeTabLabel && activeTabLabel.trim() && activeTabLabel !== loc.item.label) {
+    trail.push(activeTabLabel.trim());
+  }
+  return trail;
 }
 
 export interface SearchableRouteEntry {

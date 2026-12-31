@@ -2931,3 +2931,261 @@ tbody tr:hover,
   }
 }
 
+/* ==========================================================================
+   TAMIMA IA & LAYOUT UNIFICATION — RAIL FLYOUT, 3-LEVEL BREADCRUMB & TABS
+   ========================================================================== */
+.erp-rail-group {
+  position: relative;
+  display: flex;
+  justify-content: center;
+}
+
+.erp-rail-flyout {
+  position: fixed;
+  left: 74px;
+  z-index: 80;
+  min-width: 224px;
+  max-width: 268px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--erp-sidebar-border);
+  background: var(--erp-sidebar-bg);
+  color: #E2E8F0;
+  box-shadow: 0 18px 44px -10px rgba(5, 12, 23, 0.52);
+}
+
+.erp-rail-flyout-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 7px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--erp-sidebar-border);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #94A3B8;
+  white-space: nowrap;
+}
+
+.erp-rail-flyout-item {
+  width: 100%;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #CBD5E1;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.erp-rail-flyout-item svg {
+  color: #8DA2C0;
+  flex-shrink: 0;
+}
+
+.erp-rail-flyout-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFFFFF;
+}
+
+.erp-rail-flyout-item.active {
+  background: #FF5A00;
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+.erp-rail-flyout-item.active svg {
+  color: #FFFFFF;
+}
+
+.erp-rail-flyout-item:focus-visible {
+  outline: 2px solid #FF5A00;
+  outline-offset: -1px;
+}
+
+/* 3-level topbar breadcrumb with crisp truncation */
+.erp-topbar .topbar-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.erp-topbar .topbar-breadcrumb .breadcrumb-item {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 170px;
+  flex-shrink: 1;
+}
+
+.erp-topbar .topbar-breadcrumb .breadcrumb-item.is-current {
+  color: var(--tamima-navy);
+  font-size: 13px;
+  font-weight: 700;
+  max-width: 260px;
+  flex-shrink: 0;
+}
+
+.dark .erp-topbar .topbar-breadcrumb .breadcrumb-item.is-current {
+  color: #F8FAFC;
+}
+
+.erp-topbar .topbar-breadcrumb .breadcrumb-chevron {
+  color: var(--muted);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+/* Unified horizontal tab strip (shared across Settings & Hubs) */
+.erp-tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
+}
+
+.erp-tab-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.erp-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  min-height: 34px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.erp-tab-btn:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.erp-tab-btn.active,
+.erp-tab-btn[aria-selected="true"] {
+  background: var(--tamima-navy);
+  color: #FFFFFF;
+}
+
+.dark .erp-tab-btn.active,
+.dark .erp-tab-btn[aria-selected="true"] {
+  background: var(--tamima-orange);
+  color: #FFFFFF;
+}
+
+.erp-tab-btn.is-danger:not(.active) {
+  color: #DC2626;
+}
+
+.dark .erp-tab-btn.is-danger:not(.active) {
+  color: #FCA5A5;
+}
+
+.erp-tab-btn:focus-visible {
+  outline: 2px solid var(--tamima-orange);
+  outline-offset: 1px;
+}
+
+/* Grouped Settings Navigation */
+.erp-settings-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.erp-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.erp-settings-group-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--muted);
+  padding-left: 4px;
+  white-space: nowrap;
+}
+
+/* Mobile & Tablet Topbar Clarity (keep current page title visible) */
+@media (max-width: 1120px) {
+  .erp-topbar .topbar-breadcrumb .breadcrumb-item:not(.is-current),
+  .erp-topbar .topbar-breadcrumb .breadcrumb-chevron {
+    display: none;
+  }
+  .erp-topbar .topbar-breadcrumb .breadcrumb-item.is-current {
+    max-width: 210px;
+    flex-shrink: 1;
+  }
+}
+
+@media (max-width: 900px) {
+  .erp-topbar .erp-theme-toggle-desktop {
+    display: none;
+  }
+}
+
+@media (max-width: 650px) {
+  .erp-topbar .topbar-breadcrumb {
+    display: inline-flex;
+  }
+  .erp-topbar .topbar-breadcrumb .breadcrumb-item.is-current {
+    font-size: 12.5px;
+    max-width: 135px;
+  }
+  .erp-topbar .topbar-font-desktop {
+    display: none;
+  }
+  .erp-settings-nav {
+    flex-direction: column;
+    gap: 12px;
+  }
+  .erp-settings-group .erp-tab-strip {
+    width: 100%;
+  }
+}
+
+@media (max-width: 400px) {
+  .erp-topbar .topbar-breadcrumb .breadcrumb-item.is-current {
+    max-width: 150px;
+  }
+}
+
+

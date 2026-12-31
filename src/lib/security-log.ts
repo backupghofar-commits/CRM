@@ -1,3 +1,5 @@
+import { scrubSensitiveText } from './passport-security.ts';
+
 export type SecurityLogLevel = 'info' | 'warn' | 'error';
 
 export interface SecurityLogEvent {
@@ -17,7 +19,7 @@ export interface SecurityLogEvent {
   detail?: Record<string, string | number | boolean | null | undefined>;
 }
 
-const REDACTED_KEYS = /(authorization|token|password|secret|apikey|api_key|cookie|credential|private|filedata|attachmentdata|databas64|database64)/i;
+const REDACTED_KEYS = /(authorization|token|password|secret|apikey|api_key|cookie|credential|private|filedata|attachmentdata|databas64|database64|passportnumber|passportno|mrz|personalnumber|nik|dateofbirth|dob|rawtext|imagedata|imageurl)/i;
 
 function sanitizeDetail(
   detail?: Record<string, string | number | boolean | null | undefined>
@@ -31,7 +33,7 @@ function sanitizeDetail(
     }
     if (value === undefined) continue;
     if (typeof value === 'string') {
-      out[key] = value.slice(0, 240);
+      out[key] = scrubSensitiveText(value).slice(0, 240);
     } else {
       out[key] = value;
     }
@@ -41,7 +43,7 @@ function sanitizeDetail(
 
 /**
  * Emits single-line structured JSON security/audit logs without leaking
- * tokens, secrets, passwords, cookies, or raw uploaded file payloads.
+ * tokens, secrets, passwords, cookies, MRZ lines, or raw uploaded file payloads.
  */
 export function logSecurityEvent(input: SecurityLogEvent): void {
   const level: SecurityLogLevel = input.level || 'info';
@@ -55,10 +57,10 @@ export function logSecurityEvent(input: SecurityLogEvent): void {
     ...(input.actorEmail ? { actorEmail: String(input.actorEmail).slice(0, 180) } : {}),
     ...(input.actorRole ? { actorRole: String(input.actorRole).slice(0, 32) } : {}),
     ...(input.method ? { method: String(input.method).toUpperCase().slice(0, 12) } : {}),
-    ...(input.path ? { path: String(input.path).slice(0, 240) } : {}),
+    ...(input.path ? { path: scrubSensitiveText(String(input.path)).slice(0, 240) } : {}),
     ...(typeof input.statusCode === 'number' ? { statusCode: input.statusCode } : {}),
     ...(input.ip ? { ip: String(input.ip).slice(0, 64) } : {}),
-    ...(input.reason ? { reason: String(input.reason).slice(0, 240) } : {}),
+    ...(input.reason ? { reason: scrubSensitiveText(String(input.reason)).slice(0, 240) } : {}),
     ...(input.targetType ? { targetType: String(input.targetType).slice(0, 48) } : {}),
     ...(input.targetId !== undefined && input.targetId !== null ? { targetId: input.targetId } : {}),
   };
@@ -88,7 +90,7 @@ export function extractRequestId(headers: Record<string, unknown>): string | nul
 
 export function sanitizeErrorMessage(err: unknown): string {
   if (err instanceof Error) {
-    return err.message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]').slice(0, 300);
+    return scrubSensitiveText(err.message).slice(0, 300);
   }
-  return String(err).slice(0, 300);
+  return scrubSensitiveText(String(err)).slice(0, 300);
 }

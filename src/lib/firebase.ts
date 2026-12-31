@@ -787,6 +787,70 @@ export async function signInWithGooglePopup(): Promise<User | null> {
   }
 }
 
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIREBASE_AUTH_SETTINGS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
+
+export interface FormattedFirebaseAuthError {
+  code: string;
+  message: string;
+  isUnauthorizedDomain: boolean;
+  hostname: string;
+  projectId: string;
+  settingsUrl: string;
+}
+
+export function formatFirebaseAuthError(err: unknown): FormattedFirebaseAuthError {
+  const code = String((err as { code?: string } | null)?.code || '');
+  const rawMessage = err instanceof Error ? err.message : '';
+  const hostname =
+    typeof window !== 'undefined' ? window.location.hostname : '';
+  const isUnauthorizedDomain =
+    code === 'auth/unauthorized-domain' ||
+    rawMessage.includes('auth/unauthorized-domain');
+
+  if (isUnauthorizedDomain) {
+    return {
+      code: 'auth/unauthorized-domain',
+      isUnauthorizedDomain: true,
+      hostname,
+      projectId: FIREBASE_PROJECT_ID,
+      settingsUrl: FIREBASE_AUTH_SETTINGS_URL,
+      message: `Domain "${hostname || 'saat ini'}" belum terdaftar di Authorized domains pada Firebase project "${FIREBASE_PROJECT_ID}". Tambahkan domain tersebut di Firebase Console > Authentication > Settings > Authorized domains, lalu coba masuk kembali.`,
+    };
+  }
+
+  if (code === 'auth/network-request-failed') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      hostname,
+      projectId: FIREBASE_PROJECT_ID,
+      settingsUrl: FIREBASE_AUTH_SETTINGS_URL,
+      message: 'Koneksi ke layanan autentikasi Google gagal. Periksa jaringan internet Anda lalu coba kembali.',
+    };
+  }
+
+  if (code === 'auth/popup-blocked') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      hostname,
+      projectId: FIREBASE_PROJECT_ID,
+      settingsUrl: FIREBASE_AUTH_SETTINGS_URL,
+      message: 'Popup login diblokir oleh browser. Izinkan popup untuk situs ini lalu coba kembali.',
+    };
+  }
+
+  return {
+    code,
+    isUnauthorizedDomain: false,
+    hostname,
+    projectId: FIREBASE_PROJECT_ID,
+    settingsUrl: FIREBASE_AUTH_SETTINGS_URL,
+    message: rawMessage || 'Gagal masuk dengan Google. Silakan coba kembali.',
+  };
+}
+
 export async function signOutFirebase(): Promise<void> {
   await signOut(auth);
 }

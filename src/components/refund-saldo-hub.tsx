@@ -647,8 +647,8 @@ export function RefundSaldoHub({
       )}
 
       {/* Tabs + Search */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-2.5">
-        <div className="flex flex-wrap items-center gap-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="erp-tab-strip" role="tablist" aria-label="Refund and balance views">
           {[
             { id: "overview" as HubTab, label: "Overview & Kas/Bank" },
             { id: "clients" as HubTab, label: `Saldo Klien & Agen (${clientBalances.length})` },
@@ -659,12 +659,10 @@ export function RefundSaldoHub({
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={tab === t.id}
               onClick={() => setTab(t.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
-                tab === t.id
-                  ? "bg-[#002B8F] text-white"
-                  : "text-slate-600 hover:bg-slate-100"
-              }`}
+              className={`erp-tab-btn cursor-pointer${tab === t.id ? " active" : ""}`}
             >
               {t.label}
             </button>

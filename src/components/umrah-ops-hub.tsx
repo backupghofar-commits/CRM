@@ -1530,6 +1530,31 @@ export function UmrahOpsHub({
                   groupCode: g.groupCode,
                   name: g.name,
                 }))}
+                bookings={data.bookingsRef.map((b) => ({
+                  id: b.id,
+                  reference: b.reference,
+                  service: b.service,
+                  description: b.description,
+                  status: b.status,
+                }))}
+                passengers={data.passengers.map((p) => ({
+                  id: p.id,
+                  groupId: p.groupId ?? null,
+                  bookingId: p.bookingId ?? null,
+                  hhrPassengerId: p.hhrPassengerId ?? null,
+                  firestoreManifestId: p.firestoreManifestId ?? null,
+                  fullName: p.fullName,
+                  passportNumber: p.passportNumber ?? null,
+                  passportExpiry: p.passportExpiry ?? null,
+                  visaNumber: p.visaNumber ?? null,
+                  gender: p.gender ?? null,
+                  nationality: p.nationality ?? null,
+                  phone: p.phone ?? null,
+                  roomPreference: p.roomPreference ?? null,
+                  specialNeeds: p.specialNeeds ?? null,
+                  status: p.status,
+                }))}
+                onErpDataChanged={loadData}
                 onToast={onToast}
                 onSyncRecordsToErp={
                   canWrite
@@ -2439,7 +2464,7 @@ export function UmrahOpsHub({
                   title="No Shirkas registered yet"
                   detail="Shirkas link Saudi visa/Umrah ground providers to groups, Ziarat packages, and visa applications. Optional prerequisite: link an existing vendor record from Partners."
                   action={
-                    <button type="button" onClick={() => onNavigate("/partners")} className="btn btn-outline">
+                    <button type="button" onClick={() => onNavigate("/crm")} className="btn btn-outline">
                       View Vendor Partners
                     </button>
                   }

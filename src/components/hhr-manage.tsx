@@ -503,13 +503,18 @@ export function HhrManagePage({ tab, initialData }: { tab: ManageTab; initialDat
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex flex-wrap rounded-lg border border-slate-200 bg-white p-1">
+        <nav className="erp-tab-strip" aria-label="HHR management views">
           {TABS.map((t) => (
-            <Link key={t.key} href={t.href} className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[11px] font-bold transition ${tab === t.key ? "bg-[#1a2c48] text-white" : "text-slate-600 hover:bg-slate-50"}`}>
+            <Link
+              key={t.key}
+              href={t.href}
+              aria-current={tab === t.key ? "page" : undefined}
+              className={`erp-tab-btn${tab === t.key ? " active" : ""}`}
+            >
               <t.icon size={13} /> {t.label}
             </Link>
           ))}
-        </div>
+        </nav>
         <button type="button" onClick={() => void load()} disabled={loading} className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50">
           {loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />} Muat ulang
         </button>

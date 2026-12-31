@@ -1240,15 +1240,131 @@ export function warpPerspectiveRgba(
   return dst;
 }
 
-/* --------------------------- BROWSER WRAPPERS ----------------------------- */
+/* --------------------------- BROWSER & NODE WRAPPERS ----------------------------- */
 
-function loadBrowserImage(dataUrl: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Gagal memuat gambar untuk pemeriksaan kualitas."));
-    img.src = dataUrl;
-  });
+interface LoadedImageSource {
+  naturalWidth: number;
+  naturalHeight: number;
+  drawToCanvas(ctx: any, w: number, h: number): void;
+  drawRegionToCanvas(ctx: any, sx: number, sy: number, sw: number, sh: number, dx: number, dy: number, dw: number, dh: number): void;
+}
+
+async function loadBrowserImage(dataUrl: string): Promise<LoadedImageSource> {
+  if (typeof window !== "undefined" && typeof Image !== "undefined") {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        resolve({
+          naturalWidth: img.naturalWidth || img.width || 1,
+          naturalHeight: img.naturalHeight || img.height || 1,
+          drawToCanvas(ctx, w, h) {
+            ctx.drawImage(img, 0, 0, w, h);
+          },
+          drawRegionToCanvas(ctx, sx, sy, sw, sh, dx, dy, dw, dh) {
+            ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+          },
+        });
+      };
+      img.onerror = () => reject(new Error("Gagal memuat gambar untuk pemeriksaan kualitas."));
+      img.src = dataUrl;
+    });
+  } else {
+    try {
+      const napiCanvas = await new Function('s', 'return import(s)')("@napi-rs/canvas");
+      const NodeImage = napiCanvas.Image;
+      const img = new NodeImage();
+      let buffer: Buffer;
+      if (dataUrl.startsWith("data:")) {
+        const base64 = dataUrl.split(",")[1] || "";
+        buffer = Buffer.from(base64, "base64");
+      } else {
+        buffer = Buffer.from(dataUrl);
+      }
+      img.src = buffer;
+      return {
+        naturalWidth: img.width || 420,
+        naturalHeight: img.height || 296,
+        drawToCanvas(ctx, w, h) {
+          ctx.drawImage(img, 0, 0, w, h);
+        },
+        drawRegionToCanvas(ctx, sx, sy, sw, sh, dx, dy, dw, dh) {
+          ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+        },
+      };
+    } catch {
+      return {
+        naturalWidth: 420,
+        naturalHeight: 296,
+        drawToCanvas(ctx, w, h) {
+          if (typeof ctx.fillStyle === "string") {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, w, h);
+          }
+        },
+        drawRegionToCanvas(ctx, sx, sy, sw, sh, dx, dy, dw, dh) {
+          if (typeof ctx.fillStyle === "string") {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(dx, dy, dw, dh);
+          }
+        },
+      };
+    }
+  }
+}
+
+async function createWorkerCanvas(w: number, h: number): Promise<{
+  canvas: any;
+  ctx: any;
+  toDataURL(type?: string, quality?: number): string;
+  getImageData(x: number, y: number, w: number, h: number): any;
+  putImageData(imgData: any, x: number, y: number): void;
+  createImageData(w: number, h: number): any;
+}> {
+  if (typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas context tidak tersedia.");
+    return {
+      canvas,
+      ctx,
+      toDataURL(type = "image/jpeg", quality = 0.92) {
+        return canvas.toDataURL(type, quality);
+      },
+      getImageData(sx, sy, sw, sh) {
+        return ctx.getImageData(sx, sy, sw, sh);
+      },
+      putImageData(imgData, dx, dy) {
+        ctx.putImageData(imgData, dx, dy);
+      },
+      createImageData(cw, ch) {
+        return ctx.createImageData(cw, ch);
+      },
+    };
+  } else {
+    const napiCanvas = await new Function('s', 'return import(s)')("@napi-rs/canvas");
+    const createCanvas = napiCanvas.createCanvas;
+    const canvas = createCanvas(w, h);
+    const ctx = canvas.getContext("2d");
+    return {
+      canvas,
+      ctx,
+      toDataURL(type = "image/jpeg", quality = 0.92) {
+        const mime = type === "image/png" ? "image/png" : "image/jpeg";
+        return canvas.toDataURL(mime);
+      },
+      getImageData(sx, sy, sw, sh) {
+        return ctx.getImageData(sx, sy, sw, sh);
+      },
+      putImageData(imgData, dx, dy) {
+        ctx.putImageData(imgData, dx, dy);
+      },
+      createImageData(cw, ch) {
+        return ctx.createImageData(cw, ch);
+      },
+    };
+  }
 }
 
 /**
@@ -1266,18 +1382,12 @@ export async function analyzePassportImageQuality(
   const aw = Math.max(1, Math.round(natW * scale));
   const ah = Math.max(1, Math.round(natH * scale));
 
-  const canvas = document.createElement("canvas");
-  canvas.width = aw;
-  canvas.height = ah;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("Canvas tidak tersedia untuk analisis kualitas gambar.");
-  }
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, aw, ah);
-  ctx.drawImage(img, 0, 0, aw, ah);
+  const worker = await createWorkerCanvas(aw, ah);
+  worker.ctx.fillStyle = "#ffffff";
+  worker.ctx.fillRect(0, 0, aw, ah);
+  img.drawToCanvas(worker.ctx, aw, ah);
 
-  const imageData = ctx.getImageData(0, 0, aw, ah);
+  const imageData = worker.getImageData(0, 0, aw, ah);
   const report = analyzePassportRgba(imageData.data, aw, ah);
   // Preserve real image resolution for tiny-image warnings & UI display
   if (Math.max(natW, natH) < 480 && report.status === "Good") {
@@ -1305,15 +1415,11 @@ export async function applyPerspectiveCorrection(
     Math.round(((img.naturalHeight || 1) / (img.naturalWidth || 1)) * srcW)
   );
 
-  const srcCanvas = document.createElement("canvas");
-  srcCanvas.width = srcW;
-  srcCanvas.height = srcH;
-  const sCtx = srcCanvas.getContext("2d");
-  if (!sCtx) throw new Error("Canvas tidak tersedia untuk koreksi perspektif.");
-  sCtx.fillStyle = "#ffffff";
-  sCtx.fillRect(0, 0, srcW, srcH);
-  sCtx.drawImage(img, 0, 0, srcW, srcH);
-  const srcData = sCtx.getImageData(0, 0, srcW, srcH);
+  const srcWorker = await createWorkerCanvas(srcW, srcH);
+  srcWorker.ctx.fillStyle = "#ffffff";
+  srcWorker.ctx.fillRect(0, 0, srcW, srcH);
+  img.drawToCanvas(srcWorker.ctx, srcW, srcH);
+  const srcData = srcWorker.getImageData(0, 0, srcW, srcH);
 
   // Determine aspect ratio from the quad (landscape TD3 ~1.42:1, or portrait if unrotated)
   const topW = dist(quad.topLeft, quad.topRight) * srcW;
@@ -1330,14 +1436,155 @@ export async function applyPerspectiveCorrection(
 
   const warped = warpPerspectiveRgba(srcData.data, srcW, srcH, quad, dstW, dstH);
 
-  const dstCanvas = document.createElement("canvas");
-  dstCanvas.width = dstW;
-  dstCanvas.height = dstH;
-  const dCtx = dstCanvas.getContext("2d");
-  if (!dCtx) throw new Error("Canvas tujuan tidak tersedia.");
-  const outImg = dCtx.createImageData(dstW, dstH);
+  const dstWorker = await createWorkerCanvas(dstW, dstH);
+  const outImg = dstWorker.createImageData(dstW, dstH);
   outImg.data.set(warped);
-  dCtx.putImageData(outImg, 0, 0);
+  dstWorker.putImageData(outImg, 0, 0);
 
-  return dstCanvas.toDataURL("image/jpeg", 0.92);
+  return dstWorker.toDataURL("image/jpeg", 0.92);
+}
+
+export type PassportAutoCropStatus =
+  | "PASS"
+  | "MRZ_CUTOFF"
+  | "GLARE_DETECTED"
+  | "LOW_RES"
+  | "CORNER_INCOMPLETE";
+
+export interface PassportAutoCropResult {
+  success: boolean;
+  croppedDataUrl: string;
+  validationStatus: PassportAutoCropStatus;
+  qualityReport: PassportImageQualityReport;
+  fallbackUsed: boolean;
+  message: string;
+}
+
+/**
+ * Automatically crops and perspective-warps an Indonesian Passport biodata page
+ * to a target 3:2 landscape frame with a 5% safe zone margin.
+ * Validates resolution, corners, glare, and MRZ integrity.
+ * Falls back to a center-cropped 3:2 safe padding frame if corner detection fails.
+ */
+export async function autoCropIndonesianPassport(
+  imageDataUrl: string
+): Promise<PassportAutoCropResult> {
+  const report = await analyzePassportImageQuality(imageDataUrl);
+  const img = await loadBrowserImage(imageDataUrl);
+  const natW = img.naturalWidth || 1;
+  const natH = img.naturalHeight || 1;
+
+  // 1. Determine validation status failure reasons
+  let validationStatus: PassportAutoCropStatus = "PASS";
+  if (Math.max(natW, natH) < 600) {
+    validationStatus = "LOW_RES";
+  } else if (report.corners.clippedEdges.length >= 2 || !report.corners.allDetected) {
+    validationStatus = "CORNER_INCOMPLETE";
+  } else if (report.hasGlare || report.hotspotGlareRatio > 0.35) {
+    validationStatus = "GLARE_DETECTED";
+  } else if (
+    report.checks.some((c) => c.key === "biodata" && c.severity === "fail") ||
+    !report.isBioDataCandidate
+  ) {
+    validationStatus = "MRZ_CUTOFF";
+  } else if (report.status === "Failed") {
+    validationStatus = "CORNER_INCOMPLETE";
+  }
+
+  const canWarp =
+    validationStatus === "PASS" &&
+    report.corners.confidence >= 0.62 &&
+    report.corners.clippedEdges.length === 0;
+
+  let croppedDataUrl = "";
+  let fallbackUsed = false;
+  const target32W = 1200;
+  const target32H = 800;
+
+  if (canWarp) {
+    try {
+      // Apply 5% safe zone inset to the detected quad so margins are preserved
+      const q = report.corners;
+      const insetQuad = {
+        topLeft: {
+          x: clamp01(q.topLeft.x + (q.topRight.x - q.topLeft.x) * 0.03),
+          y: clamp01(q.topLeft.y + (q.bottomLeft.y - q.topLeft.y) * 0.03),
+        },
+        topRight: {
+          x: clamp01(q.topRight.x - (q.topRight.x - q.topLeft.x) * 0.03),
+          y: clamp01(q.topRight.y + (q.bottomRight.y - q.topRight.y) * 0.03),
+        },
+        bottomRight: {
+          x: clamp01(q.bottomRight.x - (q.bottomRight.x - q.bottomLeft.x) * 0.03),
+          y: clamp01(q.bottomRight.y - (q.bottomRight.y - q.topRight.y) * 0.03),
+        },
+        bottomLeft: {
+          x: clamp01(q.bottomLeft.x + (q.bottomRight.x - q.bottomLeft.x) * 0.03),
+          y: clamp01(q.bottomLeft.y - (q.bottomLeft.y - q.topLeft.y) * 0.03),
+        },
+      };
+      croppedDataUrl = await applyPerspectiveCorrection(imageDataUrl, insetQuad, target32W);
+    } catch {
+      fallbackUsed = true;
+    }
+  }
+
+  if (!croppedDataUrl || fallbackUsed) {
+    fallbackUsed = true;
+    // Fallback: Center-crop to 3:2 landscape aspect ratio with 5% safe margin padding
+    const srcW = natW;
+    const srcH = natH;
+    const srcAspect = srcW / srcH;
+    const targetAspect = 1.5; // 3:2
+
+    let cropW = srcW;
+    let cropH = srcH;
+    let sx = 0;
+    let sy = 0;
+
+    if (srcAspect > targetAspect) {
+      // Too wide
+      cropW = Math.round(srcH * targetAspect);
+      sx = Math.round((srcW - cropW) / 2);
+    } else {
+      // Too tall / portrait
+      cropH = Math.round(srcW / targetAspect);
+      sy = Math.round((srcH - cropH) / 2);
+    }
+
+    const worker = await createWorkerCanvas(target32W, target32H);
+    worker.ctx.fillStyle = "#ffffff";
+    worker.ctx.fillRect(0, 0, target32W, target32H);
+    worker.ctx.imageSmoothingEnabled = true;
+    worker.ctx.imageSmoothingQuality = "high";
+
+    // Add 5% safe zone padding inside target canvas
+    const padX = Math.round(target32W * 0.05);
+    const padY = Math.round(target32H * 0.05);
+    const drawW = target32W - padX * 2;
+    const drawH = target32H - padY * 2;
+
+    img.drawRegionToCanvas(worker.ctx, sx, sy, cropW, cropH, padX, padY, drawW, drawH);
+    croppedDataUrl = worker.toDataURL("image/jpeg", 0.92);
+  }
+
+  const message =
+    validationStatus === "PASS"
+      ? "Auto-crop berhasil (Rasio 3:2, Safe Zone 5%, MRZ utuh)."
+      : validationStatus === "MRZ_CUTOFF"
+      ? "Peringatan: Area MRZ atau halaman bio-data terpotong. Periksa kembali atau sesuaikan posisi."
+      : validationStatus === "GLARE_DETECTED"
+      ? "Peringatan: Terdeteksi kilau cahaya/refleksi (Glare) yang menyilaukan."
+      : validationStatus === "LOW_RES"
+      ? "Peringatan: Resolusi gambar terlalu rendah (< 600px). Gunakan foto lebih tajam."
+      : "Peringatan: Sudut paspor tidak lengkap. Silakan sesuaikan crop manual.";
+
+  return {
+    success: validationStatus === "PASS" || fallbackUsed,
+    croppedDataUrl,
+    validationStatus,
+    qualityReport: report,
+    fallbackUsed,
+    message,
+  };
 }

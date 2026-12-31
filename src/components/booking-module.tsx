@@ -6319,7 +6319,7 @@ export function BookingModule({
                       )}
                       <button
                         type="button"
-                        onClick={() => onNavigate("/partners")}
+                        onClick={() => onNavigate("/crm")}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#002B8F] hover:bg-slate-50"
                       >
                         <Users size={13} /> Kelola Partners

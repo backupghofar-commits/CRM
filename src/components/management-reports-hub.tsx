@@ -2283,7 +2283,7 @@ export function ManagementReportsHub({
           <div className="print:hidden flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() => onNavigate("/settings/access")}
+              onClick={() => onNavigate("/settings?tab=access")}
               className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-[#0f2547] hover:bg-slate-50"
             >
               Settings Audit Log →

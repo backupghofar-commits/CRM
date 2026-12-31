@@ -12,10 +12,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const LARGE_BODY_PATH_RE =
-  /^\/api\/(?:hhr\/import|hhr\/scan|storage\/scan|bookings\/master-import|bookings\/master-import\/preview|bookings\/\d+\/hotel-agreement\/scan|documents|payments|settings|settings\/new-company|exports\/)/i;
+  /^\/api\/(?:hhr\/import|hhr\/scan|storage\/scan|bookings\/master-import|bookings\/master-import\/preview|bookings\/\d+\/hotel-agreement\/scan|umrah\/passport-integration\/(?:sync|retention)|documents|payments|settings|settings\/new-company|exports\/)/i;
 
 const HEAVY_RATE_LIMIT_PATH_RE =
-  /^\/api\/(?:hhr\/import|storage\/scan|bookings\/master-import|settings\/new-company|settings\/backup)/i;
+  /^\/api\/(?:hhr\/import|storage\/scan|bookings\/master-import|umrah\/passport-integration\/(?:sync|retention)|settings\/new-company|settings\/backup)/i;
 
 function createInMemoryRateLimiter(opts: { windowMs: number; maxRequests: number; bucketName: string }) {
   const hits = new Map<string, number[]>();

@@ -100,7 +100,7 @@ const APPROVAL_SOURCE_ROUTE: Record<string, { path: string; label: string }> = {
   REFUND_APPROVAL: { path: "/payment/pay-out", label: "Pay Out" },
   VENDOR_SETTLEMENT_APPROVAL: { path: "/remittance", label: "Remittance" },
   JOURNAL_APPROVAL: { path: "/payment/accounting", label: "GL / Journals" },
-  MASTER_DATA_CHANGE_APPROVAL: { path: "/partners", label: "Partners" },
+  MASTER_DATA_CHANGE_APPROVAL: { path: "/crm", label: "CRM & Partners" },
 };
 
 export function ApprovalsOcrHub({ currentUserRole, onNavigate, onToast }: ApprovalsOcrHubProps) {
@@ -365,25 +365,31 @@ export function ApprovalsOcrHub({ currentUserRole, onNavigate, onToast }: Approv
               Role-based approvals across invoices, payments, refunds, vendor settlements, journals &amp; master data — paired with Tesseract OCR, QR scanning, duplicate detection &amp; read-only financial analysis.
             </p>
           </div>
-          <div className="flex flex-wrap gap-1.5 rounded-xl bg-slate-100 p-1">
+          <div className="erp-tab-strip" role="tablist" aria-label="Approvals and OCR views">
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === "approvals"}
               onClick={() => setTab("approvals")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold ${tab === "approvals" ? "bg-[#0f2547] text-white shadow-sm" : "text-slate-700 hover:bg-white"}`}
+              className={`erp-tab-btn${tab === "approvals" ? " active" : ""}`}
             >
               <ClipboardCheck size={13} /> Approval Queue ({approvalSummary.pending})
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === "ocr"}
               onClick={() => setTab("ocr")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold ${tab === "ocr" ? "bg-[#0f2547] text-white shadow-sm" : "text-slate-700 hover:bg-white"}`}
+              className={`erp-tab-btn${tab === "ocr" ? " active" : ""}`}
             >
               <ScanLine size={13} /> OCR &amp; QR Review ({intakes.length})
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === "assistant"}
               onClick={() => setTab("assistant")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold ${tab === "assistant" ? "bg-[#0f2547] text-white shadow-sm" : "text-slate-700 hover:bg-white"}`}
+              className={`erp-tab-btn${tab === "assistant" ? " active" : ""}`}
             >
               <Bot size={13} /> Finance Assistant
             </button>

@@ -34,11 +34,100 @@ export interface PassportMrzChecks {
   personalNoOk?: boolean | null;
 }
 
+export type PassportFieldKey =
+  | "passportNumber"
+  | "fullName"
+  | "nationality"
+  | "dateOfBirth"
+  | "gender"
+  | "placeOfBirth"
+  | "issueDate"
+  | "expiryDate"
+  | "issuingOffice"
+  | "passportType"
+  | "mrzLine1"
+  | "mrzLine2";
+
+export type PassportFieldSource = "MRZ+VIZ" | "MRZ" | "VIZ" | "MANUAL" | "NONE";
+
+export type PassportFieldConfidenceStatus =
+  | "HIGH"
+  | "MEDIUM"
+  | "LOW"
+  | "MISSING"
+  | "MISMATCH";
+
+export interface PassportFieldConfidence {
+  key: PassportFieldKey;
+  label: string;
+  value: string;
+  vizValue?: string;
+  mrzValue?: string;
+  source: PassportFieldSource;
+  confidence: number; // 0..100
+  status: PassportFieldConfidenceStatus;
+  uncertain: boolean;
+  reason?: string;
+}
+
+export interface PassportMrzVizMismatch {
+  field: PassportFieldKey;
+  label: string;
+  mrzValue: string;
+  vizValue: string;
+  note: string;
+}
+
+export type OcrExtractionStatus = "EXTRACTED" | "PARTIAL" | "NONE";
+
+export type MrzVerificationStatus =
+  | "VERIFIED"
+  | "FAILED"
+  | "MISMATCH"
+  | "UNAVAILABLE";
+
+export interface PassportVerificationStatus {
+  ocrExtracted: OcrExtractionStatus;
+  mrzVerified: MrzVerificationStatus;
+  manuallyConfirmed: boolean;
+  manuallyConfirmedAt?: string;
+}
+
+export interface OcrWordConfidenceToken {
+  text: string;
+  confidence: number; // 0..100
+}
+
+export interface PassportOcrMetrics {
+  overallConfidence?: number;
+  vizWordConfidences?: OcrWordConfidenceToken[];
+  mrzWordConfidences?: OcrWordConfidenceToken[];
+}
+
+export const PASSPORT_REQUIRED_FIELDS: Array<{
+  key: PassportFieldKey;
+  label: string;
+}> = [
+  { key: "passportNumber", label: "No. Paspor" },
+  { key: "fullName", label: "Nama Lengkap" },
+  { key: "nationality", label: "Kewarganegaraan" },
+  { key: "dateOfBirth", label: "Tgl Lahir" },
+  { key: "gender", label: "Jenis Kelamin" },
+  { key: "placeOfBirth", label: "Tempat Lahir" },
+  { key: "issueDate", label: "Tgl Terbit" },
+  { key: "expiryDate", label: "Tgl Habis Berlaku" },
+  { key: "issuingOffice", label: "Kantor Imigrasi" },
+  { key: "passportType", label: "Tipe Paspor" },
+  { key: "mrzLine1", label: "MRZ Line 1" },
+  { key: "mrzLine2", label: "MRZ Line 2" },
+];
+
 export interface PassportManifestRecord {
   id: string;
   queueItemId?: string;
   sourceFileName: string;
   sourcePageNumber?: number;
+  passportType?: string;
   passportNumber: string;
   fullName: string;
   endorsementName: string;
@@ -55,6 +144,14 @@ export interface PassportManifestRecord {
   mrzLine2: string;
   mrzValid: boolean | null;
   mrzChecks?: PassportMrzChecks;
+  ocrExtracted?: OcrExtractionStatus;
+  mrzVerified?: MrzVerificationStatus;
+  manuallyConfirmed?: boolean;
+  manuallyConfirmedAt?: string;
+  fieldConfidences?: Partial<Record<PassportFieldKey, PassportFieldConfidence>>;
+  missingFields?: PassportFieldKey[];
+  uncertainFields?: PassportFieldKey[];
+  mrzVizMismatches?: PassportMrzVizMismatch[];
   cropPhotoDataUrl?: string;
   reducedImageDataUrl?: string;
   originalBytes?: number;
@@ -62,6 +159,19 @@ export interface PassportManifestRecord {
   notes?: string;
   updatedAt: string;
   syncedToErp?: boolean;
+  /** Phase 6: OCR/MRZ baseline snapshot before manual edits + audit diff */
+  ocrBaseline?: Partial<import("./passport-integration").PassportBaselineSnapshot>;
+  manualCorrections?: import("./passport-integration").PassportManualCorrection[];
+  /** Preserved raw image Data URL in memory for archival upload to ERP DB (omitted from localStorage) */
+  originalImageDataUrl?: string;
+  /** Linked existing ERP records (umrah_passengers, bookings, visa_applications, travel_documents, ocr_document_intakes) */
+  linkedPassengerId?: number | null;
+  linkedBookingId?: number | null;
+  linkedVisaApplicationId?: number | null;
+  erpPassportVersion?: number | null;
+  erpDocumentId?: number | null;
+  erpIntakeId?: number | null;
+  erpOriginalImageUrl?: string | null;
 }
 
 export interface PassportQueueItem {
@@ -93,6 +203,7 @@ export interface PassportQueueItem {
 
 export interface PassportParsedFields {
   pageKind: PassportPageKind;
+  passportType: string;
   passportNumber: string;
   fullName: string;
   endorsementName: string;
@@ -108,11 +219,21 @@ export interface PassportParsedFields {
   mrzLine1: string;
   mrzLine2: string;
   mrzValid: boolean | null;
+  mrzStructureOk: boolean | null;
+  mrzStructureIssues: string[];
   checks: PassportMrzChecks;
+  ocrConfidence: number | null;
+  fieldConfidences: Partial<Record<PassportFieldKey, PassportFieldConfidence>>;
+  missingFields: PassportFieldKey[];
+  uncertainFields: PassportFieldKey[];
+  mrzVizMismatches: PassportMrzVizMismatch[];
+  verification: PassportVerificationStatus;
 }
 
 export const PASSPORT_MAX_FILE_BYTES = 20 * 1024 * 1024; // 20 MB
 export const PASSPORT_STORAGE_KEY = "tamima_id_passport_manifest_v1";
+export const PASSPORT_META_STORAGE_KEY = "tamima_id_passport_manifest_meta_v1";
+export const PASSPORT_LOCAL_RETENTION_MS = 24 * 60 * 60 * 1000; // 24-hour local cache TTL
 export const PASSPORT_DEFAULT_COMPRESSION: CompressionSettings = {
   quality: 0.72,
   maxDimension: 1400,
@@ -159,9 +280,10 @@ export function dataUrlToUint8Array(dataUrl: string): Uint8Array {
 
 export function normalizeNationalityCode(raw: string): string {
   const up = String(raw || "").trim().toUpperCase();
-  if (!up) return "ID";
+  if (!up) return "";
   if (
     up === "INDONESIA" ||
+    up === "INDONESIAN" ||
     up === "IDN" ||
     up === "ID" ||
     up === "WNI" ||
@@ -172,9 +294,30 @@ export function normalizeNationalityCode(raw: string): string {
   return up;
 }
 
+export function purgeLocalPassportManifestCache(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(PASSPORT_STORAGE_KEY);
+    window.localStorage.removeItem(PASSPORT_META_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal failure
+  }
+}
+
 export function loadPassportManifest(): PassportManifestRecord[] {
   if (typeof window === "undefined") return [PRELOADED_PASSPORT_RECORD];
   try {
+    const metaRaw = window.localStorage.getItem(PASSPORT_META_STORAGE_KEY);
+    if (metaRaw) {
+      const meta = JSON.parse(metaRaw) as { savedAt?: number };
+      if (
+        typeof meta?.savedAt === "number" &&
+        Date.now() - meta.savedAt > PASSPORT_LOCAL_RETENTION_MS
+      ) {
+        purgeLocalPassportManifestCache();
+        return [PRELOADED_PASSPORT_RECORD];
+      }
+    }
     const raw = window.localStorage.getItem(PASSPORT_STORAGE_KEY);
     if (!raw) return [PRELOADED_PASSPORT_RECORD];
     const parsed = JSON.parse(raw);
@@ -186,7 +329,9 @@ export function loadPassportManifest(): PassportManifestRecord[] {
       )
       .map((r) => ({
         ...r,
+        passportType: r.passportType ?? (r.mrzLine1?.startsWith("P") ? "P" : ""),
         nationality: normalizeNationalityCode(r.nationality),
+        manuallyConfirmed: Boolean(r.manuallyConfirmed),
       }));
   } catch {
     return [PRELOADED_PASSPORT_RECORD];
@@ -198,32 +343,40 @@ export function savePassportManifest(records: PassportManifestRecord[]): {
   strippedImages?: boolean;
 } {
   if (typeof window === "undefined") return { ok: false };
-  try {
-    window.localStorage.setItem(PASSPORT_STORAGE_KEY, JSON.stringify(records));
-    return { ok: true };
-  } catch {
-    // Quota exceeded: retry stripping heavy reducedImageDataUrl while keeping crop photos
+  // Never store full bio-data passport images in unencrypted browser localStorage;
+  // full originals belong strictly in PostgreSQL encrypted/role-protected archive.
+  const forStorage = records.map(
+    ({ originalImageDataUrl: _orig, reducedImageDataUrl: _red, ...rest }) => {
+      void _orig;
+      void _red;
+      return rest;
+    }
+  );
+  const stampMeta = () => {
     try {
-      const compact = records.map(({ reducedImageDataUrl: _r, ...rest }) => {
-        void _r;
+      window.localStorage.setItem(
+        PASSPORT_META_STORAGE_KEY,
+        JSON.stringify({ savedAt: Date.now() })
+      );
+    } catch {
+      // Ignore metadata quota issues
+    }
+  };
+  try {
+    window.localStorage.setItem(PASSPORT_STORAGE_KEY, JSON.stringify(forStorage));
+    stampMeta();
+    return { ok: true, strippedImages: true };
+  } catch {
+    try {
+      const textOnly = forStorage.map(({ cropPhotoDataUrl: _c, ...rest }) => {
+        void _c;
         return rest;
       });
-      window.localStorage.setItem(PASSPORT_STORAGE_KEY, JSON.stringify(compact));
+      window.localStorage.setItem(PASSPORT_STORAGE_KEY, JSON.stringify(textOnly));
+      stampMeta();
       return { ok: true, strippedImages: true };
     } catch {
-      try {
-        const textOnly = records.map(
-          ({ reducedImageDataUrl: _r, cropPhotoDataUrl: _c, ...rest }) => {
-            void _r;
-            void _c;
-            return rest;
-          }
-        );
-        window.localStorage.setItem(PASSPORT_STORAGE_KEY, JSON.stringify(textOnly));
-        return { ok: true, strippedImages: true };
-      } catch {
-        return { ok: false };
-      }
+      return { ok: false };
     }
   }
 }
@@ -500,31 +653,58 @@ const ID_MONTHS: Record<string, string> = {
   DECEMBER: "12",
 };
 
+export function isValidCalendarDate(
+  year: number,
+  month: number,
+  day: number
+): boolean {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    year < 1900 ||
+    year > 2099 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1
+  ) {
+    return false;
+  }
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDays = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day <= maxDays[month - 1];
+}
+
+function formatValidIsoDate(year: number, month: number, day: number): string {
+  if (!isValidCalendarDate(year, month, day)) return "";
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
 function parseIndoDateToken(raw: string): string {
   const s = raw.toUpperCase().replace(/[^A-Z0-9\s/-]/g, " ").trim();
   // Format: DD MMM YYYY (e.g. 12 JAN 2025 or 12 MEI 1988)
   const mWord = s.match(/\b(\d{1,2})\s+([A-Z]{3,9})\s+(\d{4})\b/);
   if (mWord) {
-    const dd = mWord[1].padStart(2, "0");
+    const ddNum = Number(mWord[1]);
     const mm = ID_MONTHS[mWord[2]] || ID_MONTHS[mWord[2].slice(0, 3)];
-    const yyyy = mWord[3];
-    if (mm && Number(dd) >= 1 && Number(dd) <= 31) {
-      return `${yyyy}-${mm}-${dd}`;
+    const yyyyNum = Number(mWord[3]);
+    if (mm) {
+      const iso = formatValidIsoDate(yyyyNum, Number(mm), ddNum);
+      if (iso) return iso;
     }
   }
   // Format: DD-MM-YYYY or DD/MM/YYYY
   const mNum = s.match(/\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b/);
   if (mNum) {
-    const dd = mNum[1].padStart(2, "0");
-    const mm = mNum[2].padStart(2, "0");
-    const yyyy = mNum[3];
-    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
-      return `${yyyy}-${mm}-${dd}`;
-    }
+    const iso = formatValidIsoDate(Number(mNum[3]), Number(mNum[2]), Number(mNum[1]));
+    if (iso) return iso;
   }
   // Format: YYYY-MM-DD
   const mIso = s.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
-  if (mIso) return `${mIso[1]}-${mIso[2]}-${mIso[3]}`;
+  if (mIso) {
+    const iso = formatValidIsoDate(Number(mIso[1]), Number(mIso[2]), Number(mIso[3]));
+    if (iso) return iso;
+  }
   return "";
 }
 
@@ -724,16 +904,16 @@ function yymmddToIso(raw: string, kind: "dob" | "expiry"): string {
   const yy = Number(digits.slice(0, 2));
   const mm = Number(digits.slice(2, 4));
   const dd = Number(digits.slice(4, 6));
-  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return "";
   const currentYY = new Date().getFullYear() % 100;
   const fullYear =
     kind === "dob" ? (yy > currentYY ? 1900 + yy : 2000 + yy) : 2000 + yy;
-  return `${fullYear}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+  return formatValidIsoDate(fullYear, mm, dd);
 }
 
 export function extractMrzTd3(text: string): {
   line1: string;
   line2: string;
+  passportType: string;
   passportNumber: string;
   fullName: string;
   nationality: string;
@@ -742,6 +922,8 @@ export function extractMrzTd3(text: string): {
   expiryDate: string;
   personalNumber: string;
   mrzValid: boolean;
+  structureOk: boolean;
+  structureIssues: string[];
   checks: {
     passportNoOk: boolean;
     dobOk: boolean;
@@ -753,7 +935,7 @@ export function extractMrzTd3(text: string): {
   const rawLines = text
     .split(/\r?\n/)
     .map(normalizeMrzLine)
-    .filter((l) => l.length >= 28);
+    .filter((l) => l.length >= 20);
 
   // Split concatenated single-line TD3 MRZ strings (e.g. 88 chars: line1 + line2 with no newline)
   const candidates: string[] = [];
@@ -807,11 +989,21 @@ export function extractMrzTd3(text: string): {
   }
   if (line1Idx === -1) return null;
 
-  let line1Raw = repairMrzLine1Chevrons(candidates[line1Idx]);
+  const rawLine1Candidate = candidates[line1Idx] || "";
+  const rawLine2Candidate = candidates[line1Idx + 1] || "";
+  if (rawLine2Candidate.length < 20) return null;
+
+  const structureIssues: string[] = [];
+  if (rawLine1Candidate.length !== 44) {
+    structureIssues.push(`Panjang MRZ Line 1 ${rawLine1Candidate.length} karakter (standar TD3: 44)`);
+  }
+  if (rawLine2Candidate.length !== 44) {
+    structureIssues.push(`Panjang MRZ Line 2 ${rawLine2Candidate.length} karakter (standar TD3: 44)`);
+  }
+
+  const line1Raw = repairMrzLine1Chevrons(rawLine1Candidate);
   const line1 = line1Raw.padEnd(44, "<").slice(0, 44);
-  const line2Raw = candidates[line1Idx + 1] || "";
-  if (line2Raw.length < 28) return null;
-  const line2Base = line2Raw.padEnd(44, "<").slice(0, 44);
+  const line2Base = rawLine2Candidate.padEnd(44, "<").slice(0, 44);
 
   // Position-aware sanitization strictly conforming to 44-char ICAO 9303 TD3
   const passportCheck = fixMrzDigits(line2Base.slice(9, 10));
@@ -859,10 +1051,30 @@ export function extractMrzTd3(text: string): {
     optionalCheck +
     compositeCheck;
 
-  // Name parsing: SELAMET<<SITI<ASIYAH -> SITI ASIYAH SELAMET
+  // Name & header parsing: SELAMET<<SITI<ASIYAH -> SITI ASIYAH SELAMET
+  const rawDocCode = line1.slice(0, 2);
+  const passportType = /^P[A-Z]$/.test(rawDocCode)
+    ? rawDocCode
+    : line1[0] === "P"
+    ? "P"
+    : "";
+  if (line1[0] !== "P") {
+    structureIssues.push(`Kode dokumen MRZ tidak valid ("${line1.slice(0, 2)}")`);
+  }
+
   const issuingState = fixMrzAlpha(line1.slice(2, 5)).replace(/<+/g, "");
+  if (!/^[A-Z]{2,3}$/.test(issuingState)) {
+    structureIssues.push("Kode negara penerbit MRZ Line 1 tidak valid");
+  }
+
   const namesRaw = line1.slice(5);
+  if (!namesRaw.includes("<<")) {
+    structureIssues.push("Pemisah nama belakang/depan '<<' tidak ditemukan pada MRZ Line 1");
+  }
   const [surnamePart = "", givenPart = ""] = namesRaw.split("<<");
+  if (/[0-9]/.test(surnamePart) || /[0-9]/.test(givenPart)) {
+    structureIssues.push("Karakter angka terdeteksi di zona nama MRZ Line 1");
+  }
   const surname = fixMrzAlpha(surnamePart).replace(/<+/g, " ").trim();
   const given = fixMrzAlpha(givenPart).replace(/<+/g, " ").trim();
   const fullName = [given, surname]
@@ -870,37 +1082,80 @@ export function extractMrzTd3(text: string): {
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
+  if (!fullName) {
+    structureIssues.push("Nama pemegang paspor pada MRZ Line 1 kosong");
+  }
 
-  // Modulo 10 / Weights 7-3-1 check digits (ICAO 9303 TD3)
-  const passportNoOk = computeIcaoCheckDigit(passportField) === passportCheck;
-  const dobOk = computeIcaoCheckDigit(dobField) === dobCheck;
-  const expiryOk = computeIcaoCheckDigit(expField) === expCheck;
-  const personalNoOk = optionalAllEmpty
-    ? optionalCheck === "<" || optionalCheck === "0"
-    : computeIcaoCheckDigit(optionalField) === optionalCheck;
-  const compositeInput =
-    line2.slice(0, 10) + line2.slice(13, 20) + line2.slice(21, 43);
-  const compositeOk = computeIcaoCheckDigit(compositeInput) === compositeCheck;
+  // Validate sex, nationality, dates, and numeric check-digit slots
+  if (!/^[MF<]$/.test(rawSex)) {
+    structureIssues.push(`Kode jenis kelamin MRZ tidak valid ("${rawSex}")`);
+  }
+  const natRaw = natField.replace(/<+/g, "");
+  if (!/^[A-Z]{2,3}$/.test(natRaw)) {
+    structureIssues.push("Kode kewarganegaraan MRZ Line 2 tidak terbaca/tidak valid");
+  }
+
+  const dateOfBirth = yymmddToIso(dobField, "dob");
+  if (!dateOfBirth) {
+    structureIssues.push(`Tanggal lahir MRZ tidak valid ("${dobField}")`);
+  }
+  const expiryDate = yymmddToIso(expField, "expiry");
+  if (!expiryDate) {
+    structureIssues.push(`Tanggal habis berlaku MRZ tidak valid ("${expField}")`);
+  }
+  if (!/^\d$/.test(passportCheck) || !/^\d$/.test(dobCheck) || !/^\d$/.test(expCheck) || !/^\d$/.test(compositeCheck)) {
+    structureIssues.push("Salah satu check digit MRZ bukan angka [0-9]");
+  }
 
   const passportNumber = passportField.replace(/<+/g, "").trim();
+  if (!passportNumber) {
+    structureIssues.push("Nomor paspor pada MRZ Line 2 kosong");
+  }
+
+  // Modulo 10 / Weights 7-3-1 check digits (ICAO 9303 TD3)
+  const passportNoOk =
+    /^\d$/.test(passportCheck) &&
+    computeIcaoCheckDigit(passportField) === passportCheck;
+  const dobOk =
+    Boolean(dateOfBirth) &&
+    /^\d$/.test(dobCheck) &&
+    computeIcaoCheckDigit(dobField) === dobCheck;
+  const expiryOk =
+    Boolean(expiryDate) &&
+    /^\d$/.test(expCheck) &&
+    computeIcaoCheckDigit(expField) === expCheck;
+  const personalNoOk = optionalAllEmpty
+    ? optionalCheck === "<" || optionalCheck === "0"
+    : /^\d$/.test(optionalCheck) &&
+      computeIcaoCheckDigit(optionalField) === optionalCheck;
+  const compositeInput =
+    line2.slice(0, 10) + line2.slice(13, 20) + line2.slice(21, 43);
+  const compositeOk =
+    /^\d$/.test(compositeCheck) &&
+    computeIcaoCheckDigit(compositeInput) === compositeCheck;
+
   const personalNumber = optionalField.replace(/<+/g, "").trim();
   const gender: "L" | "P" | "" =
     sexField === "M" ? "L" : sexField === "F" ? "P" : "";
-  const natRaw = natField.replace(/<+/g, "");
-  const natCode = natRaw || issuingState || "IDN";
-  const nationality = normalizeNationalityCode(natCode);
+  // Never fabricate nationality when MRZ nationality field is unreadable/blank
+  const nationality = normalizeNationalityCode(natRaw);
+  const structureOk = structureIssues.length === 0;
 
   return {
     line1,
     line2,
+    passportType,
     passportNumber,
     fullName,
     nationality,
     gender,
-    dateOfBirth: yymmddToIso(dobField, "dob"),
-    expiryDate: yymmddToIso(expField, "expiry"),
+    dateOfBirth,
+    expiryDate,
     personalNumber,
-    mrzValid: passportNoOk && dobOk && expiryOk && compositeOk,
+    mrzValid:
+      structureOk && passportNoOk && dobOk && expiryOk && compositeOk,
+    structureOk,
+    structureIssues,
     checks: {
       passportNoOk,
       dobOk,
@@ -937,9 +1192,9 @@ export function describeMrzTd3Breakdown(
   if (!parsed) return null;
 
   const { line1, line2, checks, mrzValid } = parsed;
-  const docType = line1.slice(0, 1) || "P";
-  const issuingCode = line1.slice(2, 5).replace(/<+/g, "") || "IDN";
-  const issuingLabel = issuingCode === "IDN" ? "Indonesia" : issuingCode;
+  const docType = parsed.passportType || line1.slice(0, 1) || "—";
+  const issuingCode = line1.slice(2, 5).replace(/<+/g, "");
+  const issuingLabel = issuingCode === "IDN" ? "Indonesia" : issuingCode || "Tidak tercantum";
   const namesPart = line1.slice(5);
   const [rawSurname = "", rawGiven = ""] = namesPart.split("<<");
   const surnameClean = rawSurname.replace(/<+$/g, "");
@@ -948,8 +1203,8 @@ export function describeMrzTd3Breakdown(
   const givenDisplay = givenClean.replace(/<+/g, " ").trim();
 
   const passportCheck = line2.slice(9, 10);
-  const natCode = line2.slice(10, 13).replace(/<+/g, "") || issuingCode;
-  const natLabel = natCode === "IDN" ? "Indonesia" : natCode;
+  const natCode = line2.slice(10, 13).replace(/<+/g, "");
+  const natLabel = natCode === "IDN" ? "Indonesia" : natCode || "Tidak tercantum";
   const dobRaw = line2.slice(13, 19);
   const dobCheck = line2.slice(19, 20);
   const sexRaw = line2.slice(20, 21);
@@ -983,7 +1238,7 @@ export function describeMrzTd3Breakdown(
     },
     {
       label: "Negara Penerbit",
-      value: issuingCode,
+      value: issuingCode || "—",
       note: issuingLabel,
     },
     {
@@ -1009,7 +1264,7 @@ export function describeMrzTd3Breakdown(
     },
     {
       label: "Kewarganegaraan",
-      value: normalizeNationalityCode(natCode),
+      value: normalizeNationalityCode(natCode) || "—",
       note: natCode === "IDN" ? "Indonesia (ID)" : natLabel,
     },
     {
@@ -1072,39 +1327,121 @@ export function detectPassportPageKind(rawText: string, hasMrz: boolean): Passpo
   return "LAINNYA";
 }
 
+function stripMrzLinesFromRawText(rawText: string): string {
+  return rawText
+    .split(/\r?\n/)
+    .filter((ln) => {
+      const compact = normalizeMrzLine(ln);
+      if (compact.length >= 24 && /^P[<CLKEI1][A-Z1]{3}/.test(compact)) return false;
+      if (
+        compact.length >= 24 &&
+        /^[A-Z0-9<]{9}[0-9OQDILZSGB][A-Z12568]{3}[0-9OQDILZSGB]{6}/.test(compact)
+      ) {
+        return false;
+      }
+      if (compact.length >= 34 && (compact.match(/</g) || []).length >= 5) return false;
+      return true;
+    })
+    .join("\n");
+}
+
+function arePassportNamesCompatible(mrzName: string, vizName: string): boolean {
+  const mTokens = tokenizePersonName(mrzName);
+  const vTokens = tokenizePersonName(vizName);
+  if (!mTokens.length || !vTokens.length) return false;
+  if (mTokens.join(" ") === vTokens.join(" ")) return true;
+
+  // Check unordered / truncated token compatibility:
+  // Every MRZ token must match a distinct VIZ token (exact, prefix for 39-char MRZ cutoff, or <=1 typo on >=4 char tokens)
+  const used = new Set<number>();
+  let matched = 0;
+  for (const mt of mTokens) {
+    let foundIdx = -1;
+    for (let i = 0; i < vTokens.length; i++) {
+      if (used.has(i)) continue;
+      const vt = vTokens[i];
+      if (
+        vt === mt ||
+        (mt.length >= 3 && vt.startsWith(mt)) ||
+        (vt.length >= 3 && mt.startsWith(vt)) ||
+        (mt.length >= 4 && vt.length >= 4 && levenshteinDistance(mt, vt) <= 1)
+      ) {
+        foundIdx = i;
+        break;
+      }
+    }
+    if (foundIdx >= 0) {
+      used.add(foundIdx);
+      matched++;
+    }
+  }
+  return matched === mTokens.length;
+}
+
+function lookupOcrWordConfidence(
+  value: string,
+  tokens: OcrWordConfidenceToken[] | undefined
+): number | null {
+  if (!value || !tokens?.length) return null;
+  const targets = tokenizePersonName(value);
+  if (!targets.length) {
+    const cleanVal = value.toUpperCase().replace(/[^A-Z0-9<]/g, "");
+    if (!cleanVal) return null;
+    const hit = tokens.find((t) => {
+      const cleanTok = t.text.toUpperCase().replace(/[^A-Z0-9<]/g, "");
+      return cleanTok && (cleanTok.includes(cleanVal) || cleanVal.includes(cleanTok));
+    });
+    return hit ? Math.round(hit.confidence) : null;
+  }
+
+  const hits: number[] = [];
+  for (const target of targets) {
+    let bestConf: number | null = null;
+    for (const tok of tokens) {
+      const cleanTok = tok.text.toUpperCase().replace(/[^A-Z0-9]+/g, "");
+      if (!cleanTok) continue;
+      if (
+        cleanTok === target ||
+        (target.length >= 4 && cleanTok.includes(target)) ||
+        (cleanTok.length >= 4 && target.includes(cleanTok))
+      ) {
+        bestConf = bestConf === null ? tok.confidence : Math.max(bestConf, tok.confidence);
+      }
+    }
+    if (bestConf !== null) hits.push(bestConf);
+  }
+  if (!hits.length) return null;
+  return Math.round(hits.reduce((a, b) => a + b, 0) / hits.length);
+}
+
 export function parseIndonesianPassportText(
   rawText: string,
-  mrzTextOverride?: string
+  mrzTextOverride?: string,
+  ocrMetrics?: PassportOcrMetrics
 ): PassportParsedFields {
   const mrz = extractMrzTd3(mrzTextOverride || "") || extractMrzTd3(rawText);
-  const lines = rawText
+  const vizText = stripMrzLinesFromRawText(rawText);
+  const vizLines = vizText
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
-  const upper = rawText.toUpperCase();
+  const vizUpper = vizText.toUpperCase();
   const pageKind = detectPassportPageKind(rawText, Boolean(mrz));
 
-  let passportNumber = mrz?.passportNumber || "";
-  let fullName = mrz?.fullName || "";
+  // ---------------- 1. INDEPENDENT VIZ EXTRACTION ----------------
+  let vizPassportType = "";
+  let vizPassportNumber = "";
+  let vizFullName = "";
   let endorsementName = "";
-  let nationality = normalizeNationalityCode(
-    mrz?.nationality || (upper.includes("INDONESIA") ? "ID" : "")
-  );
-  let gender: "L" | "P" | "" = mrz?.gender || "";
+  let vizNationality = "";
+  let vizGender: "L" | "P" | "" = "";
   let placeOfBirth = "";
-  let dateOfBirth = mrz?.dateOfBirth || "";
+  let vizDateOfBirth = "";
   let issueDate = "";
-  let expiryDate = mrz?.expiryDate || "";
+  let vizExpiryDate = "";
   let issuingOffice = "";
   let registrationNo = "";
 
-  // Passport Number fallback (e.g. X1234567, C1234567, E1234567)
-  if (!passportNumber) {
-    const pMatch = upper.match(/\b([A-Z]\d{7}|[A-Z]{2}\d{6})\b/);
-    if (pMatch) passportNumber = pMatch[1];
-  }
-
-  // Collect ALL date tokens present in the OCR text (tolerates OCR spacing/punctuation/0-O errors)
   const fixYearDigits = (y: string) =>
     y.replace(/O/g, "0").replace(/I/g, "1").replace(/L/g, "1").replace(/S/g, "5").replace(/B/g, "8");
   const fixMonthToken = (tok: string): string => {
@@ -1132,24 +1469,17 @@ export function parseIndonesianPassportText(
       const ddNum = Number(m[1]);
       const mm = fixMonthToken(m[2]);
       const yyyy = fixYearDigits(m[3]);
-      if (
-        mm &&
-        /^\d{4}$/.test(yyyy) &&
-        ddNum >= 1 &&
-        ddNum <= 31 &&
-        Number(yyyy) >= 1900 &&
-        Number(yyyy) <= 2060
-      ) {
-        push(`${yyyy}-${mm}-${String(ddNum).padStart(2, "0")}`);
+      if (mm && /^\d{4}$/.test(yyyy) && Number(yyyy) >= 1900 && Number(yyyy) <= 2060) {
+        push(formatValidIsoDate(Number(yyyy), Number(mm), ddNum));
       }
     }
     const reNum = /\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b/g;
     while ((m = reNum.exec(s)) !== null) {
-      const dd = m[1].padStart(2, "0");
-      const mm = m[2].padStart(2, "0");
-      if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
-        push(`${m[3]}-${mm}-${dd}`);
-      }
+      push(formatValidIsoDate(Number(m[3]), Number(m[2]), Number(m[1])));
+    }
+    const reIso = /\b(\d{4})-(\d{2})-(\d{2})\b/g;
+    while ((m = reIso.exec(s)) !== null) {
+      push(formatValidIsoDate(Number(m[1]), Number(m[2]), Number(m[3])));
     }
     return out;
   };
@@ -1178,24 +1508,79 @@ export function parseIndonesianPassportText(
     return parts.slice(-3).join(" ");
   };
 
-  // Extract fields line-by-line (handles wrapped labels & 2-column Indonesian e-passport rows)
-  for (let i = 0; i < lines.length; i++) {
-    const lineU = lines[i].toUpperCase();
-    const nextLine = lines[i + 1] || "";
-    const nextLine2 = lines[i + 2] || "";
-    const nextLine3 = lines[i + 3] || "";
+  const PASSPORT_NO_RE = /\b([A-Z]\d{7}|[A-Z]{2}\d{6})\b/;
+
+  for (let i = 0; i < vizLines.length; i++) {
+    const lineU = vizLines[i].toUpperCase();
+    const nextLine = vizLines[i + 1] || "";
+    const nextLine2 = vizLines[i + 2] || "";
+    const nextLine3 = vizLines[i + 3] || "";
+
+    if (!vizPassportType && /(?:JENIS\s*\/?\s*TYPE|PASSPORT\s+TYPE|\bTYPE\b)/.test(lineU)) {
+      const sameAfter = lineU.split(/(?:JENIS\s*\/?\s*TYPE|PASSPORT\s+TYPE|\bTYPE\b)[:\s/-]*/).slice(-1)[0] || "";
+      const rowPool = `${sameAfter} ${nextLine.toUpperCase()}`;
+      const mType = rowPool.match(/(?:^|\s)(P[A-Z]?)(?=\s|$)/);
+      if (mType && !/^P[A-Z]{2}/.test(mType[1])) {
+        vizPassportType = mType[1];
+      }
+    }
+
+    if (!vizPassportNumber && /(?:NO\.?\s*PASPOR|PASSPORT\s*NO)/.test(lineU)) {
+      const pool = `${lineU} ${nextLine.toUpperCase()} ${nextLine2.toUpperCase()}`;
+      const mPass = pool.match(PASSPORT_NO_RE);
+      if (mPass) vizPassportNumber = mPass[1];
+    }
 
     if (
-      !fullName &&
+      !vizFullName &&
       /(?:NAMA\s+LENGKAP|FULL\s+NAME|SURNAME\/GIVEN)/.test(lineU) &&
       !lineU.includes("PENAMBAHAN") &&
       !lineU.includes("TAMBAHAN") &&
       !lineU.includes("ADDITIONAL")
     ) {
-      const same = lineU.split(/NAMA\s+LENGKAP|FULL\s+NAME/)[1] || "";
-      const val = cleanLabelValue(same) || cleanLabelValue(nextLine);
-      if (val && val.length >= 3 && !/PASPOR|PASSPORT|KELAMIN|SEX|KEWARGANEGARAAN|NATIONALITY/.test(val)) {
-        fullName = val.toUpperCase();
+      const afterLabelRaw = (vizLines[i].split(/NAMA\s+LENGKAP(?:\s*\/\s*FULL\s+NAME)?|FULL\s+NAME/i)[1] || "")
+        .replace(/^\s*\/\s*(?:FULL\s+NAME)?/i, "");
+      const val = cleanLabelValue(afterLabelRaw) || cleanLabelValue(nextLine);
+      const cleanedName = val
+        .toUpperCase()
+        .replace(/\b(?:KEWARGANEGARAAN|NATIONALITY|JENIS|KELAMIN|SEX)\b.*$/, "")
+        .replace(/[^A-Z\s'.-]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (
+        cleanedName &&
+        cleanedName.length >= 3 &&
+        !/PASPOR|PASSPORT|KELAMIN|SEX|KEWARGANEGARAAN|NATIONALITY|INDONESIA/.test(cleanedName)
+      ) {
+        vizFullName = cleanedName;
+      }
+    }
+
+    if (!vizNationality && /(?:KEWARGANEGARAAN|NATIONALITY|KODE\s+NEGARA|COUNTRY\s+CODE)/.test(lineU)) {
+      const afterNat = cleanLabelValue(
+        lineU
+          .split(/(?:KEWARGANEGARAAN(?:\s*\/\s*NATIONALITY)?|NATIONALITY|KODE\s+NEGARA(?:\s*\/\s*COUNTRY\s+CODE)?|COUNTRY\s+CODE)/)[1]
+          || ""
+      ).replace(/^\/(?:NATIONALITY|COUNTRY\s+CODE)?\s*/, "");
+      const candidatesNat = [afterNat, cleanLabelValue(nextLine).toUpperCase()];
+      for (const cand of candidatesNat) {
+        const cleanNat = cand
+          .replace(/\b(?:NO\.?\s*PASPOR|PASSPORT\s*NO|JENIS|TYPE|TGL\.?\s*LAHIR)\b.*$/, "")
+          .replace(/\b[A-Z]\d{7}\b/g, "")
+          .trim();
+        if (!cleanNat) continue;
+        if (/\bINDONESIA\b|\bIDN\b|\bWNI\b/.test(cleanNat)) {
+          vizNationality = "ID";
+          break;
+        }
+        const mForeign = cleanNat.match(/^([A-Z]{2,20})(?:\s+[A-Z]{2,15})?$/);
+        if (
+          mForeign &&
+          !/PASPOR|PASSPORT|NATIONALITY|KEWARGANEGARAAN|COUNTRY|CODE/.test(cleanNat)
+        ) {
+          vizNationality = normalizeNationalityCode(mForeign[0]);
+          break;
+        }
       }
     }
 
@@ -1223,7 +1608,7 @@ export function parseIndonesianPassportText(
           .trim();
 
       const candidates = [
-        stripEndorseLabel(lines[i]),
+        stripEndorseLabel(vizLines[i]),
         cleanLabelValue(nextLine).toUpperCase().replace(/[^A-Z\s'./-]/g, " ").replace(/\s+/g, " ").trim(),
         cleanLabelValue(nextLine2).toUpperCase().replace(/[^A-Z\s'./-]/g, " ").replace(/\s+/g, " ").trim(),
         cleanLabelValue(nextLine3).toUpperCase().replace(/[^A-Z\s'./-]/g, " ").replace(/\s+/g, " ").trim(),
@@ -1249,61 +1634,65 @@ export function parseIndonesianPassportText(
     }
 
     if (!placeOfBirth && /(?:TEMPAT\s+LAHIR|PLACE\s+OF\s+BIRTH|TEMPAT\/TGL)/.test(lineU)) {
-      const afterLabel = lines[i].split(/(?:PLACE\s+OF\s+BIRTH|TEMPAT\s+LAHIR)[:\s]*/i)[1] || "";
+      const afterLabel = vizLines[i].split(/(?:PLACE\s+OF\s+BIRTH|TEMPAT\s+LAHIR)[:\s]*/i)[1] || "";
       const candidates = [afterLabel, nextLine, nextLine2];
       for (const cand of candidates) {
+        const compactCand = cand.replace(/\s+/g, "").toUpperCase();
+        const isMrzHeader = compactCand.length >= 24 && /^P[<CLKEI][A-Z]{3}/.test(compactCand);
         const city = pickCityTokens(cand);
-        if (city && !/^P[<CLKEI]/.test(cand.replace(/\s+/g, "").toUpperCase())) {
+        if (city && !isMrzHeader) {
           placeOfBirth = city;
           break;
         }
       }
-      if (!dateOfBirth) {
-        const poolDates = [
-          ...extractAllIsoDates(lines[i]),
-          ...extractAllIsoDates(nextLine),
-          ...extractAllIsoDates(nextLine2),
-        ];
-        if (poolDates[0]) dateOfBirth = poolDates[0];
-      }
     }
 
-    if (!gender && /(?:JENIS\s+KELAMIN|KELAMIN|SEX)/.test(lineU)) {
-      const pool = `${lineU} ${nextLine.toUpperCase()} ${nextLine2.toUpperCase()}`;
-      if (/\bL\s*\/\s*M\b/.test(pool) || /\b(?:LAKI|MALE|PRIA)\b/.test(pool)) gender = "L";
-      else if (/\bP\s*\/\s*F\b/.test(pool) || /\b(?:PEREMPUAN|FEMALE|WANITA)\b/.test(pool)) gender = "P";
-      else if (/\bP\b/.test(nextLine.toUpperCase()) || /\bF\b/.test(nextLine.toUpperCase())) gender = "P";
-      else if (/\bL\b/.test(nextLine.toUpperCase()) || /\bM\b/.test(nextLine.toUpperCase())) gender = "L";
+    if (!vizDateOfBirth && /(?:TGL\.?\s*LAHIR|TANGGAL\s+LAHIR|DATE\s+OF\s+BIRTH|TEMPAT\/TGL)/.test(lineU)) {
+      const poolDates = [
+        ...extractAllIsoDates(vizLines[i]),
+        ...extractAllIsoDates(nextLine),
+        ...extractAllIsoDates(nextLine2),
+      ];
+      if (poolDates[0]) vizDateOfBirth = poolDates[0];
+    }
+
+    if (!vizGender && /(?:JENIS\s+KELAMIN|KELAMIN|SEX)/.test(lineU)) {
+      const afterSex = lineU.split(/(?:JENIS\s+KELAMIN|KELAMIN|SEX)[:\s/-]*/).slice(-1)[0] || "";
+      const pool = `${afterSex} ${nextLine.toUpperCase()} ${nextLine2.toUpperCase()}`;
+      if (/\bL\s*\/\s*M\b/.test(pool) || /\b(?:LAKI|MALE|PRIA)\b/.test(pool)) vizGender = "L";
+      else if (/\bP\s*\/\s*F\b/.test(pool) || /\b(?:PEREMPUAN|FEMALE|WANITA)\b/.test(pool)) vizGender = "P";
+      else if (/\bP\b/.test(nextLine.toUpperCase()) || /\bF\b/.test(nextLine.toUpperCase())) vizGender = "P";
+      else if (/\bL\b/.test(nextLine.toUpperCase()) || /\bM\b/.test(nextLine.toUpperCase())) vizGender = "L";
     }
 
     if (/(?:TGL\.?\s*PENGELUARAN|TANGGAL\s+PENGELUARAN|DATE\s+OF\s+ISSUE|DIKELUARKAN\s+TGL|TGL\.?\s*TERBIT)/.test(lineU)) {
       const rowDates = [
-        ...extractAllIsoDates(lines[i]),
+        ...extractAllIsoDates(vizLines[i]),
         ...extractAllIsoDates(nextLine),
         ...extractAllIsoDates(nextLine2),
-      ].filter((d) => d !== dateOfBirth);
+      ].filter((d) => d !== vizDateOfBirth);
       if (!issueDate && rowDates.length >= 1) {
-        const nonExpiry = rowDates.find((d) => d !== expiryDate);
+        const nonExpiry = rowDates.find((d) => d !== vizExpiryDate);
         issueDate = nonExpiry || rowDates[0];
       }
-      if (!expiryDate && rowDates.length >= 2 && /(?:HABIS|EXPIRY)/.test(lineU)) {
-        expiryDate = rowDates[rowDates.length - 1];
+      if (!vizExpiryDate && rowDates.length >= 2 && /(?:HABIS|EXPIRY)/.test(lineU)) {
+        vizExpiryDate = rowDates[rowDates.length - 1];
       }
     }
 
-    if (!expiryDate && /(?:HABIS\s+BERLAKU|DATE\s+OF\s+EXPIRY|BERLAKU\s+S\.?D|EXPIRY)/.test(lineU)) {
+    if (!vizExpiryDate && /(?:HABIS\s+BERLAKU|DATE\s+OF\s+EXPIRY|BERLAKU\s+S\.?D|EXPIRY)/.test(lineU)) {
       const rowDates = [
-        ...extractAllIsoDates(lines[i]),
+        ...extractAllIsoDates(vizLines[i]),
         ...extractAllIsoDates(nextLine),
         ...extractAllIsoDates(nextLine2),
-      ];
+      ].filter((d) => d !== vizDateOfBirth && d !== issueDate);
       if (rowDates.length) {
-        expiryDate = rowDates[rowDates.length - 1];
+        vizExpiryDate = rowDates[rowDates.length - 1];
       }
     }
 
     if (!registrationNo && /(?:NO\.?\s*REG|REG\.?\s*NO|REGISTRASI)/.test(lineU)) {
-      const pool = `${lines[i]} ${nextLine} ${nextLine2}`;
+      const pool = `${vizLines[i]} ${nextLine} ${nextLine2}`;
       const mCode = pool.match(REG_CODE_RE);
       if (mCode) {
         registrationNo = mCode[1].toUpperCase();
@@ -1314,15 +1703,16 @@ export function parseIndonesianPassportText(
     }
 
     if (!issuingOffice && /(?:KANTOR\s+YANG\s+MENGELUARKAN|ISSUING\s+OFFICE|KANTOR\s+IMIGRASI|\bKANIM\b)/.test(lineU)) {
-      const block = `${lines[i]} ${nextLine} ${nextLine2}`;
+      const block = `${vizLines[i]} ${nextLine} ${nextLine2}`;
       const mKanim = block.match(/((?:KANIM|KANTOR\s+IMIGRASI)[^,\n]{2,50})/i);
       if (mKanim) {
         issuingOffice = cleanLabelValue(mKanim[1]).toUpperCase();
       } else {
-        const inline = lines[i].split(/(?:MENGELUARKAN|ISSUING\s+OFFICE|IMIGRASI)[:\s/-]*/i)[1] || "";
+        const inline = vizLines[i].split(/(?:MENGELUARKAN|ISSUING\s+OFFICE|IMIGRASI)[:\s/-]*/i)[1] || "";
         const candidates = [inline, nextLine, nextLine2, nextLine3];
         for (const cand of candidates) {
-          if (/^P[<CLKEI]/.test(cand.replace(/\s+/g, "").toUpperCase())) break;
+          const compactCand = cand.replace(/\s+/g, "").toUpperCase();
+          if (compactCand.length >= 24 && /^P[<CLKEI][A-Z]{3}/.test(compactCand)) break;
           const city = pickCityTokens(cand);
           if (city) {
             issuingOffice = city;
@@ -1333,17 +1723,25 @@ export function parseIndonesianPassportText(
     }
   }
 
-  // Fallback registration number for Indonesian e-passport codes (e.g. 1A53LF4717-BRS or 1A51LF4155ACQX)
+  // Conservative VIZ-only fallbacks (only when unambiguous in VIZ — never fabricate missing values)
+  if (!vizPassportNumber && vizUpper) {
+    const pMatch = vizUpper.match(PASSPORT_NO_RE);
+    if (pMatch) vizPassportNumber = pMatch[1];
+  }
+
+  if (!vizNationality && vizLines.some((l) => /^\s*(?:INDONESIA|WNI)\s*$/i.test(l))) {
+    vizNationality = "ID";
+  }
+
   if (!registrationNo) {
-    const mCode = upper.match(REG_CODE_RE);
-    if (mCode && mCode[1].toUpperCase() !== passportNumber) {
+    const mCode = vizUpper.match(REG_CODE_RE);
+    if (mCode && mCode[1].toUpperCase() !== vizPassportNumber && mCode[1].toUpperCase() !== (mrz?.passportNumber || "")) {
       registrationNo = mCode[1].toUpperCase();
     }
   }
 
-  // Fallback Kantor Imigrasi from the same row as the registration code (standard Indonesian layout)
   if (!issuingOffice && registrationNo) {
-    for (const ln of lines) {
+    for (const ln of vizLines) {
       if (ln.toUpperCase().includes(registrationNo)) {
         const city = pickCityTokens(ln);
         if (city) {
@@ -1354,9 +1752,8 @@ export function parseIndonesianPassportText(
     }
   }
 
-  // Fallback Tempat Lahir from the same row as the gender marker (L/M or P/F)
   if (!placeOfBirth) {
-    for (const ln of lines) {
+    for (const ln of vizLines) {
       if (/\b[LP]\s*\/\s*[MF]\b/i.test(ln)) {
         const city = pickCityTokens(ln);
         if (city) {
@@ -1367,28 +1764,40 @@ export function parseIndonesianPassportText(
     }
   }
 
-  // Cross-check ALL dates chronologically (fixes 2-column horizontal rows!)
-  const allDates = extractAllIsoDates(rawText).sort();
-  if (!dateOfBirth && allDates.length >= 1) {
-    const oldest = allDates[0];
-    if (oldest !== expiryDate && oldest !== issueDate) dateOfBirth = oldest;
+  // Cross-check VIZ dates chronologically ONLY when >= 2 VIZ dates exist or label-matched
+  const allVizDates = extractAllIsoDates(vizText).sort();
+  if (!vizDateOfBirth && allVizDates.length >= 2) {
+    const curYear = new Date().getFullYear();
+    const oldest = allVizDates[0];
+    if (
+      oldest !== vizExpiryDate &&
+      oldest !== issueDate &&
+      Number(oldest.slice(0, 4)) <= curYear
+    ) {
+      vizDateOfBirth = oldest;
+    }
   }
-  if (!expiryDate && allDates.length >= 2) {
-    expiryDate = allDates[allDates.length - 1];
+  if (!vizExpiryDate && allVizDates.length >= 2) {
+    const latest = allVizDates[allVizDates.length - 1];
+    if (latest !== vizDateOfBirth && latest !== issueDate) {
+      vizExpiryDate = latest;
+    }
   }
-  if (!issueDate && expiryDate) {
-    const expYear = Number(expiryDate.slice(0, 4));
-    const expMD = expiryDate.slice(4); // "-MM-DD"
-    const matchIssue = allDates.find((d) => {
-      if (d === expiryDate || d === dateOfBirth) return false;
+  if (!issueDate && (vizExpiryDate || mrz?.expiryDate)) {
+    const expRef = vizExpiryDate || mrz?.expiryDate || "";
+    const dobRef = vizDateOfBirth || mrz?.dateOfBirth || "";
+    const expYear = Number(expRef.slice(0, 4));
+    const expMD = expRef.slice(4);
+    const matchIssue = allVizDates.find((d) => {
+      if (d === expRef || d === dobRef) return false;
       const y = Number(d.slice(0, 4));
       return (expYear - y === 5 || expYear - y === 10) && d.slice(4) === expMD;
     });
     if (matchIssue) {
       issueDate = matchIssue;
     } else {
-      const between = allDates.find(
-        (d) => d !== dateOfBirth && d !== expiryDate && d < expiryDate
+      const between = allVizDates.find(
+        (d) => d !== dobRef && d !== expRef && (!dobRef || d > dobRef) && d < expRef
       );
       if (between) issueDate = between;
     }
@@ -1396,13 +1805,13 @@ export function parseIndonesianPassportText(
 
   // Fallback for endorsement page without explicit header phrasing
   if (pageKind === "ENDORSEMENT" && !endorsementName) {
-    const mAnak = rawText.match(/\b([A-Z][A-Z\s'.-]{3,50}(?:ANAK\s+DARI|BIN|BINTI)\s+[A-Z][A-Z\s'.-]{2,40})\b/i);
+    const mAnak = vizText.match(/\b([A-Z][A-Z\s'.-]{3,50}(?:ANAK\s+DARI|BIN|BINTI)\s+[A-Z][A-Z\s'.-]{2,40})\b/i);
     if (mAnak) {
       endorsementName = cleanLabelValue(mAnak[1]).toUpperCase();
     } else {
       const headerBanRe =
         /REPUBLIK|INDONESIA|IMIGRASI|KANTOR|PASPOR|PASSPORT|ENDORS|CATATAN|PENGESAHAN|TAMBAHAN|ADDITIONAL|ADDITION|NAMA|NAME|HALAMAN|PAGE|NO\.?\s*REG/;
-      for (const ln of lines) {
+      for (const ln of vizLines) {
         const up = ln.toUpperCase().replace(/[^A-Z\s'.-]/g, " ").replace(/\s+/g, " ").trim();
         if (!up || headerBanRe.test(up)) continue;
         if (/^[A-Z]{2,}(?:\s+[A-Z]{2,}){1,4}$/.test(up)) {
@@ -1413,8 +1822,340 @@ export function parseIndonesianPassportText(
     }
   }
 
+  // ---------------- 2. COMPARE MRZ VS VIZ DATA & PRESERVE SPELLING ----------------
+  const mrzVizMismatches: PassportMrzVizMismatch[] = [];
+  const mismatchSet = new Set<PassportFieldKey>();
+
+  const recordMismatch = (
+    field: PassportFieldKey,
+    label: string,
+    mrzValue: string,
+    vizValue: string,
+    note: string
+  ) => {
+    mismatchSet.add(field);
+    mrzVizMismatches.push({ field, label, mrzValue, vizValue, note });
+  };
+
+  if (mrz?.passportNumber && vizPassportNumber && mrz.passportNumber !== vizPassportNumber) {
+    recordMismatch(
+      "passportNumber",
+      "No. Paspor",
+      mrz.passportNumber,
+      vizPassportNumber,
+      "Nomor paspor MRZ berbeda dengan VIZ"
+    );
+  }
+
+  if (mrz?.fullName && vizFullName && !arePassportNamesCompatible(mrz.fullName, vizFullName)) {
+    recordMismatch(
+      "fullName",
+      "Nama Lengkap",
+      mrz.fullName,
+      vizFullName,
+      "Nama di MRZ berbeda dengan ejaan nama di VIZ"
+    );
+  }
+
+  if (
+    mrz?.nationality &&
+    vizNationality &&
+    normalizeNationalityCode(mrz.nationality) !== normalizeNationalityCode(vizNationality)
+  ) {
+    recordMismatch(
+      "nationality",
+      "Kewarganegaraan",
+      normalizeNationalityCode(mrz.nationality),
+      normalizeNationalityCode(vizNationality),
+      "Kewarganegaraan MRZ berbeda dengan VIZ"
+    );
+  }
+
+  if (mrz?.dateOfBirth && vizDateOfBirth && mrz.dateOfBirth !== vizDateOfBirth) {
+    recordMismatch(
+      "dateOfBirth",
+      "Tgl Lahir",
+      mrz.dateOfBirth,
+      vizDateOfBirth,
+      "Tanggal lahir MRZ berbeda dengan VIZ"
+    );
+  }
+
+  if (mrz?.expiryDate && vizExpiryDate && mrz.expiryDate !== vizExpiryDate) {
+    recordMismatch(
+      "expiryDate",
+      "Tgl Habis Berlaku",
+      mrz.expiryDate,
+      vizExpiryDate,
+      "Tanggal habis berlaku MRZ berbeda dengan VIZ"
+    );
+  }
+
+  if (mrz?.gender && vizGender && mrz.gender !== vizGender) {
+    recordMismatch(
+      "gender",
+      "Jenis Kelamin",
+      mrz.gender,
+      vizGender,
+      "Jenis kelamin MRZ berbeda dengan VIZ"
+    );
+  }
+
+  if (mrz?.passportType && vizPassportType && mrz.passportType !== vizPassportType) {
+    recordMismatch(
+      "passportType",
+      "Tipe Paspor",
+      mrz.passportType,
+      vizPassportType,
+      "Tipe dokumen MRZ berbeda dengan VIZ"
+    );
+  }
+
+  // Merge values conservatively while preserving original passport spelling
+  const passportNumber = mrz?.passportNumber || vizPassportNumber || "";
+  // Preserve VIZ original spelling whenever VIZ name is compatible with MRZ or MRZ is absent
+  const fullName = vizFullName
+    ? !mrz?.fullName || arePassportNamesCompatible(mrz.fullName, vizFullName)
+      ? vizFullName
+      : mrz.checks.compositeOk
+      ? mrz.fullName
+      : vizFullName
+    : mrz?.fullName || "";
+  const nationality = normalizeNationalityCode(mrz?.nationality || vizNationality || "");
+  const gender: "L" | "P" | "" = mrz?.gender || vizGender || "";
+  const dateOfBirth = mrz?.dateOfBirth || vizDateOfBirth || "";
+  const expiryDate = mrz?.expiryDate || vizExpiryDate || "";
+  const passportType = mrz?.passportType || vizPassportType || "";
+  const mrzLine1 = mrz?.line1 || "";
+  const mrzLine2 = mrz?.line2 || "";
+
+  // ---------------- 3. FIELD-LEVEL CONFIDENCE & UNCERTAINTY ----------------
+  const vizTokens = ocrMetrics?.vizWordConfidences;
+  const mrzTokens = ocrMetrics?.mrzWordConfidences;
+
+  const valueByKey: Record<PassportFieldKey, string> = {
+    passportNumber,
+    fullName,
+    nationality,
+    dateOfBirth,
+    gender,
+    placeOfBirth,
+    issueDate,
+    expiryDate,
+    issuingOffice,
+    passportType,
+    mrzLine1,
+    mrzLine2,
+  };
+
+  const vizValueByKey: Partial<Record<PassportFieldKey, string>> = {
+    passportNumber: vizPassportNumber,
+    fullName: vizFullName,
+    nationality: vizNationality,
+    dateOfBirth: vizDateOfBirth,
+    gender: vizGender,
+    placeOfBirth,
+    issueDate,
+    expiryDate: vizExpiryDate,
+    issuingOffice,
+    passportType: vizPassportType,
+  };
+
+  const mrzValueByKey: Partial<Record<PassportFieldKey, string>> = {
+    passportNumber: mrz?.passportNumber || "",
+    fullName: mrz?.fullName || "",
+    nationality: mrz?.nationality || "",
+    dateOfBirth: mrz?.dateOfBirth || "",
+    gender: mrz?.gender || "",
+    expiryDate: mrz?.expiryDate || "",
+    passportType: mrz?.passportType || "",
+    mrzLine1,
+    mrzLine2,
+  };
+
+  const dateLogicIssue =
+    (issueDate && dateOfBirth && issueDate <= dateOfBirth) ||
+    (expiryDate && issueDate && expiryDate <= issueDate) ||
+    (expiryDate && dateOfBirth && expiryDate <= dateOfBirth);
+
+  const fieldConfidences: Partial<Record<PassportFieldKey, PassportFieldConfidence>> = {};
+  const missingFields: PassportFieldKey[] = [];
+  const uncertainFields: PassportFieldKey[] = [];
+
+  for (const { key, label } of PASSPORT_REQUIRED_FIELDS) {
+    const val = valueByKey[key];
+    const vv = vizValueByKey[key] || "";
+    const mv = mrzValueByKey[key] || "";
+    const hasViz = Boolean(vv);
+    const hasMrz = Boolean(mv);
+
+    let source: PassportFieldSource = "NONE";
+    if (hasViz && hasMrz) source = "MRZ+VIZ";
+    else if (hasMrz) source = "MRZ";
+    else if (hasViz) source = "VIZ";
+
+    if (!val) {
+      missingFields.push(key);
+      fieldConfidences[key] = {
+        key,
+        label,
+        value: "",
+        vizValue: vv || undefined,
+        mrzValue: mv || undefined,
+        source: "NONE",
+        confidence: 0,
+        status: "MISSING",
+        uncertain: true,
+        reason: "Tidak terbaca / tidak tersedia",
+      };
+      continue;
+    }
+
+    const ocrTokenConf =
+      key === "mrzLine1" || key === "mrzLine2"
+        ? lookupOcrWordConfidence(val, mrzTokens || vizTokens)
+        : hasViz
+        ? lookupOcrWordConfidence(vv, vizTokens)
+        : lookupOcrWordConfidence(mv, mrzTokens || vizTokens);
+
+    let baseConf = 80;
+    const reasons: string[] = [];
+
+    if (mismatchSet.has(key)) {
+      baseConf = 35;
+      reasons.push(`Berbeda antara MRZ (${mv}) & VIZ (${vv})`);
+    } else if (source === "MRZ+VIZ") {
+      baseConf = 96;
+    } else if (source === "MRZ") {
+      baseConf = 90;
+    } else if (source === "VIZ") {
+      baseConf = key === "placeOfBirth" || key === "issueDate" || key === "issuingOffice" ? 84 : 76;
+    }
+
+    // Apply MRZ check-digit & structure signals
+    if (mrz) {
+      if (key === "passportNumber") {
+        if (!mrz.checks.passportNoOk) {
+          baseConf = Math.min(baseConf, 45);
+          reasons.push("Check digit nomor paspor MRZ gagal");
+        } else if (mrz.mrzValid) {
+          baseConf = Math.max(baseConf, hasViz ? 99 : 95);
+        }
+      } else if (key === "dateOfBirth") {
+        if (!mrz.checks.dobOk) {
+          baseConf = Math.min(baseConf, 45);
+          reasons.push("Check digit tanggal lahir MRZ gagal");
+        } else if (mrz.mrzValid) {
+          baseConf = Math.max(baseConf, hasViz ? 99 : 95);
+        }
+      } else if (key === "expiryDate") {
+        if (!mrz.checks.expiryOk) {
+          baseConf = Math.min(baseConf, 45);
+          reasons.push("Check digit tanggal berlaku MRZ gagal");
+        } else if (mrz.mrzValid) {
+          baseConf = Math.max(baseConf, hasViz ? 99 : 95);
+        }
+      } else if (key === "mrzLine1" || key === "mrzLine2") {
+        if (!mrz.structureOk || !mrz.mrzValid) {
+          baseConf = Math.min(baseConf, 48);
+          reasons.push(mrz.structureIssues[0] || "Check digit TD3 gagal");
+        } else {
+          baseConf = 99;
+        }
+      } else if ((key === "fullName" || key === "nationality" || key === "gender" || key === "passportType") && source !== "VIZ") {
+        if (!mrz.checks.compositeOk || !mrz.structureOk) {
+          baseConf = Math.min(baseConf, 62);
+          reasons.push("Struktur / composite check MRZ belum valid");
+        } else {
+          baseConf = Math.max(baseConf, hasViz ? 98 : 93);
+        }
+      }
+    }
+
+    if ((key === "issueDate" || key === "expiryDate" || key === "dateOfBirth") && dateLogicIssue) {
+      baseConf = Math.min(baseConf, 55);
+      reasons.push("Urutan tanggal lahir / terbit / berlaku tidak wajar");
+    }
+
+    let finalConf = baseConf;
+    if (ocrTokenConf !== null) {
+      // Weight real Tesseract confidence heavily on VIZ-only fields (no MRZ check-digit corroboration)
+      finalConf = mismatchSet.has(key)
+        ? Math.min(40, Math.round(ocrTokenConf * 0.4))
+        : source === "VIZ"
+        ? Math.round(baseConf * 0.4 + ocrTokenConf * 0.6)
+        : Math.round(baseConf * 0.65 + ocrTokenConf * 0.35);
+      if (ocrTokenConf < 70) {
+        reasons.push(`Konfidensi OCR rendah (${ocrTokenConf}%)`);
+      }
+    }
+    finalConf = Math.max(5, Math.min(100, finalConf));
+
+    const uncertain = mismatchSet.has(key) || reasons.length > 0 || finalConf < 75;
+    if (uncertain) uncertainFields.push(key);
+
+    const status: PassportFieldConfidenceStatus = mismatchSet.has(key)
+      ? "MISMATCH"
+      : finalConf >= 88
+      ? "HIGH"
+      : finalConf >= 70
+      ? "MEDIUM"
+      : "LOW";
+
+    fieldConfidences[key] = {
+      key,
+      label,
+      value: val,
+      vizValue: vv || undefined,
+      mrzValue: mv || undefined,
+      source,
+      confidence: finalConf,
+      status,
+      uncertain,
+      reason: reasons.length ? reasons.join("; ") : undefined,
+    };
+  }
+
+  // ---------------- 4. STRICT 3-WAY VERIFICATION SEPARATION ----------------
+  const populatedCount = PASSPORT_REQUIRED_FIELDS.length - missingFields.length;
+  const ocrExtracted: OcrExtractionStatus =
+    populatedCount === 0 && !endorsementName
+      ? "NONE"
+      : missingFields.length === 0
+      ? "EXTRACTED"
+      : "PARTIAL";
+
+  const mrzVerified: MrzVerificationStatus = !mrz
+    ? "UNAVAILABLE"
+    : !mrz.mrzValid || !mrz.structureOk
+    ? "FAILED"
+    : mrzVizMismatches.length > 0
+    ? "MISMATCH"
+    : "VERIFIED";
+
+  // CRITICAL: Never automatically confirm/approve documents after OCR extraction
+  const verification: PassportVerificationStatus = {
+    ocrExtracted,
+    mrzVerified,
+    manuallyConfirmed: false,
+  };
+
+  const tokenConfs = [
+    ...(ocrMetrics?.vizWordConfidences || []),
+    ...(ocrMetrics?.mrzWordConfidences || []),
+  ]
+    .map((t) => t.confidence)
+    .filter((c) => Number.isFinite(c) && c > 0);
+  const ocrConfidence =
+    typeof ocrMetrics?.overallConfidence === "number" && Number.isFinite(ocrMetrics.overallConfidence)
+      ? Math.round(ocrMetrics.overallConfidence)
+      : tokenConfs.length > 0
+      ? Math.round(tokenConfs.reduce((a, b) => a + b, 0) / tokenConfs.length)
+      : null;
+
   return {
     pageKind,
+    passportType,
     passportNumber,
     fullName,
     endorsementName,
@@ -1427,9 +2168,11 @@ export function parseIndonesianPassportText(
     issuingOffice,
     registrationNo,
     personalNumber: mrz?.personalNumber || "",
-    mrzLine1: mrz?.line1 || "",
-    mrzLine2: mrz?.line2 || "",
+    mrzLine1,
+    mrzLine2,
     mrzValid: mrz ? mrz.mrzValid : null,
+    mrzStructureOk: mrz ? mrz.structureOk : null,
+    mrzStructureIssues: mrz ? mrz.structureIssues : [],
     checks: mrz
       ? mrz.checks
       : {
@@ -1439,6 +2182,12 @@ export function parseIndonesianPassportText(
           compositeOk: null,
           personalNoOk: null,
         },
+    ocrConfidence,
+    fieldConfidences,
+    missingFields,
+    uncertainFields,
+    mrzVizMismatches,
+    verification,
   };
 }
 
@@ -1540,13 +2289,14 @@ export function findBestEndorsementMatch(
 /* ----------------------------- SAMPLE DATA -------------------------------- */
 
 export const PRELOADED_PASSPORT_ASSET_URL =
-  "/assets/aistudio/Screenshot_2026-12-30-19-51-01-635_com.mi.android.globalFileexplorer_06774b26.png";
+  "/assets/aistudio/sample_passport.webp";
 
 export const PRELOADED_PASSPORT_RECORD: PassportManifestRecord = {
   id: "preload-x5291130",
   queueItemId: "preload-q-x5291130",
   sourceFileName: "PASPOR_NUR_FALAH_SYARIF_X5291130.png",
   sourcePageNumber: 1,
+  passportType: "P",
   passportNumber: "X5291130",
   fullName: "NUR FALAH SYARIF",
   endorsementName: "",
@@ -1569,6 +2319,12 @@ export const PRELOADED_PASSPORT_RECORD: PassportManifestRecord = {
     compositeOk: true,
     personalNoOk: true,
   },
+  ocrExtracted: "EXTRACTED",
+  mrzVerified: "VERIFIED",
+  manuallyConfirmed: false,
+  missingFields: [],
+  uncertainFields: [],
+  mrzVizMismatches: [],
   notes: "Pre-load otomatis — MRZ Valid (5/5 check digit cocok)",
   updatedAt: new Date().toISOString(),
 };
@@ -1579,6 +2335,7 @@ export const SAMPLE_PASSPORT_RECORDS: PassportManifestRecord[] = [
     id: "sample-1",
     sourceFileName: "CONTOH_PASPOR_AHMAD.pdf",
     sourcePageNumber: 2,
+    passportType: "P",
     passportNumber: "C4829104",
     fullName: "AHMAD FAUZI",
     endorsementName: "AHMAD FAUZI BIN HASYIM",
@@ -1601,6 +2358,9 @@ export const SAMPLE_PASSPORT_RECORDS: PassportManifestRecord[] = [
       compositeOk: true,
       personalNoOk: true,
     },
+    ocrExtracted: "EXTRACTED",
+    mrzVerified: "VERIFIED",
+    manuallyConfirmed: false,
     originalBytes: 2_450_000,
     reducedBytes: 312_000,
     notes: "Data contoh — termasuk halaman endorsement 3 suku kata",
@@ -1610,6 +2370,7 @@ export const SAMPLE_PASSPORT_RECORDS: PassportManifestRecord[] = [
     id: "sample-2",
     sourceFileName: "CONTOH_PASPOR_SITI.jpg",
     sourcePageNumber: 1,
+    passportType: "P",
     passportNumber: "X7190342",
     fullName: "SITI NURHALIZA",
     endorsementName: "SITI NURHALIZA BINTI RAHMAN",
@@ -1632,6 +2393,9 @@ export const SAMPLE_PASSPORT_RECORDS: PassportManifestRecord[] = [
       compositeOk: true,
       personalNoOk: true,
     },
+    ocrExtracted: "EXTRACTED",
+    mrzVerified: "VERIFIED",
+    manuallyConfirmed: false,
     originalBytes: 1_890_000,
     reducedBytes: 248_000,
     notes: "Data contoh siap export CSV / ZIP",
@@ -1641,6 +2405,7 @@ export const SAMPLE_PASSPORT_RECORDS: PassportManifestRecord[] = [
     id: "sample-3",
     sourceFileName: "CONTOH_PASPOR_BUDI.pdf",
     sourcePageNumber: 2,
+    passportType: "P",
     passportNumber: "E3051928",
     fullName: "BUDI SANTOSO",
     endorsementName: "",
@@ -1663,6 +2428,9 @@ export const SAMPLE_PASSPORT_RECORDS: PassportManifestRecord[] = [
       compositeOk: true,
       personalNoOk: true,
     },
+    ocrExtracted: "EXTRACTED",
+    mrzVerified: "VERIFIED",
+    manuallyConfirmed: false,
     originalBytes: 3_120_000,
     reducedBytes: 398_000,
     notes: "Data contoh — cek masa berlaku H-6 bulan sebelum keberangkatan",
@@ -1678,9 +2446,13 @@ function escapeCsvFormula(raw: string): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-export function buildPassportManifestCsv(records: PassportManifestRecord[]): string {
+export function buildPassportManifestCsv(
+  records: PassportManifestRecord[],
+  validationMap?: Record<string, { status: string; summary: string }>
+): string {
   const headers = [
     "No",
+    "Tipe Paspor",
     "Nomor Paspor",
     "Nama Lengkap",
     "Nama Tambahan (Endorsement)",
@@ -1693,7 +2465,10 @@ export function buildPassportManifestCsv(records: PassportManifestRecord[]): str
     "Kantor Imigrasi",
     "No. Registrasi",
     "NIK / No. Opsional MRZ",
+    "Status OCR",
     "Status MRZ",
+    "Konfirmasi Manual",
+    ...(validationMap ? ["Status Validasi", "Ringkasan Validasi"] : []),
     "File Sumber",
     "Ukuran Asli (KB)",
     "Ukuran Reduced (KB)",
@@ -1701,6 +2476,7 @@ export function buildPassportManifestCsv(records: PassportManifestRecord[]): str
   ];
   const rows = records.map((r, idx) => [
     String(idx + 1),
+    r.passportType || "",
     r.passportNumber,
     r.fullName,
     r.endorsementName,
@@ -1713,11 +2489,20 @@ export function buildPassportManifestCsv(records: PassportManifestRecord[]): str
     r.issuingOffice,
     r.registrationNo,
     r.personalNumber || "",
-    r.mrzValid === true
-      ? "MRZ VALID"
-      : r.mrzValid === false
-      ? "PERLU CEK MANUAL"
-      : "MANUAL",
+    r.ocrExtracted || (r.passportNumber || r.fullName ? "EXTRACTED" : "NONE"),
+    r.mrzVerified ||
+      (r.mrzValid === true
+        ? "VERIFIED"
+        : r.mrzValid === false
+        ? "FAILED"
+        : "UNAVAILABLE"),
+    r.manuallyConfirmed ? "CONFIRMED" : "UNCONFIRMED",
+    ...(validationMap
+      ? [
+          validationMap[r.id]?.status || "",
+          validationMap[r.id]?.summary || "",
+        ]
+      : []),
     r.sourceFileName,
     r.originalBytes ? String(Math.round(r.originalBytes / 1024)) : "",
     r.reducedBytes ? String(Math.round(r.reducedBytes / 1024)) : "",

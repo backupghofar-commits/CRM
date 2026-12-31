@@ -7629,6 +7629,8 @@ apiRouter.get('/documents/:id/file', async (req, res) => {
     if (!id) return res.status(400).json({ error: 'Invalid document ID.' });
     const [doc] = await db
       .select({
+        title: documents.title,
+        documentNumber: documents.documentNumber,
         fileName: documents.fileName,
         mimeType: documents.mimeType,
         fileData: documents.fileData,
@@ -7640,6 +7642,27 @@ apiRouter.get('/documents/:id/file', async (req, res) => {
     if (!doc?.fileData || !doc.mimeType) {
       return res.status(404).json({ error: 'Stored file not found.' });
     }
+    const isPassportArchive =
+      String(doc.title || '').toUpperCase().startsWith('PASPOR ') ||
+      String(doc.documentNumber || '').toUpperCase().startsWith('PPDOC-');
+    if (isPassportArchive) {
+      const actor = getVerifiedActor(req);
+      if (actor.role === 'viewer') {
+        logSecurityEvent({
+          level: 'warn',
+          event: 'documents.passport_file.forbidden_viewer',
+          requestId: extractRequestId(req.headers),
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          targetType: 'documents',
+          targetId: id,
+        });
+        return res.status(403).json({
+          error: 'Role viewer tidak diizinkan mengakses gambar paspor asli.',
+        });
+      }
+    }
     if (!ALLOWED_OTHER_DOC_MIME.has(doc.mimeType.toLowerCase())) {
       return res.status(400).json({ error: 'Unsupported stored file type.' });
     }
@@ -7647,15 +7670,19 @@ apiRouter.get('/documents/:id/file', async (req, res) => {
       /^data:([A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/]*={0,2})$/
     );
     if (!match) return res.status(400).json({ error: 'Stored file is invalid.' });
+    const buf = Buffer.from(match[2], 'base64');
+    if (!matchesMimeMagicBytes(buf, doc.mimeType.toLowerCase())) {
+      return res.status(400).json({ error: 'Stored binary content mismatch.' });
+    }
     const name = String(doc.fileName || 'booking-document').replace(/[^a-zA-Z0-9._-]/g, '_');
     res.setHeader('Content-Type', doc.mimeType.toLowerCase());
     res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', 'sandbox');
     res.setHeader('Cache-Control', 'private, no-store');
-    res.send(Buffer.from(match[2], 'base64'));
+    res.send(buf);
   } catch (error) {
-    console.error(error);
+    console.error(sanitizeErrorMessage(error));
     res.status(500).json({ error: 'File download failed' });
   }
 });

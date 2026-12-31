@@ -17,7 +17,9 @@ import {
   rotateImageByDegrees,
   sanitizeFileStem,
   triggerBlobDownload,
+  type OcrWordConfidenceToken,
   type PassportManifestRecord,
+  type PassportOcrMetrics,
   type PassportParsedFields,
   type PassportQueueItem,
 } from "@/lib/id-passport-scanner";
@@ -185,6 +187,17 @@ export async function extractSupportedFilesFromZip(
     const safeBytes = new Uint8Array(u8.byteLength);
     safeBytes.set(u8);
     const mime = guessMimeFromExt(baseName);
+    const { validatePassportBinaryUpload, PASSPORT_MAX_CLIENT_UPLOAD_BYTES } = await import(
+      "@/lib/passport-security"
+    );
+    const check = validatePassportBinaryUpload(safeBytes, mime, {
+      maxBytes: PASSPORT_MAX_CLIENT_UPLOAD_BYTES,
+      minDim: 1,
+    });
+    if (!check.ok) {
+      skipped.push(`"${baseName}" ditolak (${check.error})`);
+      continue;
+    }
     files.push(new File([safeBytes], baseName, { type: mime }));
   }
 
@@ -701,11 +714,60 @@ function scoreMrzCandidate(parsed: PassportParsedFields): number {
  * misreads even in the middle of given names like SITI<ASIYAH or NUR<FALAH),
  * and retries alternate contrast profiles only when check digits fail.
  */
+function extractTesseractMetrics(res: {
+  data?: {
+    confidence?: number;
+    text?: string;
+    blocks?: Array<{
+      paragraphs?: Array<{
+        lines?: Array<{
+          text?: string;
+          confidence?: number;
+          words?: Array<{ text?: string; confidence?: number }>;
+        }>;
+      }>;
+    }> | null;
+  };
+} | null | undefined): { overallConfidence?: number; tokens: OcrWordConfidenceToken[] } {
+  const data = res?.data;
+  if (!data) return { tokens: [] };
+  const tokens: OcrWordConfidenceToken[] = [];
+  const overallConfidence =
+    typeof data.confidence === "number" && Number.isFinite(data.confidence)
+      ? Math.max(0, Math.min(100, Math.round(data.confidence)))
+      : undefined;
+
+  if (Array.isArray(data.blocks)) {
+    for (const blk of data.blocks) {
+      for (const para of blk.paragraphs || []) {
+        for (const ln of para.lines || []) {
+          if (typeof ln.text === "string" && typeof ln.confidence === "number") {
+            tokens.push({
+              text: ln.text.trim(),
+              confidence: Math.max(0, Math.min(100, ln.confidence)),
+            });
+          }
+          for (const w of ln.words || []) {
+            if (typeof w.text === "string" && w.text.trim() && typeof w.confidence === "number") {
+              tokens.push({
+                text: w.text.trim(),
+                confidence: Math.max(0, Math.min(100, w.confidence)),
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  return { overallConfidence, tokens };
+}
+
 async function recognizeMrzUntilValid(
   worker: TesseractWorker,
   source: HTMLImageElement | string,
   isMrzStrip: boolean,
   baseVizText: string,
+  baseVizMetrics?: PassportOcrMetrics,
   onAttempt?: (attempt: number, label: string) => void
 ): Promise<{ mrzText: string; parsed: PassportParsedFields }> {
   const attempts: Array<{ profile: MrzContrastProfile; psm: string; label: string }> = [
@@ -715,7 +777,7 @@ async function recognizeMrzUntilValid(
   ];
 
   let bestMrzText = "";
-  let bestParsed = parseIndonesianPassportText(baseVizText, "");
+  let bestParsed = parseIndonesianPassportText(baseVizText, "", baseVizMetrics);
   let bestScore = scoreMrzCandidate(bestParsed);
 
   try {
@@ -735,11 +797,22 @@ async function recognizeMrzUntilValid(
         load_system_dawg: "0",
         load_freq_dawg: "0",
       });
-      const res = await worker.recognize(dataUrl);
+      const res = await worker.recognize(dataUrl, undefined, { blocks: true });
       const rawMrz = String(res?.data?.text || "").trim();
       const geom = detectMrzChevronGeometry(canvas);
       const text = applyGeometryChevronFix(rawMrz, geom);
-      const parsed = parseIndonesianPassportText(baseVizText || text, text);
+      const mrzMeta = extractTesseractMetrics(res);
+      const combinedMetrics: PassportOcrMetrics = {
+        overallConfidence:
+          baseVizMetrics?.overallConfidence ?? mrzMeta.overallConfidence,
+        vizWordConfidences: baseVizMetrics?.vizWordConfidences,
+        mrzWordConfidences: mrzMeta.tokens,
+      };
+      const parsed = parseIndonesianPassportText(
+        baseVizText || text,
+        text,
+        combinedMetrics
+      );
       const sc = scoreMrzCandidate(parsed);
 
       if (sc > bestScore || (!bestMrzText && text)) {
@@ -796,6 +869,7 @@ export function runPassportOcr(
         img,
         true,
         "",
+        undefined,
         (attempt, label) => onProgress?.(25 + attempt * 20, label)
       );
       onProgress?.(100, parsed.mrzValid ? "MRZ Valid" : "Selesai (cek manual)");
@@ -814,15 +888,21 @@ export function runPassportOcr(
     const ocrInputUrl = prepareOcrInputDataUrl(img, imageDataUrl, 1800);
 
     onProgress?.(22, "Membaca teks halaman...");
-    const initialRes = await worker.recognize(ocrInputUrl);
+    const initialRes = await worker.recognize(ocrInputUrl, undefined, { blocks: true });
     const initialRaw = String(initialRes?.data?.text || "").trim();
-    const initialParsed = parseIndonesianPassportText(initialRaw);
+    const initialMeta = extractTesseractMetrics(initialRes);
+    const initialMetrics: PassportOcrMetrics = {
+      overallConfidence: initialMeta.overallConfidence,
+      vizWordConfidences: initialMeta.tokens,
+    };
+    const initialParsed = parseIndonesianPassportText(initialRaw, undefined, initialMetrics);
 
     let bestDeg: 0 | 90 | 180 | 270 = 0;
     let bestOcrUrl = ocrInputUrl;
     let bestRaw = initialRaw;
     let bestParsed = initialParsed;
     let bestScore = scorePassportOcrResult(initialRaw, initialParsed);
+    let bestVizMetrics: PassportOcrMetrics = initialMetrics;
 
     // Only try extra rotations when the page truly appears sideways/upside-down
     const endorsementReadable =
@@ -842,9 +922,14 @@ export function runPassportOcr(
         const deg = trialAngles[i];
         onProgress?.(34 + i * 12, `Mencoba orientasi ${deg}°...`);
         const rotatedOcrUrl = await rotateImageByDegrees(ocrInputUrl, deg);
-        const res = await worker.recognize(rotatedOcrUrl);
+        const res = await worker.recognize(rotatedOcrUrl, undefined, { blocks: true });
         const raw = String(res?.data?.text || "").trim();
-        const parsed = parseIndonesianPassportText(raw);
+        const meta = extractTesseractMetrics(res);
+        const metrics: PassportOcrMetrics = {
+          overallConfidence: meta.overallConfidence,
+          vizWordConfidences: meta.tokens,
+        };
+        const parsed = parseIndonesianPassportText(raw, undefined, metrics);
         const score = scorePassportOcrResult(raw, parsed);
 
         if (score > bestScore + 8) {
@@ -853,6 +938,7 @@ export function runPassportOcr(
           bestRaw = raw;
           bestParsed = parsed;
           bestScore = score;
+          bestVizMetrics = metrics;
         }
         if (
           bestParsed.mrzValid === true ||
@@ -887,11 +973,24 @@ export function runPassportOcr(
         bestDeg > 0 ? await loadImageFromDataUrl(bestOcrUrl) : img;
       const vizBoosted = buildVizBoostedDataUrl(vizImg);
       if (vizBoosted) {
-        const vizRes = await worker.recognize(vizBoosted);
+        const vizRes = await worker.recognize(vizBoosted, undefined, { blocks: true });
         const vizText = String(vizRes?.data?.text || "").trim();
+        const vizMeta = extractTesseractMetrics(vizRes);
         if (vizText) {
           combinedVizRaw = `${bestRaw}\n${vizText}`;
-          bestParsed = parseIndonesianPassportText(combinedVizRaw);
+          bestVizMetrics = {
+            overallConfidence:
+              bestVizMetrics.overallConfidence ?? vizMeta.overallConfidence,
+            vizWordConfidences: [
+              ...(bestVizMetrics.vizWordConfidences || []),
+              ...vizMeta.tokens,
+            ],
+          };
+          bestParsed = parseIndonesianPassportText(
+            combinedVizRaw,
+            undefined,
+            bestVizMetrics
+          );
         }
       }
     }
@@ -909,6 +1008,7 @@ export function runPassportOcr(
         boostedSource,
         false,
         combinedVizRaw,
+        bestVizMetrics,
         (attempt, label) => onProgress?.(72 + attempt * 8, label)
       );
       mrzText = mrzOutcome.mrzText;

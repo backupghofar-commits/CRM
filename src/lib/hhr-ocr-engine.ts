@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -84,9 +85,17 @@ let idleTimer: ReturnType<typeof setTimeout> | null = null;
 function getWorker(): Promise<TessWorker> {
   if (!workerPromise) {
     const { createWorker } = runtimeRequire("tesseract.js") as { createWorker: (langs: string, oem: number, options: Record<string, unknown>) => Promise<TessWorker> };
-    const langPath = path.join(process.cwd(), "node_modules", "@tesseract.js-data", "eng", "4.0.0_best_int");
+    const localLangDir = path.join(process.cwd(), "node_modules", "@tesseract.js-data", "eng", "4.0.0_best_int");
+    const hasLocal = fs.existsSync(path.join(localLangDir, `${LANG}.traineddata.gz`));
+    const langPath = hasLocal
+      ? localLangDir
+      : "https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int";
+    const cacheDir = path.join(os.tmpdir(), "tamima-tesseract");
+    if (!hasLocal) {
+      fs.mkdirSync(cacheDir, { recursive: true });
+    }
     workerPromise = createWorker(LANG, 1, {
-      langPath, gzip: true, cachePath: path.join(os.tmpdir(), "tamima-tesseract"), cacheMethod: "none",
+      langPath, gzip: true, cachePath: cacheDir, cacheMethod: hasLocal ? "none" : "write",
       errorHandler: () => undefined, logger: () => undefined,
     }).catch((error) => { workerPromise = null; throw error; });
   }

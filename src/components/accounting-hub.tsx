@@ -821,20 +821,20 @@ export function AccountingHub({
 
       {/* Main Navigation Tabs */}
       <div className="panel" style={{ padding: "10px 14px", display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-        <div className="segmented" style={{ margin: 0 }}>
-          <button type="button" className={activeTab === "reports" ? "selected" : ""} onClick={() => setActiveTab("reports")}>
+        <div className="erp-tab-strip" role="tablist" aria-label="Accounting hub views">
+          <button type="button" role="tab" aria-selected={activeTab === "reports"} className={`erp-tab-btn${activeTab === "reports" ? " active" : ""}`} onClick={() => setActiveTab("reports")}>
             10 Laporan Keuangan
           </button>
-          <button type="button" className={activeTab === "statements" ? "selected" : ""} onClick={() => setActiveTab("statements")}>
+          <button type="button" role="tab" aria-selected={activeTab === "statements"} className={`erp-tab-btn${activeTab === "statements" ? " active" : ""}`} onClick={() => setActiveTab("statements")}>
             Statements &amp; Recon
           </button>
-          <button type="button" className={activeTab === "journals" ? "selected" : ""} onClick={() => setActiveTab("journals")}>
+          <button type="button" role="tab" aria-selected={activeTab === "journals"} className={`erp-tab-btn${activeTab === "journals" ? " active" : ""}`} onClick={() => setActiveTab("journals")}>
             Jurnal &amp; General Ledger
           </button>
-          <button type="button" className={activeTab === "bank-recon" ? "selected" : ""} onClick={() => setActiveTab("bank-recon")}>
+          <button type="button" role="tab" aria-selected={activeTab === "bank-recon"} className={`erp-tab-btn${activeTab === "bank-recon" ? " active" : ""}`} onClick={() => setActiveTab("bank-recon")}>
             Bank Reconciliation
           </button>
-          <button type="button" className={activeTab === "fx-periods" ? "selected" : ""} onClick={() => setActiveTab("fx-periods")}>
+          <button type="button" role="tab" aria-selected={activeTab === "fx-periods"} className={`erp-tab-btn${activeTab === "fx-periods" ? " active" : ""}`} onClick={() => setActiveTab("fx-periods")}>
             FX Revaluasi &amp; Periode
           </button>
         </div>

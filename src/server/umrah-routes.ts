@@ -1,14 +1,19 @@
 import { Router } from 'express';
-import { asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, lt, sql } from 'drizzle-orm';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { db } from '../db/index.ts';
 import {
   bookings,
+  documents,
   hhrBookings,
   hhrPassengers,
   hhrTickets,
+  ocrDocumentIntakes,
   parties,
+  travelDocAuditLogs,
+  travelDocuments,
   umrahBusAssignments,
   umrahBuses,
   umrahFlights,
@@ -20,6 +25,7 @@ import {
   umrahRoomAssignments,
   umrahRooms,
   umrahShirkas,
+  visaApplications,
 } from '../db/schema.ts';
 import { getSettings } from '../lib/finance.ts';
 import { DEFAULT_HOTEL_MASTER } from '../lib/hotel-master.ts';
@@ -32,12 +38,32 @@ import {
   validateRoomAssignment,
   type UmrahRoomType,
 } from '../lib/umrah-ops.ts';
+import {
+  buildPassengerNonDestructiveUpdate,
+  normalizeErpGender,
+  normalizePassportNumberKey,
+  normalizePersonNameKey,
+  resolvePassengerForPassportSync,
+  type ExistingErpPassengerRef,
+  type PassportManualCorrection,
+} from '../lib/passport-integration.ts';
+import { normalizeNationalityCode, parsePassportDateInput } from '../lib/id-passport-scanner.ts';
+import {
+  ALLOWED_PASSPORT_IMAGE_MIMES,
+  DEFAULT_PASSPORT_RETENTION_DAYS,
+  PASSPORT_MAX_ARCHIVE_BYTES,
+  maskMrzLine,
+  maskPassportNumber,
+  validatePassportBinaryUpload,
+} from '../lib/passport-security.ts';
+import { ensureTravelDocsSchema } from './travel-docs-routes.ts';
 import { getVerifiedActor, requireRole } from '../middleware/auth.ts';
 import { extractRequestId, logSecurityEvent } from '../lib/security-log.ts';
 
 export const umrahRouter = Router();
 
 let umrahInitPromise: Promise<void> | null = null;
+let ocrIntakesInitPromise: Promise<void> | null = null;
 
 function parseId(raw: unknown): number | null {
   const n = Number(raw);
@@ -553,19 +579,44 @@ umrahRouter.patch('/passengers/:id', requireRole('admin', 'finance', 'staff'), a
     const b = req.body || {};
     const [existing] = await db.select().from(umrahPassengers).where(eq(umrahPassengers.id, id));
     if (!existing) throw new UmrahHttpError(404, 'Passenger not found.');
+    const nextPassport =
+      b.passportNumber !== undefined
+        ? cleanText(b.passportNumber, 60)?.toUpperCase() || null
+        : existing.passportNumber;
+    const nextFullName =
+      b.fullName !== undefined ? cleanText(b.fullName, 180) || existing.fullName : existing.fullName;
+    const nextExpiry =
+      b.passportExpiry !== undefined ? isoDateOrNull(b.passportExpiry) : existing.passportExpiry;
+    const nextNationality =
+      b.nationality !== undefined ? cleanText(b.nationality, 80) : existing.nationality;
+
+    if (nextPassport) {
+      const normalizedNextPp = normalizePassportNumberKey(nextPassport);
+      const conflictCandidates = await db
+        .select({ id: umrahPassengers.id, fullName: umrahPassengers.fullName, passportNumber: umrahPassengers.passportNumber })
+        .from(umrahPassengers);
+      const dupOwner = conflictCandidates.find(
+        (p) => p.id !== id && normalizePassportNumberKey(p.passportNumber) === normalizedNextPp
+      );
+      if (dupOwner) {
+        throw new UmrahHttpError(
+          409,
+          `No. Paspor ${nextPassport} sudah digunakan oleh jamaah #${dupOwner.id} (${dupOwner.fullName}).`
+        );
+      }
+    }
+
     const [row] = await db
       .update(umrahPassengers)
       .set({
         ...(b.groupId !== undefined ? { groupId: parseId(b.groupId) } : {}),
         ...(b.bookingId !== undefined ? { bookingId: parseId(b.bookingId) } : {}),
-        ...(b.fullName !== undefined ? { fullName: cleanText(b.fullName, 180) || existing.fullName } : {}),
-        ...(b.passportNumber !== undefined
-          ? { passportNumber: cleanText(b.passportNumber, 60)?.toUpperCase() || null }
-          : {}),
-        ...(b.passportExpiry !== undefined ? { passportExpiry: isoDateOrNull(b.passportExpiry) } : {}),
+        fullName: nextFullName,
+        passportNumber: nextPassport,
+        passportExpiry: nextExpiry,
         ...(b.visaNumber !== undefined ? { visaNumber: cleanText(b.visaNumber, 60) } : {}),
         ...(b.gender !== undefined ? { gender: b.gender === 'M' || b.gender === 'F' ? b.gender : null } : {}),
-        ...(b.nationality !== undefined ? { nationality: cleanText(b.nationality, 80) } : {}),
+        nationality: nextNationality,
         ...(b.phone !== undefined ? { phone: cleanText(b.phone, 40) } : {}),
         ...(b.roomPreference !== undefined ? { roomPreference: cleanText(b.roomPreference, 40) } : {}),
         ...(b.specialNeeds !== undefined ? { specialNeeds: cleanText(b.specialNeeds, 1000) } : {}),
@@ -577,6 +628,31 @@ umrahRouter.patch('/passengers/:id', requireRole('admin', 'finance', 'staff'), a
       })
       .where(eq(umrahPassengers.id, id))
       .returning();
+
+    // Non-destructively keep linked Visa Applications in sync when passport metadata changes
+    const passportFieldsChanged =
+      nextFullName !== existing.fullName ||
+      nextPassport !== existing.passportNumber ||
+      nextExpiry !== existing.passportExpiry ||
+      nextNationality !== existing.nationality;
+    if (passportFieldsChanged) {
+      try {
+        await ensureTravelDocsSchema();
+        await db
+          .update(visaApplications)
+          .set({
+            applicantName: nextFullName,
+            passportNumber: nextPassport,
+            passportExpiry: nextExpiry,
+            nationality: nextNationality,
+            updatedAt: new Date(),
+          })
+          .where(eq(visaApplications.passengerId, id));
+      } catch {
+        // Non-fatal if travel_docs tables aren't initialized yet
+      }
+    }
+
     res.json({ passenger: row });
   } catch (err) {
     sendError(res, err, 'Unable to update passenger.');
@@ -1193,3 +1269,1285 @@ umrahRouter.delete('/costs/:id', requireRole('admin', 'finance'), async (req, re
     sendError(res, err, 'Unable to delete operational cost.');
   }
 });
+
+// ---------------------------------------------------------------------------
+// PHASE 6: PASSPORT DATA INTEGRATION (Passengers, Visa Apps, Bookings, Archive)
+// ---------------------------------------------------------------------------
+async function ensureOcrIntakesTable(): Promise<void> {
+  if (!ocrIntakesInitPromise) {
+    ocrIntakesInitPromise = (async () => {
+      const check = await db.execute(sql`
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = 'public'
+          AND table_name = 'ocr_document_intakes'
+      `);
+      const exists = ((check as any)?.rows || []).length > 0;
+      if (!exists) {
+        const candidates = [
+          resolve(process.cwd(), 'migrations/0004_approvals_ocr.sql'),
+          resolve(process.cwd(), '../migrations/0004_approvals_ocr.sql'),
+        ];
+        let ddl = '';
+        for (const p of candidates) {
+          try {
+            ddl = readFileSync(p, 'utf8');
+            if (ddl.trim()) break;
+          } catch {
+            // Try next candidate path
+          }
+        }
+        if (ddl.trim()) {
+          await db.execute(sql.raw(ddl));
+        }
+      }
+    })().catch((err) => {
+      ocrIntakesInitPromise = null;
+      throw err;
+    });
+  }
+  await ocrIntakesInitPromise;
+}
+
+function getPassportRetentionDays(): number {
+  const raw = Number(process.env.PASSPORT_RETENTION_DAYS ?? DEFAULT_PASSPORT_RETENTION_DAYS);
+  if (!Number.isFinite(raw) || raw < 1) return DEFAULT_PASSPORT_RETENTION_DAYS;
+  return Math.min(3650, Math.round(raw));
+}
+
+function decodePassportDataUrlImage(dataUrl: unknown): {
+  mimeType: string;
+  base64: string;
+  bytes: Buffer;
+  sha256Hex: string;
+  normalizedDataUrl: string;
+  width?: number;
+  height?: number;
+} | null {
+  const raw = String(dataUrl ?? '').trim();
+  if (!raw) return null;
+  const m = raw.match(
+    /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i
+  );
+  if (!m) {
+    throw new UmrahHttpError(400, 'Format gambar paspor asli tidak valid (gunakan JPG, PNG, atau WEBP).');
+  }
+  const mimeType = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
+  if (!ALLOWED_PASSPORT_IMAGE_MIMES.has(mimeType)) {
+    throw new UmrahHttpError(400, 'Tipe file paspor asli harus JPG, PNG, atau WEBP.');
+  }
+  const base64 = m[2].replace(/\s+/g, '');
+  const bytes = Buffer.from(base64, 'base64');
+  const check = validatePassportBinaryUpload(bytes, mimeType, {
+    maxBytes: PASSPORT_MAX_ARCHIVE_BYTES,
+    requireRasterImage: true,
+    minDim: 1,
+  });
+  if (!check.ok) {
+    throw new UmrahHttpError(400, check.error);
+  }
+  const sha256Hex = createHash('sha256').update(bytes).digest('hex');
+  return {
+    mimeType: check.mimeType,
+    base64,
+    bytes,
+    sha256Hex,
+    normalizedDataUrl: `data:${check.mimeType};base64,${base64}`,
+    width: check.width,
+    height: check.height,
+  };
+}
+
+function makeIntegrationCode(prefix: string): string {
+  const ts = Date.now().toString(36).toUpperCase().slice(-5);
+  const rand = randomUUID().slice(0, 6).toUpperCase();
+  return `${prefix}-${ts}${rand}`;
+}
+
+function safeParseIntegrationJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+umrahRouter.get(
+  '/passport-integration/context',
+  requireRole('admin', 'finance', 'staff', 'viewer'),
+  async (req, res) => {
+    try {
+      await ensureUmrahSchema();
+      await ensureTravelDocsSchema();
+      await ensureOcrIntakesTable();
+
+      const actor = getVerifiedActor(req);
+      const isViewer = actor.role === 'viewer';
+      const retentionPolicyDays = getPassportRetentionDays();
+
+      const [
+        passengers,
+        groups,
+        bookingRows,
+        visaApps,
+        passportVersions,
+        passportIntakes,
+        auditLogs,
+      ] = await Promise.all([
+        db
+          .select()
+          .from(umrahPassengers)
+          .orderBy(asc(umrahPassengers.fullName)),
+        db
+          .select({
+            id: umrahGroups.id,
+            groupCode: umrahGroups.groupCode,
+            name: umrahGroups.name,
+            bookingId: umrahGroups.bookingId,
+            shirkaId: umrahGroups.shirkaId,
+            departureDate: umrahGroups.departureDate,
+            returnDate: umrahGroups.returnDate,
+            status: umrahGroups.status,
+          })
+          .from(umrahGroups)
+          .orderBy(desc(umrahGroups.departureDate), desc(umrahGroups.id)),
+        db
+          .select({
+            id: bookings.id,
+            reference: bookings.reference,
+            service: bookings.service,
+            description: bookings.description,
+            clientId: bookings.clientId,
+            status: bookings.status,
+            invoiceDate: bookings.invoiceDate,
+          })
+          .from(bookings)
+          .orderBy(desc(bookings.id))
+          .limit(500),
+        db
+          .select({
+            id: visaApplications.id,
+            applicationCode: visaApplications.applicationCode,
+            bookingId: visaApplications.bookingId,
+            passengerId: visaApplications.passengerId,
+            applicantName: visaApplications.applicantName,
+            passportNumber: visaApplications.passportNumber,
+            passportExpiry: visaApplications.passportExpiry,
+            nationality: visaApplications.nationality,
+            visaType: visaApplications.visaType,
+            mofaNumber: visaApplications.mofaNumber,
+            visaNumber: visaApplications.visaNumber,
+            status: visaApplications.status,
+            updatedAt: visaApplications.updatedAt,
+          })
+          .from(visaApplications)
+          .orderBy(desc(visaApplications.id))
+          .limit(500),
+        db
+          .select()
+          .from(travelDocuments)
+          .where(eq(travelDocuments.docCategory, 'PASSPORT'))
+          .orderBy(desc(travelDocuments.id))
+          .limit(500),
+        isViewer
+          ? Promise.resolve([])
+          : db
+              .select({
+                id: ocrDocumentIntakes.id,
+                intakeCode: ocrDocumentIntakes.intakeCode,
+                fileSha256: ocrDocumentIntakes.fileSha256,
+                originalFileName: ocrDocumentIntakes.originalFileName,
+                mimeType: ocrDocumentIntakes.mimeType,
+                fileSizeBytes: ocrDocumentIntakes.fileSizeBytes,
+                pgDocumentId: ocrDocumentIntakes.pgDocumentId,
+                linkedBookingId: ocrDocumentIntakes.linkedBookingId,
+                extractedFieldsJson: ocrDocumentIntakes.extractedFieldsJson,
+                correctedFieldsJson: ocrDocumentIntakes.correctedFieldsJson,
+                reviewStatus: ocrDocumentIntakes.reviewStatus,
+                reviewedByEmail: ocrDocumentIntakes.reviewedByEmail,
+                reviewedAt: ocrDocumentIntakes.reviewedAt,
+                createdAt: ocrDocumentIntakes.createdAt,
+              })
+              .from(ocrDocumentIntakes)
+              .where(eq(ocrDocumentIntakes.documentClass, 'PASSPORT'))
+              .orderBy(desc(ocrDocumentIntakes.id))
+              .limit(250),
+        isViewer
+          ? Promise.resolve([])
+          : db
+              .select()
+              .from(travelDocAuditLogs)
+              .where(
+                inArray(travelDocAuditLogs.entityType, [
+                  'PASSPORT_INTEGRATION',
+                  'TRAVEL_DOCUMENT',
+                  'VISA_APPLICATION',
+                  'UMRAH_PASSENGER',
+                ])
+              )
+              .orderBy(desc(travelDocAuditLogs.id))
+              .limit(200),
+      ]);
+
+      res.json({
+        actorRole: actor.role,
+        canViewRawPassportImages: !isViewer,
+        retentionPolicyDays,
+        passengers: isViewer
+          ? passengers.map((p) => ({
+              ...p,
+              passportNumber: p.passportNumber ? maskPassportNumber(p.passportNumber) : null,
+            }))
+          : passengers,
+        groups,
+        bookings: bookingRows,
+        visaApplications: isViewer
+          ? visaApps.map((v) => ({
+              ...v,
+              passportNumber: maskPassportNumber(v.passportNumber),
+            }))
+          : visaApps,
+        passportVersions: isViewer
+          ? passportVersions.map((d) => ({
+              ...d,
+              documentNumber: d.documentNumber ? maskPassportNumber(d.documentNumber) : null,
+              fileUrl: null,
+            }))
+          : passportVersions,
+        passportIntakes: passportIntakes.map((row) => ({
+          id: row.id,
+          intakeCode: row.intakeCode,
+          fileSha256: row.fileSha256,
+          originalFileName: row.originalFileName,
+          mimeType: row.mimeType,
+          fileSizeBytes: row.fileSizeBytes,
+          pgDocumentId: row.pgDocumentId,
+          linkedBookingId: row.linkedBookingId,
+          extractedFields: safeParseIntegrationJson(row.extractedFieldsJson, {}),
+          correctedFields: safeParseIntegrationJson(row.correctedFieldsJson, null),
+          reviewStatus: row.reviewStatus,
+          reviewedByEmail: row.reviewedByEmail,
+          reviewedAt: row.reviewedAt,
+          createdAt: row.createdAt,
+          imageUrl: row.pgDocumentId
+            ? `/api/documents/${row.pgDocumentId}/file`
+            : `/api/umrah/passport-integration/image/${row.id}`,
+        })),
+        auditLogs,
+      });
+    } catch (err) {
+      sendError(res, err, 'Unable to load passport integration context.');
+    }
+  }
+);
+
+umrahRouter.get(
+  '/passport-integration/image/:intakeId',
+  requireRole('admin', 'finance', 'staff'),
+  async (req, res) => {
+    try {
+      await ensureOcrIntakesTable();
+      const intakeId = parseId(req.params.intakeId);
+      if (!intakeId) throw new UmrahHttpError(400, 'Invalid passport archive ID.');
+      const [row] = await db
+        .select({
+          originalFileName: ocrDocumentIntakes.originalFileName,
+          mimeType: ocrDocumentIntakes.mimeType,
+          originalDataBase64: ocrDocumentIntakes.originalDataBase64,
+        })
+        .from(ocrDocumentIntakes)
+        .where(eq(ocrDocumentIntakes.id, intakeId))
+        .limit(1);
+
+      if (!row?.originalDataBase64 || !row.mimeType) {
+        throw new UmrahHttpError(404, 'Original passport image archive not found.');
+      }
+      const mime = row.mimeType.toLowerCase();
+      if (!ALLOWED_PASSPORT_IMAGE_MIMES.has(mime)) {
+        throw new UmrahHttpError(400, 'Unsupported passport archive MIME type.');
+      }
+      const bytes = Buffer.from(row.originalDataBase64, 'base64');
+      const check = validatePassportBinaryUpload(bytes, mime, {
+        maxBytes: PASSPORT_MAX_ARCHIVE_BYTES,
+        requireRasterImage: true,
+        minDim: 1,
+      });
+      if (!check.ok) {
+        throw new UmrahHttpError(400, 'Arsip gambar paspor tidak lolos verifikasi biner.');
+      }
+      const safeName = String(row.originalFileName || 'passport-original.jpg').replace(
+        /[^a-zA-Z0-9._-]/g,
+        '_'
+      );
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', 'sandbox');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(bytes);
+    } catch (err) {
+      sendError(res, err, 'Unable to load preserved passport image.');
+    }
+  }
+);
+
+umrahRouter.post(
+  '/passport-integration/retention/purge',
+  requireRole('admin'),
+  async (req, res) => {
+    try {
+      await ensureUmrahSchema();
+      await ensureTravelDocsSchema();
+      await ensureOcrIntakesTable();
+
+      const actor = getVerifiedActor(req);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const defaultDays = getPassportRetentionDays();
+      const rawDays = body.olderThanDays != null ? Number(body.olderThanDays) : defaultDays;
+      if (!Number.isFinite(rawDays) || rawDays < 1 || rawDays > 3650) {
+        throw new UmrahHttpError(400, 'olderThanDays harus di antara 1 sampai 3650 hari.');
+      }
+      const olderThanDays = Math.round(rawDays);
+      const dryRun = Boolean(body.dryRun);
+      const includeSupersededOnly = body.includeSupersededOnly !== false;
+      const cutoffDate = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000);
+
+      const purgeOutcome = await db.transaction(async (tx) => {
+        const [activeDocs, candidateIntakes, candidateDocs] = await Promise.all([
+          tx
+            .select({
+              id: travelDocuments.id,
+              pgDocumentId: travelDocuments.pgDocumentId,
+              fileSha256: travelDocuments.fileUrl,
+            })
+            .from(travelDocuments)
+            .where(and(eq(travelDocuments.docCategory, 'PASSPORT'), eq(travelDocuments.isLatest, true))),
+          tx
+            .select({
+              id: ocrDocumentIntakes.id,
+              intakeCode: ocrDocumentIntakes.intakeCode,
+              pgDocumentId: ocrDocumentIntakes.pgDocumentId,
+              createdAt: ocrDocumentIntakes.createdAt,
+            })
+            .from(ocrDocumentIntakes)
+            .where(
+              and(
+                eq(ocrDocumentIntakes.documentClass, 'PASSPORT'),
+                lt(ocrDocumentIntakes.createdAt, cutoffDate)
+              )
+            ),
+          tx
+            .select({
+              id: documents.id,
+              documentNumber: documents.documentNumber,
+              title: documents.title,
+              supersededByDocumentId: documents.supersededByDocumentId,
+              createdAt: documents.createdAt,
+            })
+            .from(documents)
+            .where(
+              and(
+                isNotNull(documents.fileData),
+                isNotNull(documents.supersededByDocumentId),
+                lt(documents.createdAt, cutoffDate)
+              )
+            ),
+        ]);
+
+        const activePgIds = new Set(
+          activeDocs.map((d) => d.pgDocumentId).filter((v): v is number => typeof v === 'number')
+        );
+
+        const intakesToPurge = candidateIntakes.filter((i) => {
+          if (!includeSupersededOnly) return true;
+          return !i.pgDocumentId || !activePgIds.has(i.pgDocumentId);
+        });
+
+        const docsToPurge = candidateDocs.filter(
+          (d) =>
+            (String(d.documentNumber || '').toUpperCase().startsWith('PPDOC-') ||
+              String(d.title || '').toUpperCase().startsWith('PASPOR ')) &&
+            !activePgIds.has(d.id)
+        );
+
+        let purgedIntakesCount = 0;
+        let scrubbedDocsCount = 0;
+
+        if (!dryRun) {
+          const intakeIds = intakesToPurge.map((i) => i.id);
+          if (intakeIds.length > 0) {
+            await tx.delete(ocrDocumentIntakes).where(inArray(ocrDocumentIntakes.id, intakeIds));
+            purgedIntakesCount = intakeIds.length;
+          }
+
+          const docIds = docsToPurge.map((d) => d.id);
+          if (docIds.length > 0) {
+            await tx
+              .update(documents)
+              .set({
+                fileData: null,
+                fileSize: 0,
+                description: `[PURGED_BY_RETENTION_POLICY_${olderThanDays}D]`,
+              })
+              .where(inArray(documents.id, docIds));
+            scrubbedDocsCount = docIds.length;
+          }
+
+          if (purgedIntakesCount > 0 || scrubbedDocsCount > 0) {
+            await tx.insert(travelDocAuditLogs).values({
+              entityType: 'PASSPORT_INTEGRATION',
+              entityId: 0,
+              version: null,
+              action: 'RETENTION_PURGE',
+              previousStatus: 'ARCHIVED',
+              newStatus: 'PURGED',
+              actorUid: actor.uid,
+              actorEmail: actor.email,
+              actorRole: actor.role,
+              summary: `Retensi ${olderThanDays} hari: ${purgedIntakesCount} arsip intake dihapus, ${scrubbedDocsCount} gambar dokumen superseded dibersihkan.`,
+              metadataJson: JSON.stringify({
+                olderThanDays,
+                includeSupersededOnly,
+                purgedIntakesCount,
+                scrubbedDocsCount,
+                cutoffIso: cutoffDate.toISOString(),
+              }),
+            });
+          }
+        }
+
+        return {
+          dryRun,
+          olderThanDays,
+          includeSupersededOnly,
+          cutoffIso: cutoffDate.toISOString(),
+          eligibleIntakesCount: intakesToPurge.length,
+          eligibleDocumentsCount: docsToPurge.length,
+          purgedIntakesCount,
+          scrubbedDocsCount,
+        };
+      });
+
+      logSecurityEvent({
+        level: 'info',
+        event: 'umrah.passport_integration.retention_purge',
+        requestId: extractRequestId(req.headers),
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        targetType: 'ocr_document_intakes',
+        detail: {
+          dryRun: purgeOutcome.dryRun,
+          olderThanDays: purgeOutcome.olderThanDays,
+          eligibleIntakes: purgeOutcome.eligibleIntakesCount,
+          eligibleDocs: purgeOutcome.eligibleDocumentsCount,
+          purgedIntakes: purgeOutcome.purgedIntakesCount,
+          scrubbedDocs: purgeOutcome.scrubbedDocsCount,
+        },
+      });
+
+      res.json(purgeOutcome);
+    } catch (err) {
+      sendError(res, err, 'Unable to run passport retention policy.');
+    }
+  }
+);
+
+umrahRouter.delete(
+  '/passport-integration/intakes/:id',
+  requireRole('admin', 'finance'),
+  async (req, res) => {
+    try {
+      await ensureUmrahSchema();
+      await ensureTravelDocsSchema();
+      await ensureOcrIntakesTable();
+
+      const actor = getVerifiedActor(req);
+      const id = parseId(req.params.id);
+      if (!id) throw new UmrahHttpError(400, 'Invalid passport intake ID.');
+      const force = String(req.query.force || '').toLowerCase() === 'true';
+      if (force && actor.role !== 'admin') {
+        throw new UmrahHttpError(403, 'Penghapusan paksa arsip aktif hanya untuk role admin.');
+      }
+
+      const deletedOutcome = await db.transaction(async (tx) => {
+        const [intake] = await tx
+          .select({
+            id: ocrDocumentIntakes.id,
+            intakeCode: ocrDocumentIntakes.intakeCode,
+            pgDocumentId: ocrDocumentIntakes.pgDocumentId,
+          })
+          .from(ocrDocumentIntakes)
+          .where(eq(ocrDocumentIntakes.id, id))
+          .limit(1);
+
+        if (!intake) {
+          throw new UmrahHttpError(404, 'Arsip scan paspor tidak ditemukan.');
+        }
+
+        if (intake.pgDocumentId && !force) {
+          const [activeRef] = await tx
+            .select({ id: travelDocuments.id, docCode: travelDocuments.docCode })
+            .from(travelDocuments)
+            .where(
+              and(
+                eq(travelDocuments.pgDocumentId, intake.pgDocumentId),
+                eq(travelDocuments.isLatest, true)
+              )
+            )
+            .limit(1);
+          if (activeRef) {
+            throw new UmrahHttpError(
+              409,
+              `Arsip ${intake.intakeCode} masih tertaut ke dokumen paspor aktif (${activeRef.docCode}). Gunakan re-scan untuk mengganti versi terlebih dahulu.`
+            );
+          }
+        }
+
+        await tx.delete(ocrDocumentIntakes).where(eq(ocrDocumentIntakes.id, id));
+        if (intake.pgDocumentId) {
+          await tx
+            .update(documents)
+            .set({
+              fileData: null,
+              fileSize: 0,
+              description: '[DELETED_BY_ARCHIVE_POLICY]',
+            })
+            .where(eq(documents.id, intake.pgDocumentId));
+        }
+
+        await tx.insert(travelDocAuditLogs).values({
+          entityType: 'PASSPORT_INTEGRATION',
+          entityId: id,
+          version: null,
+          action: 'INTAKE_DELETE',
+          previousStatus: 'ARCHIVED',
+          newStatus: 'DELETED',
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          summary: `Arsip gambar paspor ${intake.intakeCode} dihapus oleh ${actor.email}.`,
+          metadataJson: JSON.stringify({
+            intakeId: id,
+            intakeCode: intake.intakeCode,
+            pgDocumentId: intake.pgDocumentId,
+            force,
+          }),
+        });
+
+        return { deletedId: id, intakeCode: intake.intakeCode };
+      });
+
+      logSecurityEvent({
+        level: 'info',
+        event: 'umrah.passport_integration.intake_deleted',
+        requestId: extractRequestId(req.headers),
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        targetType: 'ocr_document_intakes',
+        targetId: id,
+      });
+
+      res.json(deletedOutcome);
+    } catch (err) {
+      sendError(res, err, 'Unable to delete passport archive.');
+    }
+  }
+);
+
+umrahRouter.post(
+  '/passport-integration/sync',
+  requireRole('admin', 'finance', 'staff'),
+  async (req, res) => {
+    try {
+      await ensureUmrahSchema();
+      await ensureTravelDocsSchema();
+      await ensureOcrIntakesTable();
+
+      const actor = getVerifiedActor(req);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawEntries = Array.isArray(body.entries) ? body.entries.slice(0, 100) : [];
+      if (rawEntries.length === 0) {
+        throw new UmrahHttpError(400, 'Minimal satu data paspor harus dikirim untuk sinkronisasi ERP.');
+      }
+      const defaultGroupId = parseId(body.defaultGroupId ?? body.groupId);
+      const defaultBookingId = parseId(body.defaultBookingId ?? body.bookingId);
+
+      const syncResult = await db.transaction(async (tx) => {
+        const [allPassengersRaw, allGroups, allBookings, allVisaApps, allPassportDocs, existingIntakes] =
+          await Promise.all([
+            tx.select().from(umrahPassengers),
+            tx.select().from(umrahGroups),
+            tx.select({ id: bookings.id, reference: bookings.reference }).from(bookings),
+            tx.select().from(visaApplications),
+            tx
+              .select()
+              .from(travelDocuments)
+              .where(eq(travelDocuments.docCategory, 'PASSPORT'))
+              .orderBy(desc(travelDocuments.version), desc(travelDocuments.id)),
+            tx
+              .select({
+                id: ocrDocumentIntakes.id,
+                intakeCode: ocrDocumentIntakes.intakeCode,
+                fileSha256: ocrDocumentIntakes.fileSha256,
+                pgDocumentId: ocrDocumentIntakes.pgDocumentId,
+                linkedBookingId: ocrDocumentIntakes.linkedBookingId,
+              })
+              .from(ocrDocumentIntakes)
+              .where(eq(ocrDocumentIntakes.documentClass, 'PASSPORT')),
+          ]);
+
+        const passengerPool: ExistingErpPassengerRef[] = allPassengersRaw.map((p) => ({
+          id: p.id,
+          groupId: p.groupId,
+          bookingId: p.bookingId,
+          hhrPassengerId: p.hhrPassengerId,
+          firestoreManifestId: p.firestoreManifestId,
+          fullName: p.fullName,
+          passportNumber: p.passportNumber,
+          passportExpiry: p.passportExpiry,
+          visaNumber: p.visaNumber,
+          gender: p.gender,
+          nationality: p.nationality,
+          phone: p.phone,
+          roomPreference: p.roomPreference,
+          specialNeeds: p.specialNeeds,
+          status: p.status,
+        }));
+
+        const groupMap = new Map(allGroups.map((g) => [g.id, g]));
+        const bookingMap = new Map(allBookings.map((b) => [b.id, b]));
+        const results: Array<{
+          manifestRecordId: string | null;
+          passengerId: number;
+          passengerAction: 'REUSED' | 'CREATED';
+          matchedBy: string | null;
+          bookingId: number | null;
+          groupId: number | null;
+          visaApplicationId: number | null;
+          visaAction: 'LINKED_UPDATED' | 'DRAFT_CREATED' | 'NONE';
+          travelDocumentId: number | null;
+          passportVersion: number | null;
+          pgDocumentId: number | null;
+          ocrIntakeId: number | null;
+          originalImageUrl: string | null;
+          manualCorrectionsCount: number;
+          diffsCount: number;
+        }> = [];
+
+        for (const rawItem of rawEntries) {
+          const item = (rawItem || {}) as Record<string, unknown>;
+          const manifestRecordId = cleanText(item.manifestRecordId ?? item.id, 120);
+          const fullName = normalizePersonNameKey(String(item.fullName ?? ''));
+          const passportNumber = normalizePassportNumberKey(String(item.passportNumber ?? ''));
+          if (!passportNumber || !fullName) {
+            throw new UmrahHttpError(
+              400,
+              'No. Paspor dan Nama Lengkap wajib diisi sebelum integrasi ke manifest & visa.'
+            );
+          }
+
+          const endorsementName = cleanText(item.endorsementName, 180)?.toUpperCase() || '';
+          const parsedExpiry =
+            isoDateOrNull(parsePassportDateInput(String(item.expiryDate ?? item.passportExpiry ?? ''))) ||
+            null;
+          const parsedIssueDate =
+            isoDateOrNull(parsePassportDateInput(String(item.issueDate ?? ''))) || null;
+          const parsedDob =
+            isoDateOrNull(parsePassportDateInput(String(item.dateOfBirth ?? ''))) || null;
+          const normNationality =
+            normalizeNationalityCode(String(item.nationality ?? '')) || 'ID';
+          const erpGender = normalizeErpGender(String(item.gender ?? ''));
+          const placeOfBirth = cleanText(item.placeOfBirth, 100)?.toUpperCase() || '';
+          const issuingOffice = cleanText(item.issuingOffice, 140)?.toUpperCase() || '';
+          const registrationNo = cleanText(item.registrationNo, 80)?.toUpperCase() || '';
+          const personalNumber = cleanText(item.personalNumber, 60)?.toUpperCase() || '';
+          const passportType = cleanText(item.passportType, 12)?.toUpperCase() || 'P';
+          const manuallyConfirmed = Boolean(item.manuallyConfirmed);
+          const targetPassengerId = parseId(item.targetPassengerId);
+          const requestedGroupId = parseId(item.groupId) ?? defaultGroupId;
+          const requestedBookingId = parseId(item.bookingId) ?? defaultBookingId;
+          const requestedVisaId = parseId(item.visaApplicationId);
+          const createVisaDraftIfMissing = Boolean(item.createVisaDraftIfMissing);
+          const replaceMode =
+            String(item.replaceMode || 'AUTO').toUpperCase() === 'RESCAN_REPLACE'
+              ? 'RESCAN_REPLACE'
+              : 'AUTO';
+
+          if (requestedBookingId && !bookingMap.has(requestedBookingId)) {
+            throw new UmrahHttpError(400, `Booking #${requestedBookingId} tidak ditemukan.`);
+          }
+          if (requestedGroupId && !groupMap.has(requestedGroupId)) {
+            throw new UmrahHttpError(400, `Umrah Group #${requestedGroupId} tidak ditemukan.`);
+          }
+
+          const linkedGroup = requestedGroupId ? groupMap.get(requestedGroupId) || null : null;
+          const preSelectedVisa = requestedVisaId
+            ? allVisaApps.find((v) => v.id === requestedVisaId) || null
+            : null;
+          if (requestedVisaId && !preSelectedVisa) {
+            throw new UmrahHttpError(400, `Aplikasi Visa #${requestedVisaId} tidak ditemukan.`);
+          }
+
+          // 1 & 2 & 3. Resolve target passenger safely — reuses existing, prevents duplicate passport #
+          const resolution = resolvePassengerForPassportSync(
+            {
+              manifestRecordId,
+              targetPassengerId,
+              fullName,
+              endorsementName,
+              passportNumber,
+              passportExpiry: parsedExpiry,
+              gender: erpGender,
+              nationality: normNationality,
+            },
+            passengerPool
+          );
+
+          if (resolution.kind === 'CONFLICT') {
+            throw new UmrahHttpError(409, resolution.conflict);
+          }
+
+          // Check explicit visa ownership consistency before applying DB mutations
+          if (preSelectedVisa?.passengerId != null && resolution.kind === 'REUSE_EXISTING') {
+            if (preSelectedVisa.passengerId !== resolution.passenger.id) {
+              throw new UmrahHttpError(
+                409,
+                `Aplikasi Visa ${preSelectedVisa.applicationCode} sudah terhubung ke jamaah lain (#${preSelectedVisa.passengerId}).`
+              );
+            }
+          } else if (preSelectedVisa?.passengerId != null && resolution.kind === 'CREATE_NEW') {
+            const ownerPax = passengerPool.find((p) => p.id === preSelectedVisa.passengerId);
+            if (
+              ownerPax?.passportNumber &&
+              normalizePassportNumberKey(ownerPax.passportNumber) !== passportNumber
+            ) {
+              throw new UmrahHttpError(
+                409,
+                `Aplikasi Visa ${preSelectedVisa.applicationCode} dimiliki jamaah ${ownerPax.fullName} dengan No. Paspor berbeda (${ownerPax.passportNumber}).`
+              );
+            }
+          }
+
+          const effectiveGroupId = requestedGroupId ?? linkedGroup?.id ?? null;
+          const preliminaryBookingId =
+            requestedBookingId ??
+            preSelectedVisa?.bookingId ??
+            linkedGroup?.bookingId ??
+            null;
+
+          let resolvedPax: ExistingErpPassengerRef;
+          let passengerAction: 'REUSED' | 'CREATED';
+          let passengerDiffs: Array<{ field: string; label: string; before: string; after: string }> = [];
+
+          if (resolution.kind === 'REUSE_EXISTING') {
+            const { patch, diffs } = buildPassengerNonDestructiveUpdate(
+              resolution.passenger,
+              {
+                manifestRecordId,
+                fullName,
+                endorsementName,
+                passportNumber,
+                passportExpiry: parsedExpiry,
+                gender: erpGender,
+                nationality: normNationality,
+              },
+              effectiveGroupId,
+              preliminaryBookingId
+            );
+            passengerDiffs = diffs;
+            passengerAction = 'REUSED';
+            const [updatedPax] = await tx
+              .update(umrahPassengers)
+              .set({
+                groupId: patch.groupId,
+                bookingId: patch.bookingId,
+                firestoreManifestId: patch.firestoreManifestId,
+                fullName: patch.fullName,
+                passportNumber: patch.passportNumber,
+                passportExpiry: patch.passportExpiry,
+                gender: patch.gender,
+                nationality: patch.nationality,
+                specialNeeds: patch.specialNeeds,
+                updatedAt: new Date(),
+              })
+              .where(eq(umrahPassengers.id, resolution.passenger.id))
+              .returning();
+
+            resolvedPax = {
+              id: updatedPax.id,
+              groupId: updatedPax.groupId,
+              bookingId: updatedPax.bookingId,
+              hhrPassengerId: updatedPax.hhrPassengerId,
+              firestoreManifestId: updatedPax.firestoreManifestId,
+              fullName: updatedPax.fullName,
+              passportNumber: updatedPax.passportNumber,
+              passportExpiry: updatedPax.passportExpiry,
+              visaNumber: updatedPax.visaNumber,
+              gender: updatedPax.gender,
+              nationality: updatedPax.nationality,
+              phone: updatedPax.phone,
+              roomPreference: updatedPax.roomPreference,
+              specialNeeds: updatedPax.specialNeeds,
+              status: updatedPax.status,
+            };
+            const poolIdx = passengerPool.findIndex((p) => p.id === resolvedPax.id);
+            if (poolIdx >= 0) passengerPool[poolIdx] = resolvedPax;
+          } else {
+            const initialSpecialNeeds = endorsementName
+              ? `Endorsement: ${endorsementName}`.slice(0, 1000)
+              : null;
+            const [insertedPax] = await tx
+              .insert(umrahPassengers)
+              .values({
+                groupId: effectiveGroupId,
+                bookingId: preliminaryBookingId,
+                firestoreManifestId: manifestRecordId,
+                fullName: fullName.slice(0, 180),
+                passportNumber: passportNumber.slice(0, 60),
+                passportExpiry: parsedExpiry,
+                gender: erpGender,
+                nationality: normNationality.slice(0, 80),
+                specialNeeds: initialSpecialNeeds,
+                status: manuallyConfirmed ? 'CONFIRMED' : 'REGISTERED',
+              })
+              .returning();
+            passengerAction = 'CREATED';
+            resolvedPax = {
+              id: insertedPax.id,
+              groupId: insertedPax.groupId,
+              bookingId: insertedPax.bookingId,
+              hhrPassengerId: insertedPax.hhrPassengerId,
+              firestoreManifestId: insertedPax.firestoreManifestId,
+              fullName: insertedPax.fullName,
+              passportNumber: insertedPax.passportNumber,
+              passportExpiry: insertedPax.passportExpiry,
+              visaNumber: insertedPax.visaNumber,
+              gender: insertedPax.gender,
+              nationality: insertedPax.nationality,
+              phone: insertedPax.phone,
+              roomPreference: insertedPax.roomPreference,
+              specialNeeds: insertedPax.specialNeeds,
+              status: insertedPax.status,
+            };
+            passengerPool.push(resolvedPax);
+          }
+
+          const finalBookingId =
+            requestedBookingId ??
+            resolvedPax.bookingId ??
+            preSelectedVisa?.bookingId ??
+            (resolvedPax.groupId ? groupMap.get(resolvedPax.groupId)?.bookingId ?? null : null);
+
+          if (finalBookingId && resolvedPax.bookingId !== finalBookingId) {
+            await tx
+              .update(umrahPassengers)
+              .set({ bookingId: finalBookingId, updatedAt: new Date() })
+              .where(eq(umrahPassengers.id, resolvedPax.id));
+            resolvedPax.bookingId = finalBookingId;
+          }
+
+          // 4 & 7. Manual corrections & OCR verification payload
+          const manualCorrections: PassportManualCorrection[] = Array.isArray(item.manualCorrections)
+            ? (item.manualCorrections as Array<Record<string, unknown>>)
+                .slice(0, 20)
+                .map((c) => ({
+                  field: String(c.field || 'fullName') as PassportManualCorrection['field'],
+                  label: String(c.label || c.field || '').slice(0, 80),
+                  before: String(c.before ?? '').slice(0, 240),
+                  after: String(c.after ?? '').slice(0, 240),
+                }))
+            : [];
+
+          const extractedSnapshot = {
+            passportNumber: maskPassportNumber(passportNumber),
+            passportType,
+            fullName,
+            endorsementName,
+            nationality: normNationality,
+            gender: erpGender,
+            placeOfBirth,
+            dateOfBirth: parsedDob,
+            issueDate: parsedIssueDate,
+            expiryDate: parsedExpiry,
+            issuingOffice,
+            registrationNo,
+            personalNumber: maskPassportNumber(personalNumber),
+            mrzLine1: maskMrzLine(cleanText(item.mrzLine1, 60) || ''),
+            mrzLine2: maskMrzLine(cleanText(item.mrzLine2, 60) || ''),
+            mrzValid: typeof item.mrzValid === 'boolean' ? item.mrzValid : null,
+            validationStatus: cleanText(item.validationStatus, 40),
+            passengerId: resolvedPax.id,
+          };
+
+          // 5 & 6. Preserve original passport image immutably + support re-scan versioning
+          const decodedOriginal = decodePassportDataUrlImage(item.originalImageDataUrl);
+          const sourceFileName =
+            cleanText(item.sourceFileName, 200) || `PASPOR_${passportNumber}.jpg`;
+          const ocrConfidenceNum =
+            typeof item.ocrConfidence === 'number' && Number.isFinite(item.ocrConfidence)
+              ? Math.max(0, Math.min(100, item.ocrConfidence))
+              : null;
+
+          const priorLatestPassport =
+            allPassportDocs.find(
+              (d) =>
+                d.isLatest &&
+                (d.passengerId === resolvedPax.id ||
+                  (d.documentNumber &&
+                    normalizePassportNumberKey(d.documentNumber) === passportNumber))
+            ) || null;
+
+          let ocrIntakeId: number | null = parseId(item.erpIntakeId);
+          let pgDocumentId: number | null = parseId(item.erpDocumentId);
+          let fileSha256: string | null = null;
+
+          if (decodedOriginal) {
+            fileSha256 = decodedOriginal.sha256Hex;
+            const duplicateArchive =
+              replaceMode !== 'RESCAN_REPLACE'
+                ? existingIntakes.find(
+                    (ex) =>
+                      ex.fileSha256 === decodedOriginal.sha256Hex &&
+                      (ex.linkedBookingId === finalBookingId || finalBookingId === null)
+                  ) || null
+                : null;
+
+            if (duplicateArchive) {
+              ocrIntakeId = duplicateArchive.id;
+              pgDocumentId = duplicateArchive.pgDocumentId ?? pgDocumentId;
+            }
+
+            // Create/preserve booking documents archive entry whenever a booking is linked
+            if (finalBookingId && (!duplicateArchive || !pgDocumentId)) {
+              let previousPgDocId: number | null = priorLatestPassport?.pgDocumentId ?? null;
+              if (!previousPgDocId) {
+                const previousBookingPassportDocs = await tx
+                  .select({ id: documents.id })
+                  .from(documents)
+                  .where(
+                    and(
+                      eq(documents.bookingId, finalBookingId),
+                      eq(documents.title, `PASPOR ${passportNumber} - ${resolvedPax.fullName}`)
+                    )
+                  )
+                  .orderBy(desc(documents.id))
+                  .limit(1);
+                previousPgDocId = previousBookingPassportDocs[0]?.id ?? null;
+              }
+
+              const [savedPgDoc] = await tx
+                .insert(documents)
+                .values({
+                  documentNumber: makeIntegrationCode('PPDOC').slice(0, 120),
+                  documentType: 'OTHER',
+                  bookingId: finalBookingId,
+                  title: `PASPOR ${passportNumber} - ${resolvedPax.fullName}`.slice(0, 180),
+                  description: `Arsip gambar paspor asli (${sourceFileName}) jamaah #${resolvedPax.id}`,
+                  issueDate: new Date().toISOString().slice(0, 10),
+                  fileName: sourceFileName,
+                  mimeType: decodedOriginal.mimeType,
+                  fileSize: decodedOriginal.bytes.length,
+                  fileData: decodedOriginal.normalizedDataUrl,
+                  isFinalized: manuallyConfirmed,
+                  version: priorLatestPassport ? priorLatestPassport.version + 1 : previousPgDocId ? 2 : 1,
+                })
+                .returning();
+
+              pgDocumentId = savedPgDoc.id;
+
+              if (previousPgDocId && previousPgDocId !== savedPgDoc.id) {
+                await tx
+                  .update(documents)
+                  .set({ supersededByDocumentId: savedPgDoc.id })
+                  .where(eq(documents.id, previousPgDocId));
+              }
+            }
+
+            if (!duplicateArchive) {
+              const [savedIntake] = await tx
+                .insert(ocrDocumentIntakes)
+                .values({
+                  intakeCode: makeIntegrationCode('PPIMG'),
+                  fileSha256: decodedOriginal.sha256Hex,
+                  originalFileName: sourceFileName,
+                  mimeType: decodedOriginal.mimeType,
+                  fileSizeBytes: decodedOriginal.bytes.length,
+                  originalDataBase64: decodedOriginal.base64,
+                  pgDocumentId,
+                  linkedBookingId: finalBookingId,
+                  documentClass: 'PASSPORT',
+                  classificationConfidence: '100.00',
+                  ocrEngine: 'CLIENT_PASSPORT_OCR',
+                  meanConfidence: ocrConfidenceNum != null ? ocrConfidenceNum.toFixed(2) : null,
+                  rawText:
+                    item.mrzLine1 || item.mrzLine2
+                      ? '[MRZ_PROTECTED]'
+                      : '',
+                  extractedFieldsJson: JSON.stringify(extractedSnapshot),
+                  correctedFieldsJson: manualCorrections.length
+                    ? JSON.stringify(manualCorrections)
+                    : null,
+                  validationIssuesJson: JSON.stringify(
+                    item.validationSummary ? [{ summary: String(item.validationSummary) }] : []
+                  ),
+                  reviewStatus: manuallyConfirmed ? 'HUMAN_VERIFIED' : 'NEEDS_REVIEW',
+                  reviewedByUid: manuallyConfirmed ? actor.uid : null,
+                  reviewedByEmail: manuallyConfirmed ? actor.email : null,
+                  reviewedAt: manuallyConfirmed ? new Date() : null,
+                  uploadedByUid: actor.uid,
+                  uploadedByEmail: actor.email,
+                })
+                .returning();
+
+              ocrIntakeId = savedIntake.id;
+              existingIntakes.push({
+                id: savedIntake.id,
+                intakeCode: savedIntake.intakeCode,
+                fileSha256: savedIntake.fileSha256,
+                pgDocumentId: savedIntake.pgDocumentId,
+                linkedBookingId: savedIntake.linkedBookingId,
+              });
+            }
+          }
+
+          // 7. Link & sync Visa Applications cleanly without overwriting workflow/pricing fields
+          const matchingVisaApps = allVisaApps.filter((v) => {
+            if (preSelectedVisa && v.id === preSelectedVisa.id) return true;
+            if (v.passengerId === resolvedPax.id) return true;
+            if (
+              finalBookingId &&
+              v.bookingId === finalBookingId &&
+              v.passengerId == null &&
+              ((v.passportNumber &&
+                normalizePassportNumberKey(v.passportNumber) === passportNumber) ||
+                normalizePersonNameKey(v.applicantName) === fullName)
+            ) {
+              return true;
+            }
+            return false;
+          });
+
+          let primaryVisaId: number | null = preSelectedVisa?.id ?? null;
+          let visaAction: 'LINKED_UPDATED' | 'DRAFT_CREATED' | 'NONE' = 'NONE';
+          const syncedVisaIds: number[] = [];
+
+          for (const va of matchingVisaApps) {
+            const [updatedVisa] = await tx
+              .update(visaApplications)
+              .set({
+                passengerId: resolvedPax.id,
+                applicantName: fullName.slice(0, 180),
+                passportNumber: passportNumber.slice(0, 60),
+                passportExpiry: parsedExpiry ?? va.passportExpiry,
+                nationality: normNationality.slice(0, 80),
+                updatedAt: new Date(),
+              })
+              .where(eq(visaApplications.id, va.id))
+              .returning();
+            if (updatedVisa) {
+              syncedVisaIds.push(updatedVisa.id);
+              if (primaryVisaId == null) primaryVisaId = updatedVisa.id;
+              visaAction = 'LINKED_UPDATED';
+              const idx = allVisaApps.findIndex((x) => x.id === updatedVisa.id);
+              if (idx >= 0) allVisaApps[idx] = updatedVisa;
+            }
+          }
+
+          if (syncedVisaIds.length === 0 && createVisaDraftIfMissing && finalBookingId) {
+            const [createdVisa] = await tx
+              .insert(visaApplications)
+              .values({
+                applicationCode: makeIntegrationCode('VISA'),
+                bookingId: finalBookingId,
+                passengerId: resolvedPax.id,
+                applicantName: fullName.slice(0, 180),
+                passportNumber: passportNumber.slice(0, 60),
+                passportExpiry: parsedExpiry,
+                nationality: normNationality.slice(0, 80),
+                visaType: 'UMRAH_VISA',
+                shirkaId: linkedGroup?.shirkaId ?? null,
+                status: 'DRAFT',
+                notes: `Dibuat otomatis dari Scan Paspor (${sourceFileName})`,
+              })
+              .returning();
+            allVisaApps.push(createdVisa);
+            syncedVisaIds.push(createdVisa.id);
+            primaryVisaId = createdVisa.id;
+            visaAction = 'DRAFT_CREATED';
+          }
+
+          // 8. Versioned Travel Document (docCategory='PASSPORT') when booking is known
+          let travelDocumentId: number | null = null;
+          let passportVersion: number | null = null;
+          const originalImageUrl = pgDocumentId
+            ? `/api/documents/${pgDocumentId}/file`
+            : ocrIntakeId
+            ? `/api/umrah/passport-integration/image/${ocrIntakeId}`
+            : null;
+
+          if (finalBookingId) {
+            const priorLatestPassport =
+              allPassportDocs.find(
+                (d) =>
+                  d.isLatest &&
+                  (d.passengerId === resolvedPax.id ||
+                    (d.documentNumber &&
+                      normalizePassportNumberKey(d.documentNumber) === passportNumber))
+              ) || null;
+
+            const isReplacement = Boolean(priorLatestPassport);
+            const nextDocCode =
+              priorLatestPassport?.docCode ||
+              `PP-${passportNumber.slice(0, 14)}-${resolvedPax.id}`.slice(0, 60);
+            const nextVer = priorLatestPassport ? priorLatestPassport.version + 1 : 1;
+
+            if (priorLatestPassport) {
+              await tx
+                .update(travelDocuments)
+                .set({
+                  isLatest: false,
+                  processingStatus: 'SUPERSEDED',
+                  updatedAt: new Date(),
+                })
+                .where(eq(travelDocuments.docCode, priorLatestPassport.docCode));
+            }
+
+            const [savedTravelDoc] = await tx
+              .insert(travelDocuments)
+              .values({
+                docCode: nextDocCode,
+                bookingId: finalBookingId,
+                visaApplicationId: primaryVisaId,
+                passengerId: resolvedPax.id,
+                pgDocumentId,
+                docCategory: 'PASSPORT',
+                title: `Paspor ${passportNumber} — ${resolvedPax.fullName}`.slice(0, 180),
+                documentNumber: passportNumber.slice(0, 100),
+                version: nextVer,
+                parentDocumentId: priorLatestPassport?.id ?? null,
+                isLatest: true,
+                issueDate: parsedIssueDate,
+                expiryDate: parsedExpiry,
+                processingStatus: manuallyConfirmed ? 'VERIFIED' : 'PENDING',
+                fileName: sourceFileName,
+                mimeType: decodedOriginal?.mimeType ?? priorLatestPassport?.mimeType ?? null,
+                fileSize: decodedOriginal?.bytes.length ?? priorLatestPassport?.fileSize ?? null,
+                fileUrl: originalImageUrl ?? priorLatestPassport?.fileUrl ?? null,
+                notes: [
+                  manuallyConfirmed ? 'Confirmed manual' : 'Menunggu review manual',
+                  manualCorrections.length
+                    ? `${manualCorrections.length} koreksi manual`
+                    : '',
+                  isReplacement ? `Re-scan menggantikan v${priorLatestPassport!.version}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+                  .slice(0, 2000),
+                createdByEmail: actor.email,
+              })
+              .returning();
+
+            allPassportDocs.unshift(savedTravelDoc);
+            travelDocumentId = savedTravelDoc.id;
+            passportVersion = savedTravelDoc.version;
+          }
+
+          // 9. Maintain structured audit history
+          const auditAction =
+            passportVersion && passportVersion > 1
+              ? 'RESCAN_REPLACE'
+              : passengerAction === 'REUSED'
+              ? 'REUSE_LINK'
+              : 'CREATE';
+          const summaryParts = [
+            `Paspor ${passportNumber} (${resolvedPax.fullName})`,
+            passengerAction === 'REUSED'
+              ? `reuse jamaah #${resolvedPax.id} (${resolution.matchedBy})`
+              : `buat jamaah #${resolvedPax.id}`,
+            passportVersion ? `versi v${passportVersion}` : 'tanpa booking (arsip intake)',
+            syncedVisaIds.length ? `visa #${syncedVisaIds.join(',#')}` : '',
+            manualCorrections.length
+              ? `${manualCorrections.length} koreksi manual tercatat`
+              : '',
+          ].filter(Boolean);
+
+          await tx.insert(travelDocAuditLogs).values({
+            entityType: 'PASSPORT_INTEGRATION',
+            entityId: resolvedPax.id,
+            version: passportVersion,
+            action: auditAction,
+            previousStatus: resolution.kind === 'REUSE_EXISTING' ? resolution.passenger.status : null,
+            newStatus: manuallyConfirmed ? 'VERIFIED' : 'PENDING_REVIEW',
+            actorUid: actor.uid,
+            actorEmail: actor.email,
+            actorRole: actor.role,
+            summary: summaryParts.join(' · ').slice(0, 500),
+            metadataJson: JSON.stringify({
+              passportNumber,
+              passengerId: resolvedPax.id,
+              passengerAction,
+              matchedBy: resolution.matchedBy,
+              bookingId: finalBookingId,
+              groupId: resolvedPax.groupId,
+              visaApplicationId: primaryVisaId,
+              syncedVisaIds,
+              visaAction,
+              travelDocumentId,
+              passportVersion,
+              pgDocumentId,
+              ocrIntakeId,
+              fileSha256,
+              manualCorrections,
+              passengerDiffs,
+              mrzValid: typeof item.mrzValid === 'boolean' ? item.mrzValid : null,
+              validationStatus: item.validationStatus ?? null,
+              manuallyConfirmed,
+            }).slice(0, 4000),
+          });
+
+          results.push({
+            manifestRecordId,
+            passengerId: resolvedPax.id,
+            passengerAction,
+            matchedBy: resolution.matchedBy,
+            bookingId: finalBookingId,
+            groupId: resolvedPax.groupId,
+            visaApplicationId: primaryVisaId,
+            visaAction,
+            travelDocumentId,
+            passportVersion,
+            pgDocumentId,
+            ocrIntakeId,
+            originalImageUrl,
+            manualCorrectionsCount: manualCorrections.length,
+            diffsCount: passengerDiffs.length,
+          });
+        }
+
+        return results;
+      });
+
+      logSecurityEvent({
+        level: 'info',
+        event: 'umrah.passport_integration.synced',
+        requestId: extractRequestId(req.headers),
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        targetType: 'umrah_passengers',
+        targetId: syncResult.map((r) => r.passengerId).join(','),
+        detail: { syncedCount: syncResult.length },
+      });
+
+      res.status(201).json({
+        syncedCount: syncResult.length,
+        results: syncResult,
+      });
+    } catch (err) {
+      sendError(res, err, 'Unable to integrate passport data into ERP.');
+    }
+  }
+);

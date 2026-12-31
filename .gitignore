@@ -2,7 +2,14 @@ node_modules/
 build/
 dist/
 coverage/
-.DS_Store
+.aistudio/
+.git/
+.cache/
+tmp/
+server.js
+*.tsbuildinfo
 *.log
+npm-debug.log*
+.DS_Store
 .env*
 !.env.example

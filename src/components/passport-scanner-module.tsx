@@ -5,14 +5,20 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
+  Camera,
+  CameraOff,
   CheckCircle2,
   Crop,
   Download,
   Edit3,
+  Eye,
   FileArchive,
   FileSpreadsheet,
   FileText,
+  GitCompare,
+  History,
   Image as ImageIcon,
+  Link2,
   Loader2,
   Maximize2,
   Plus,
@@ -23,14 +29,17 @@ import {
   Save,
   ScanLine,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
+import { apiFetch } from "@/lib/api-auth";
 import {
   PASSPORT_DEFAULT_COMPRESSION,
   PASSPORT_MAX_FILE_BYTES,
+  PASSPORT_REQUIRED_FIELDS,
   PRELOADED_PASSPORT_ASSET_URL,
   PRELOADED_PASSPORT_RECORD,
   SAMPLE_PASSPORT_RECORDS,
@@ -39,26 +48,44 @@ import {
   cropImageDataUrl,
   describeMrzTd3Breakdown,
   detectAndCropPassportPhoto,
-  extractMrzTd3,
   findBestEndorsementMatch,
   formatBytesCompact,
   isoToPassportDisplayDate,
   loadImageFromDataUrl,
   loadPassportManifest,
   normalizeNationalityCode,
+  parseIndonesianPassportText,
   parsePassportDateInput,
+  purgeLocalPassportManifestCache,
   rotateImageByDegrees,
   rotateImageDataUrl,
   sanitizeFileStem,
   savePassportManifest,
   triggerBlobDownload,
   type CompressionSettings,
+  type MrzVerificationStatus,
+  type OcrExtractionStatus,
   type PassportCropRect,
+  type PassportFieldConfidence,
+  type PassportFieldKey,
   type PassportManifestRecord,
   type PassportMrzChecks,
+  type PassportMrzVizMismatch,
   type PassportPageKind,
   type PassportQueueItem,
 } from "@/lib/id-passport-scanner";
+import {
+  normalizePassportMime,
+  validatePassportBinaryUpload,
+} from "@/lib/passport-security";
+import {
+  computePassportManualCorrections,
+  normalizePassportNumberKey,
+  resolvePassengerForPassportSync,
+  type ExistingErpPassengerRef,
+  type PassportBaselineSnapshot,
+  type PassportManualCorrection,
+} from "@/lib/passport-integration";
 import {
   downloadPassportBatchZip,
   extractSupportedFilesFromZip,
@@ -73,15 +100,35 @@ import {
   type PassportImageQualityReport,
   type PassportQualityStatus,
 } from "@/lib/passport-image-quality";
+import {
+  DEFAULT_PASSPORT_VALIDATION_POLICY,
+  PASSPORT_VISA_VALIDITY_PRESETS,
+  validatePassportManifestBatch,
+  validatePassportRecord,
+  type PassportValidationPolicy,
+  type PassportValidationResult,
+  type PassportValidationStatus,
+} from "@/lib/passport-validation";
 import { BatchActionBar, useTableSelection } from "@/components/table-batch-kit";
+
+export interface PassportScannerBookingRef {
+  id: number;
+  reference: string;
+  service?: string | null;
+  description?: string | null;
+  status?: string;
+}
 
 export interface PassportScannerModuleProps {
   /** Optional Umrah ERP groups for one-click sync into People table */
   groups?: Array<{ id: number; groupCode: string; name: string }>;
+  bookings?: PassportScannerBookingRef[];
+  passengers?: ExistingErpPassengerRef[];
   onSyncRecordsToErp?: (
     records: PassportManifestRecord[],
     groupId: number | null
   ) => Promise<void>;
+  onErpDataChanged?: () => Promise<void> | void;
   onToast?: (message: string) => void;
 }
 
@@ -115,6 +162,7 @@ interface PassportFormDraft {
   queueItemId: string | null;
   sourceFileName: string;
   sourcePageNumber?: number;
+  passportType: string;
   passportNumber: string;
   nationality: string;
   fullName: string;
@@ -131,10 +179,161 @@ interface PassportFormDraft {
   mrzLine1: string;
   mrzLine2: string;
   mrzValid: boolean | null;
+  mrzStructureOk?: boolean | null;
+  mrzStructureIssues?: string[];
   mrzChecks?: PassportMrzChecks;
+  ocrExtracted: OcrExtractionStatus;
+  mrzVerified: MrzVerificationStatus;
+  manuallyConfirmed: boolean;
+  manuallyConfirmedAt?: string;
+  ocrConfidence?: number | null;
+  fieldConfidences?: Partial<Record<PassportFieldKey, PassportFieldConfidence>>;
+  missingFields?: PassportFieldKey[];
+  uncertainFields?: PassportFieldKey[];
+  mrzVizMismatches?: PassportMrzVizMismatch[];
   originalBytes?: number;
   reducedBytes?: number;
   reducedImageDataUrl?: string;
+  originalImageDataUrl?: string;
+  ocrBaseline?: Partial<PassportBaselineSnapshot>;
+}
+
+interface ErpVisaApplicationRef {
+  id: number;
+  applicationCode: string;
+  bookingId: number;
+  passengerId: number | null;
+  applicantName: string;
+  passportNumber: string;
+  passportExpiry: string | null;
+  nationality: string | null;
+  visaType: string;
+  mofaNumber: string | null;
+  visaNumber: string | null;
+  status: string;
+  updatedAt: string;
+}
+
+interface ErpPassportVersionRef {
+  id: number;
+  docCode: string;
+  bookingId: number;
+  visaApplicationId: number | null;
+  passengerId: number | null;
+  pgDocumentId: number | null;
+  title: string;
+  documentNumber: string | null;
+  version: number;
+  parentDocumentId: number | null;
+  isLatest: boolean;
+  issueDate: string | null;
+  expiryDate: string | null;
+  processingStatus: string;
+  fileName: string | null;
+  mimeType: string | null;
+  fileSize: number | null;
+  fileUrl: string | null;
+  notes: string | null;
+  createdByEmail: string | null;
+  createdAt: string;
+}
+
+interface ErpPassportIntakeRef {
+  id: number;
+  intakeCode: string;
+  fileSha256: string;
+  originalFileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  pgDocumentId: number | null;
+  linkedBookingId: number | null;
+  extractedFields: Record<string, unknown>;
+  correctedFields: PassportManualCorrection[] | null;
+  reviewStatus: string;
+  reviewedByEmail: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+  imageUrl: string;
+}
+
+interface ErpAuditLogRef {
+  id: number;
+  entityType: string;
+  entityId: number;
+  version: number | null;
+  action: string;
+  previousStatus: string | null;
+  newStatus: string | null;
+  actorEmail: string;
+  actorRole: string;
+  summary: string | null;
+  metadataJson: string | null;
+  createdAt: string;
+}
+
+function extractBaselineSnapshot(src: {
+  passportNumber?: string | null;
+  passportType?: string | null;
+  fullName?: string | null;
+  endorsementName?: string | null;
+  nationality?: string | null;
+  gender?: string | null;
+  placeOfBirth?: string | null;
+  dateOfBirth?: string | null;
+  issueDate?: string | null;
+  expiryDate?: string | null;
+  issuingOffice?: string | null;
+  registrationNo?: string | null;
+  personalNumber?: string | null;
+}): PassportBaselineSnapshot {
+  return {
+    passportNumber: String(src.passportNumber || "").trim().toUpperCase(),
+    passportType: String(src.passportType || "").trim().toUpperCase(),
+    fullName: String(src.fullName || "").trim().toUpperCase(),
+    endorsementName: String(src.endorsementName || "").trim().toUpperCase(),
+    nationality: normalizeNationalityCode(String(src.nationality || "")),
+    gender: String(src.gender || "").trim().toUpperCase(),
+    placeOfBirth: String(src.placeOfBirth || "").trim().toUpperCase(),
+    dateOfBirth: String(src.dateOfBirth || "").trim(),
+    issueDate: String(src.issueDate || "").trim(),
+    expiryDate: String(src.expiryDate || "").trim(),
+    issuingOffice: String(src.issuingOffice || "").trim().toUpperCase(),
+    registrationNo: String(src.registrationNo || "").trim().toUpperCase(),
+    personalNumber: String(src.personalNumber || "").trim().toUpperCase(),
+  };
+}
+
+function deriveOcrExtractedStatus(
+  r: Partial<PassportManifestRecord>
+): OcrExtractionStatus {
+  if (r.ocrExtracted) return r.ocrExtracted;
+  const filled = [
+    r.passportNumber,
+    r.fullName,
+    r.nationality,
+    r.dateOfBirth,
+    r.gender,
+    r.placeOfBirth,
+    r.issueDate,
+    r.expiryDate,
+    r.issuingOffice,
+    r.passportType,
+    r.mrzLine1,
+    r.mrzLine2,
+  ].filter(Boolean).length;
+  if (filled === 0) return "NONE";
+  return filled >= 12 ? "EXTRACTED" : "PARTIAL";
+}
+
+function deriveMrzVerifiedStatus(
+  r: Partial<PassportManifestRecord>
+): MrzVerificationStatus {
+  if (r.mrzVerified) return r.mrzVerified;
+  if (!r.mrzLine1 && !r.mrzLine2) return "UNAVAILABLE";
+  if (r.mrzVizMismatches && r.mrzVizMismatches.length > 0 && r.mrzValid === true) {
+    return "MISMATCH";
+  }
+  return r.mrzValid === true ? "VERIFIED" : "FAILED";
 }
 
 function makeEmptyFormDraft(): PassportFormDraft {
@@ -142,11 +341,12 @@ function makeEmptyFormDraft(): PassportFormDraft {
     editingId: null,
     queueItemId: null,
     sourceFileName: "INPUT MANUAL",
+    passportType: "",
     passportNumber: "",
-    nationality: "ID",
+    nationality: "",
     fullName: "",
     endorsementName: "",
-    gender: "P",
+    gender: "",
     placeOfBirth: "",
     dateOfBirth: "",
     issueDate: "",
@@ -158,7 +358,18 @@ function makeEmptyFormDraft(): PassportFormDraft {
     mrzLine1: "",
     mrzLine2: "",
     mrzValid: null,
+    mrzStructureOk: null,
+    mrzStructureIssues: [],
     mrzChecks: undefined,
+    ocrExtracted: "NONE",
+    mrzVerified: "UNAVAILABLE",
+    manuallyConfirmed: false,
+    manuallyConfirmedAt: undefined,
+    ocrConfidence: null,
+    fieldConfidences: undefined,
+    missingFields: [],
+    uncertainFields: [],
+    mrzVizMismatches: [],
   };
 }
 
@@ -168,11 +379,12 @@ function recordToFormDraft(r: PassportManifestRecord): PassportFormDraft {
     queueItemId: r.queueItemId || null,
     sourceFileName: r.sourceFileName || "INPUT MANUAL",
     sourcePageNumber: r.sourcePageNumber,
+    passportType: r.passportType || "",
     passportNumber: r.passportNumber || "",
     nationality: normalizeNationalityCode(r.nationality),
     fullName: r.fullName || "",
     endorsementName: r.endorsementName || "",
-    gender: r.gender || "P",
+    gender: r.gender || "",
     placeOfBirth: r.placeOfBirth || "",
     dateOfBirth: isoToPassportDisplayDate(r.dateOfBirth),
     issueDate: isoToPassportDisplayDate(r.issueDate),
@@ -185,9 +397,19 @@ function recordToFormDraft(r: PassportManifestRecord): PassportFormDraft {
     mrzLine2: r.mrzLine2 || "",
     mrzValid: r.mrzValid,
     mrzChecks: r.mrzChecks,
+    ocrExtracted: deriveOcrExtractedStatus(r),
+    mrzVerified: deriveMrzVerifiedStatus(r),
+    manuallyConfirmed: Boolean(r.manuallyConfirmed),
+    manuallyConfirmedAt: r.manuallyConfirmedAt,
+    fieldConfidences: r.fieldConfidences,
+    missingFields: r.missingFields || [],
+    uncertainFields: r.uncertainFields || [],
+    mrzVizMismatches: r.mrzVizMismatches || [],
     originalBytes: r.originalBytes,
     reducedBytes: r.reducedBytes,
     reducedImageDataUrl: r.reducedImageDataUrl,
+    originalImageDataUrl: r.originalImageDataUrl,
+    ocrBaseline: r.ocrBaseline,
   };
 }
 
@@ -195,11 +417,12 @@ function makeEmptyRecord(): PassportManifestRecord {
   return {
     id: `pax-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     sourceFileName: "INPUT MANUAL",
+    passportType: "",
     passportNumber: "",
     fullName: "",
     endorsementName: "",
-    nationality: "ID",
-    gender: "P",
+    nationality: "",
+    gender: "",
     placeOfBirth: "",
     dateOfBirth: "",
     issueDate: "",
@@ -210,9 +433,494 @@ function makeEmptyRecord(): PassportManifestRecord {
     mrzLine1: "",
     mrzLine2: "",
     mrzValid: null,
+    ocrExtracted: "NONE",
+    mrzVerified: "UNAVAILABLE",
+    manuallyConfirmed: false,
     notes: "",
     updatedAt: new Date().toISOString(),
   };
+}
+
+function PassportVerificationBadges({
+  ocrExtracted,
+  mrzVerified,
+  manuallyConfirmed,
+  compact = false,
+}: {
+  ocrExtracted: OcrExtractionStatus;
+  mrzVerified: MrzVerificationStatus;
+  manuallyConfirmed: boolean;
+  compact?: boolean;
+}) {
+  const pad = compact ? "px-1.5 py-0.5 text-[9px]" : "px-2 py-0.5 text-[10px]";
+  const ocrCls =
+    ocrExtracted === "EXTRACTED"
+      ? "border-sky-200 bg-sky-50 text-sky-800"
+      : ocrExtracted === "PARTIAL"
+      ? "border-amber-200 bg-amber-50 text-amber-800"
+      : "border-slate-200 bg-slate-100 text-slate-600";
+  const ocrLabel =
+    ocrExtracted === "EXTRACTED"
+      ? "OCR Extracted"
+      : ocrExtracted === "PARTIAL"
+      ? "OCR Partial"
+      : "OCR Kosong";
+
+  const mrzCls =
+    mrzVerified === "VERIFIED"
+      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+      : mrzVerified === "MISMATCH"
+      ? "border-rose-300 bg-rose-50 text-rose-800"
+      : mrzVerified === "FAILED"
+      ? "border-amber-300 bg-amber-50 text-amber-800"
+      : "border-slate-200 bg-slate-100 text-slate-600";
+  const mrzLabel =
+    mrzVerified === "VERIFIED"
+      ? "MRZ Verified"
+      : mrzVerified === "MISMATCH"
+      ? "MRZ ≠ VIZ"
+      : mrzVerified === "FAILED"
+      ? "MRZ Failed"
+      : "MRZ N/A";
+
+  const manCls = manuallyConfirmed
+    ? "border-emerald-300 bg-emerald-600 text-white"
+    : "border-slate-300 bg-white text-slate-600";
+  const manLabel = manuallyConfirmed ? "Confirmed ✓" : "Unconfirmed";
+
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      <span className={`rounded border font-bold whitespace-nowrap ${pad} ${ocrCls}`}>
+        {ocrLabel}
+      </span>
+      <span className={`rounded border font-bold whitespace-nowrap ${pad} ${mrzCls}`}>
+        {mrzLabel}
+      </span>
+      <span className={`rounded border font-bold whitespace-nowrap ${pad} ${manCls}`}>
+        {manLabel}
+      </span>
+    </div>
+  );
+}
+
+function fieldConfidenceChip(
+  fieldConfidences: Partial<Record<PassportFieldKey, PassportFieldConfidence>> | undefined,
+  key: PassportFieldKey
+): React.ReactNode {
+  const fc = fieldConfidences?.[key];
+  if (!fc) return null;
+  if (fc.status === "MISSING") {
+    return (
+      <span className="rounded bg-rose-100 px-1 py-0.2 text-[9px] font-bold text-rose-700">
+        Kosong
+      </span>
+    );
+  }
+  if (fc.status === "MISMATCH") {
+    return (
+      <span
+        title={fc.reason}
+        className="rounded bg-rose-100 px-1 py-0.2 text-[9px] font-bold text-rose-800"
+      >
+        Mismatch {fc.confidence}%
+      </span>
+    );
+  }
+  if (fc.uncertain || fc.status === "LOW") {
+    return (
+      <span
+        title={fc.reason}
+        className="rounded bg-amber-100 px-1 py-0.2 text-[9px] font-bold text-amber-800"
+      >
+        Cek {fc.confidence}%
+      </span>
+    );
+  }
+  return (
+    <span
+      title={`Sumber: ${fc.source}`}
+      className="rounded bg-emerald-100 px-1 py-0.2 text-[9px] font-bold text-emerald-800"
+    >
+      {fc.confidence}% · {fc.source}
+    </span>
+  );
+}
+
+function PassportFieldAuditPanel({
+  draft,
+}: {
+  draft: PassportFormDraft;
+}) {
+  const hasDiagnostics =
+    Boolean(draft.mrzVizMismatches?.length) ||
+    Boolean(draft.mrzStructureIssues?.length) ||
+    Boolean(draft.missingFields?.length) ||
+    Boolean(draft.uncertainFields?.length) ||
+    Boolean(draft.fieldConfidences && Object.keys(draft.fieldConfidences).length > 0);
+
+  if (!hasDiagnostics) return null;
+
+  const missingLabels = (draft.missingFields || []).map(
+    (k) => PASSPORT_REQUIRED_FIELDS.find((f) => f.key === k)?.label || k
+  );
+  const uncertainLabels = (draft.uncertainFields || []).map(
+    (k) => PASSPORT_REQUIRED_FIELDS.find((f) => f.key === k)?.label || k
+  );
+
+  return (
+    <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 text-[10.5px]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-black text-[#0F172A]">
+          Audit Ekstraksi OCR, Konfidensi &amp; Perbandingan MRZ vs VIZ
+        </span>
+        {typeof draft.ocrConfidence === "number" && (
+          <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-800">
+            Rata-rata OCR: {draft.ocrConfidence}%
+          </span>
+        )}
+      </div>
+
+      {draft.mrzStructureIssues && draft.mrzStructureIssues.length > 0 && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-amber-900">
+          <div className="font-bold">Struktur MRZ TD3 Perlu Dicek:</div>
+          <ul className="list-disc pl-4 space-y-0.5">
+            {draft.mrzStructureIssues.map((iss, idx) => (
+              <li key={idx}>{iss}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {draft.mrzVizMismatches && draft.mrzVizMismatches.length > 0 && (
+        <div className="rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-2 text-rose-900 space-y-1">
+          <div className="font-black">
+            Ketidakcocokan MRZ vs Teks Visual (VIZ) ({draft.mrzVizMismatches.length}):
+          </div>
+          <div className="overflow-x-auto rounded border border-rose-200 bg-white">
+            <table className="w-full text-left text-[10px]">
+              <thead className="bg-rose-100/70 text-rose-950 font-bold">
+                <tr>
+                  <th className="px-2 py-1">Kolom</th>
+                  <th className="px-2 py-1">Nilai MRZ</th>
+                  <th className="px-2 py-1">Nilai Visual (VIZ)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-rose-100">
+                {draft.mrzVizMismatches.map((mm) => (
+                  <tr key={mm.field}>
+                    <td className="px-2 py-1 font-bold">{mm.label}</td>
+                    <td className="px-2 py-1 font-mono text-rose-800">{mm.mrzValue}</td>
+                    <td className="px-2 py-1 font-mono text-slate-800">{mm.vizValue}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {(missingLabels.length > 0 || uncertainLabels.length > 0) && (
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          {missingLabels.length > 0 && (
+            <div className="rounded-lg border border-rose-200 bg-white px-2.5 py-1.5">
+              <div className="font-bold text-rose-700">
+                Kolom Belum Terbaca ({missingLabels.length}):
+              </div>
+              <div className="text-slate-700">{missingLabels.join(", ")}</div>
+            </div>
+          )}
+          {uncertainLabels.length > 0 && (
+            <div className="rounded-lg border border-amber-200 bg-white px-2.5 py-1.5">
+              <div className="font-bold text-amber-800">
+                Kolom Perlu Dicek / Ragu ({uncertainLabels.length}):
+              </div>
+              <div className="text-slate-700">{uncertainLabels.join(", ")}</div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {draft.fieldConfidences && Object.keys(draft.fieldConfidences).length > 0 && (
+        <details className="rounded-lg border border-slate-200 bg-white">
+          <summary className="cursor-pointer px-2.5 py-1.5 text-[10px] font-bold text-slate-700 hover:bg-slate-50">
+            Detail Konfidensi Per Kolom (12 Kolom Standar Paspor)
+          </summary>
+          <div className="grid grid-cols-1 gap-1 border-t border-slate-100 p-2 sm:grid-cols-2">
+            {PASSPORT_REQUIRED_FIELDS.map(({ key, label }) => {
+              const fc = draft.fieldConfidences?.[key];
+              if (!fc) return null;
+              return (
+                <div
+                  key={key}
+                  className="flex items-center justify-between gap-2 rounded border border-slate-100 px-2 py-1 text-[9.5px]"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-700 truncate">{label}</div>
+                    <div className="text-slate-500 truncate">
+                      {fc.source} {fc.reason ? `· ${fc.reason}` : ""}
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 font-mono font-bold ${
+                      fc.status === "HIGH"
+                        ? "bg-emerald-100 text-emerald-800"
+                        : fc.status === "MEDIUM"
+                        ? "bg-amber-100 text-amber-800"
+                        : "bg-rose-100 text-rose-800"
+                    }`}
+                  >
+                    {fc.status === "MISSING" ? "0%" : `${fc.confidence}%`}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
+const PASSPORT_POLICY_STORAGE_KEY = "tamima_passport_validation_policy_v1";
+
+function loadValidationPolicy(): PassportValidationPolicy {
+  if (typeof window === "undefined") return DEFAULT_PASSPORT_VALIDATION_POLICY;
+  try {
+    const raw = window.localStorage.getItem(PASSPORT_POLICY_STORAGE_KEY);
+    if (!raw) return DEFAULT_PASSPORT_VALIDATION_POLICY;
+    const parsed = JSON.parse(raw) as Partial<PassportValidationPolicy>;
+    return {
+      minValidityMonths:
+        typeof parsed.minValidityMonths === "number" &&
+        Number.isFinite(parsed.minValidityMonths)
+          ? Math.max(0, Math.min(36, parsed.minValidityMonths))
+          : DEFAULT_PASSPORT_VALIDATION_POLICY.minValidityMonths,
+      referenceDateIso: parsed.referenceDateIso || "",
+      minOcrConfidence:
+        typeof parsed.minOcrConfidence === "number" &&
+        Number.isFinite(parsed.minOcrConfidence)
+          ? parsed.minOcrConfidence
+          : DEFAULT_PASSPORT_VALIDATION_POLICY.minOcrConfidence,
+      visaProfileLabel:
+        parsed.visaProfileLabel || DEFAULT_PASSPORT_VALIDATION_POLICY.visaProfileLabel,
+    };
+  } catch {
+    return DEFAULT_PASSPORT_VALIDATION_POLICY;
+  }
+}
+
+function validationStatusBadgeClasses(status: PassportValidationStatus): string {
+  if (status === "Valid") return "border-emerald-300 bg-emerald-100 text-emerald-900";
+  if (status === "Warning") return "border-amber-300 bg-amber-100 text-amber-900";
+  if (status === "Manual Review Required") {
+    return "border-violet-300 bg-violet-100 text-violet-900";
+  }
+  return "border-rose-300 bg-rose-100 text-rose-900";
+}
+
+function PassportValidationBadge({
+  status,
+  compact = false,
+  title,
+}: {
+  status: PassportValidationStatus;
+  compact?: boolean;
+  title?: string;
+}) {
+  return (
+    <span
+      title={title}
+      className={`inline-flex items-center gap-1 rounded-full border font-bold whitespace-nowrap ${
+        compact ? "px-2 py-0.5 text-[9.5px]" : "px-2.5 py-0.5 text-[10px]"
+      } ${validationStatusBadgeClasses(status)}`}
+    >
+      {status === "Valid" && <CheckCircle2 size={compact ? 10 : 11} />}
+      {status === "Warning" && <AlertTriangle size={compact ? 10 : 11} />}
+      {status === "Manual Review Required" && <AlertTriangle size={compact ? 10 : 11} />}
+      {status === "Invalid" && <AlertCircle size={compact ? 10 : 11} />}
+      {status}
+    </span>
+  );
+}
+
+function PassportValidationPanel({
+  validation,
+  policy,
+  onPolicyChange,
+}: {
+  validation: PassportValidationResult;
+  policy: PassportValidationPolicy;
+  onPolicyChange: (next: PassportValidationPolicy) => void;
+}) {
+  const wrapTone =
+    validation.status === "Valid"
+      ? "border-emerald-200 bg-emerald-50/65"
+      : validation.status === "Warning"
+      ? "border-amber-200 bg-amber-50/70"
+      : validation.status === "Manual Review Required"
+      ? "border-violet-200 bg-violet-50/70"
+      : "border-rose-300 bg-rose-50/75";
+
+  const flaggedChecks = validation.checks.filter((c) => c.severity !== "pass");
+  const matchedPreset =
+    PASSPORT_VISA_VALIDITY_PRESETS.find(
+      (p) => p.id !== "custom" && p.minValidityMonths === policy.minValidityMonths
+    )?.id || "custom";
+
+  return (
+    <div className={`space-y-2 rounded-xl border p-2.5 text-[10.5px] ${wrapTone}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <ShieldCheck size={14} className="text-[#0F172A]" />
+          <span className="font-black text-[#0F172A]">
+            Hasil Validasi Paspor:
+          </span>
+          <PassportValidationBadge status={validation.status} />
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-700">
+          <span>
+            Rujukan: <strong>{validation.referenceDateIso}</strong>
+          </span>
+          {validation.remainingDays !== null && (
+            <span className="rounded bg-white/80 px-1.5 py-0.5 font-bold">
+              {validation.remainingDays < 0
+                ? `Expired ${Math.abs(validation.remainingDays)} hr`
+                : `Sisa ${validation.remainingMonthsApprox} bln (${validation.remainingDays} hr)`}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="font-semibold text-slate-800 leading-snug">
+        {validation.summary}
+      </div>
+
+      {/* Configurable Visa Validity Requirement */}
+      <div className="grid grid-cols-1 gap-1.5 rounded-lg border border-slate-200/80 bg-white/85 p-2 sm:grid-cols-3">
+        <label className="space-y-0.5">
+          <span className="block text-[9.5px] font-bold text-slate-600">
+            Profil Syarat Visa
+          </span>
+          <select
+            value={matchedPreset}
+            onChange={(e) => {
+              const found = PASSPORT_VISA_VALIDITY_PRESETS.find(
+                (p) => p.id === e.target.value
+              );
+              if (found && found.id !== "custom") {
+                onPolicyChange({
+                  ...policy,
+                  minValidityMonths: found.minValidityMonths,
+                  visaProfileLabel: found.label,
+                });
+              }
+            }}
+            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[10px] font-semibold text-slate-800"
+          >
+            {PASSPORT_VISA_VALIDITY_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="space-y-0.5">
+          <span className="block text-[9.5px] font-bold text-slate-600">
+            Min. Berlaku (Bulan)
+          </span>
+          <input
+            type="number"
+            min={0}
+            max={36}
+            value={policy.minValidityMonths}
+            onChange={(e) => {
+              const n = Math.max(0, Math.min(36, Number(e.target.value) || 0));
+              onPolicyChange({
+                ...policy,
+                minValidityMonths: n,
+                visaProfileLabel: `Kustom (${n} Bulan)`,
+              });
+            }}
+            className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[10px] font-bold text-slate-800"
+          />
+        </label>
+
+        <label className="space-y-0.5">
+          <span className="block text-[9.5px] font-bold text-slate-600">
+            Tgl Rujukan / Berangkat
+          </span>
+          <input
+            type="date"
+            value={policy.referenceDateIso || ""}
+            onChange={(e) =>
+              onPolicyChange({
+                ...policy,
+                referenceDateIso: e.target.value,
+              })
+            }
+            className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[10px] text-slate-800"
+          />
+        </label>
+      </div>
+
+      {/* Issue Highlights */}
+      {flaggedChecks.length > 0 && (
+        <div className="space-y-1">
+          {flaggedChecks.map((chk) => (
+            <div
+              key={`${chk.id}-${chk.message}`}
+              className={`rounded-md border px-2 py-1 text-[10px] leading-snug ${
+                chk.severity === "error"
+                  ? "border-rose-200 bg-white text-rose-900"
+                  : chk.severity === "review"
+                  ? "border-violet-200 bg-white text-violet-900"
+                  : "border-amber-200 bg-white text-amber-900"
+              }`}
+            >
+              <strong className="uppercase">
+                [{chk.severity === "error" ? "INVALID" : chk.severity === "review" ? "REVIEW" : "WARNING"} · {chk.label}]
+              </strong>{" "}
+              {chk.message}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Full Rule Audit */}
+      <details className="rounded-lg border border-slate-200/80 bg-white/90">
+        <summary className="cursor-pointer px-2.5 py-1 text-[10px] font-bold text-slate-700 hover:bg-slate-50">
+          Rincian Aturan Validasi ({validation.checks.length - flaggedChecks.length}/{validation.checks.length} Lolos)
+        </summary>
+        <div className="divide-y divide-slate-100 border-t border-slate-100">
+          {validation.checks.map((chk, i) => (
+            <div
+              key={`${chk.id}-${i}`}
+              className="flex items-start justify-between gap-2 px-2.5 py-1 text-[9.5px]"
+            >
+              <div>
+                <div className="font-bold text-slate-800">{chk.label}</div>
+                <div className="text-slate-600">{chk.message}</div>
+              </div>
+              <span
+                className={`shrink-0 rounded px-1.5 py-0.5 font-bold uppercase ${
+                  chk.severity === "pass"
+                    ? "bg-emerald-100 text-emerald-800"
+                    : chk.severity === "warning"
+                    ? "bg-amber-100 text-amber-800"
+                    : chk.severity === "review"
+                    ? "bg-violet-100 text-violet-800"
+                    : "bg-rose-100 text-rose-800"
+                }`}
+              >
+                {chk.severity}
+              </span>
+            </div>
+          ))}
+        </div>
+      </details>
+    </div>
+  );
 }
 
 function MrzCheckSummaryStrip({
@@ -385,6 +1093,7 @@ function PassportQualityBanner({
   onToggleCornerMode,
   onAutoRotate,
   onApplyPerspective,
+  onApplyAllAiSuggestions,
   onRecheck,
 }: {
   report: PassportImageQualityReport | null | undefined;
@@ -393,6 +1102,7 @@ function PassportQualityBanner({
   onToggleCornerMode: () => void;
   onAutoRotate: (deg: 90 | 180 | 270) => void;
   onApplyPerspective: () => void;
+  onApplyAllAiSuggestions: () => void;
   onRecheck: () => void;
 }) {
   if (!report) {
@@ -474,6 +1184,16 @@ function PassportQualityBanner({
             }`}
           >
             <Maximize2 size={11} /> {cornerMode ? "Selesai Sudut" : "Atur 4 Sudut"}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onApplyAllAiSuggestions}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[#0F172A] px-2.5 py-1 text-[10.5px] font-black text-white hover:bg-slate-800 disabled:opacity-50 shadow-sm"
+            title="Terapkan seluruh saran AI (Rotasi, Koreksi Perspektif, dan Optimalisasi Sudut) secara otomatis"
+          >
+            {busy ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} className="text-[#F97316]" />}
+            Terapkan Seluruh Saran AI
           </button>
           <button
             type="button"
@@ -791,12 +1511,605 @@ function InteractivePassportCanvas({
 }
 
 /* ============================================================================
+   PHASE 5 UI COMPONENTS: CAMERA CAPTURE, WORKFLOW STEPPER, OCR & EXPIRY ALERTS
+   ============================================================================ */
+
+function CameraCaptureModal({
+  open,
+  onClose,
+  onCaptureFile,
+  onOpenFallbackCapture,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onCaptureFile: (file: File) => void;
+  onOpenFallbackCapture: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
+  const [cameraError, setCameraError] = useState<string>("");
+  const [starting, setStarting] = useState(false);
+  const [capturedUrl, setCapturedUrl] = useState<string | null>(null);
+  const [capturedFile, setCapturedFile] = useState<File | null>(null);
+
+  const stopStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      stopStream();
+      setCapturedUrl(null);
+      setCapturedFile(null);
+      setCameraError("");
+      return;
+    }
+
+    if (capturedUrl) return;
+
+    let cancelled = false;
+    setStarting(true);
+    setCameraError("");
+
+    const startCamera = async () => {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.mediaDevices ||
+        !navigator.mediaDevices.getUserMedia
+      ) {
+        if (!cancelled) {
+          setCameraError(
+            "Browser atau konteks halaman saat ini belum mendukung akses kamera langsung. Gunakan tombol kamera perangkat di bawah."
+          );
+          setStarting(false);
+        }
+        return;
+      }
+
+      try {
+        stopStream();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => undefined);
+        }
+        setStarting(false);
+      } catch (err) {
+        if (cancelled) return;
+        const msg =
+          err instanceof Error && err.name === "NotAllowedError"
+            ? "Izin kamera ditolak oleh browser. Izinkan akses kamera atau gunakan kamera perangkat."
+            : "Kamera tidak terdeteksi atau sedang dipakai aplikasi lain.";
+        setCameraError(msg);
+        setStarting(false);
+      }
+    };
+
+    void startCamera();
+
+    return () => {
+      cancelled = true;
+      stopStream();
+    };
+  }, [open, facingMode, capturedUrl, stopStream]);
+
+  if (!open) return null;
+
+  const handleCaptureFrame = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.94);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        const file = new File([blob], `kamera-paspor-${stamp}.jpg`, {
+          type: "image/jpeg",
+        });
+        stopStream();
+        setCapturedUrl(dataUrl);
+        setCapturedFile(file);
+      },
+      "image/jpeg",
+      0.94
+    );
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[130] flex items-center justify-center bg-slate-950/75 p-3 sm:p-4 backdrop-blur-[1px]"
+      onClick={() => {
+        stopStream();
+        onClose();
+      }}
+    >
+      <div
+        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between bg-[#0F172A] px-4 py-3 text-white">
+          <div className="flex items-center gap-2.5">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#F97316] text-white">
+              <Camera size={16} />
+            </span>
+            <div>
+              <h3 className="text-sm font-black">Ambil Foto Paspor via Kamera</h3>
+              <p className="text-[11px] text-slate-300">
+                Posisikan seluruh halaman bio-data &amp; 2 baris MRZ di dalam bingkai.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              stopStream();
+              onClose();
+            }}
+            aria-label="Tutup kamera"
+            className="rounded-lg p-1.5 text-slate-300 hover:bg-white/10 hover:text-white"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="space-y-3 p-4">
+          <div className="relative flex min-h-[260px] sm:min-h-[340px] items-center justify-center overflow-hidden rounded-xl border border-slate-800 bg-slate-950">
+            {capturedUrl ? (
+              <img
+                src={capturedUrl}
+                alt="Hasil tangkapan kamera paspor"
+                className="max-h-[420px] w-auto max-w-full object-contain"
+              />
+            ) : cameraError ? (
+              <div className="max-w-md space-y-3 p-6 text-center text-slate-200">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-rose-500/20 text-rose-300">
+                  <CameraOff size={22} />
+                </div>
+                <div className="text-xs font-bold text-white">{cameraError}</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopStream();
+                    onClose();
+                    onOpenFallbackCapture();
+                  }}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#F97316] px-4 py-2 text-xs font-bold text-white hover:bg-[#ea580c]"
+                >
+                  <Camera size={14} /> Buka Kamera Perangkat (Fallback)
+                </button>
+              </div>
+            ) : (
+              <>
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="max-h-[420px] w-full object-contain"
+                />
+                {starting && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/75 text-white">
+                    <Loader2 size={24} className="animate-spin text-[#F97316]" />
+                    <span className="text-xs font-semibold">Menyiapkan kamera...</span>
+                  </div>
+                )}
+                {/* Passport Bio-data + Bottom MRZ Alignment Frame */}
+                {!starting && (
+                  <div className="pointer-events-none absolute inset-4 sm:inset-6 flex flex-col justify-between rounded-xl border-2 border-dashed border-orange-400/80">
+                    <div className="flex items-center justify-between px-3 py-1.5 text-[10px] font-bold text-orange-200">
+                      <span className="rounded bg-slate-950/75 px-2 py-0.5">
+                        PASTIKAN 4 SUDUT HALAMAN TERLIHAT
+                      </span>
+                      <span className="rounded bg-slate-950/75 px-2 py-0.5">
+                        HINDARI PANTULAN LAMPU
+                      </span>
+                    </div>
+                    <div className="mx-3 mb-2 rounded border border-emerald-400/70 bg-emerald-950/45 py-1 text-center font-mono text-[10px] font-bold tracking-wider text-emerald-200">
+                      ZONA MRZ (P&lt;IDN... 2 BARIS BAWAH)
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {!capturedUrl ? (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFacingMode((m) => (m === "environment" ? "user" : "environment"))
+                    }
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <RefreshCw size={13} />
+                    {facingMode === "environment" ? "Kamera Belakang" : "Kamera Depan"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopStream();
+                      onClose();
+                      onOpenFallbackCapture();
+                    }}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <Upload size={13} /> Kamera Native / Galeri
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  disabled={starting || Boolean(cameraError)}
+                  onClick={handleCaptureFrame}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#F97316] px-4 py-2 text-xs font-bold text-white hover:bg-[#ea580c] disabled:opacity-45"
+                >
+                  <Camera size={14} /> Ambil Foto
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCapturedUrl(null);
+                    setCapturedFile(null);
+                  }}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <RotateCcw size={13} /> Foto Ulang
+                </button>
+                <button
+                  type="button"
+                  disabled={!capturedFile}
+                  onClick={() => {
+                    if (!capturedFile) return;
+                    const file = capturedFile;
+                    stopStream();
+                    onCaptureFile(file);
+                    onClose();
+                  }}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0F172A] px-4 py-2 text-xs font-bold text-white hover:bg-[#1e293b] disabled:opacity-50"
+                >
+                  <CheckCircle2 size={14} className="text-[#F97316]" /> Gunakan Foto Paspor Ini
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PassportScanWorkflowBar({
+  queueCount,
+  selectedItem,
+  validation,
+  manuallyConfirmed,
+  isSaved,
+}: {
+  queueCount: number;
+  selectedItem: PassportQueueItem | null;
+  validation: PassportValidationResult;
+  manuallyConfirmed: boolean;
+  isSaved: boolean;
+}) {
+  const qStatus = selectedItem?.qualityReport?.status;
+  const ocrStatus = selectedItem?.ocrStatus;
+
+  const steps: Array<{
+    num: string;
+    label: string;
+    detail: string;
+    tone: "done" | "active" | "warn" | "error" | "idle";
+  }> = [
+    {
+      num: "1",
+      label: "Upload / Kamera",
+      detail: queueCount > 0 ? `${queueCount} halaman siap` : "Pilih file atau kamera",
+      tone: queueCount > 0 ? "done" : "active",
+    },
+    {
+      num: "2",
+      label: "Kualitas & Crop",
+      detail: !selectedItem
+        ? "Menunggu gambar"
+        : qStatus === "Good"
+        ? `Good (${selectedItem.qualityReport?.score ?? 100}/100)`
+        : qStatus === "Failed"
+        ? "Gagal kualitas"
+        : qStatus
+        ? `${qStatus} (${selectedItem.qualityReport?.score ?? 0}/100)`
+        : "Siap periksa",
+      tone: !selectedItem
+        ? "idle"
+        : qStatus === "Good"
+        ? "done"
+        : qStatus === "Failed"
+        ? "error"
+        : qStatus
+        ? "warn"
+        : "active",
+    },
+    {
+      num: "3",
+      label: "OCR & MRZ",
+      detail: !selectedItem
+        ? "Menunggu proses"
+        : ocrStatus === "PROCESSING"
+        ? `Memproses ${selectedItem.ocrProgress}%`
+        : ocrStatus === "DONE"
+        ? selectedItem.parsed?.mrzValid
+          ? "MRZ Verified"
+          : "OCR Selesai"
+        : ocrStatus === "ERROR"
+        ? "OCR Error"
+        : "Siap OCR",
+      tone: !selectedItem
+        ? "idle"
+        : ocrStatus === "PROCESSING"
+        ? "active"
+        : ocrStatus === "ERROR"
+        ? "error"
+        : ocrStatus === "DONE"
+        ? selectedItem.parsed?.mrzValid
+          ? "done"
+          : "warn"
+        : "idle",
+    },
+    {
+      num: "4",
+      label: "Validasi Paspor",
+      detail: validation.status,
+      tone:
+        validation.status === "Valid"
+          ? "done"
+          : validation.status === "Invalid"
+          ? "error"
+          : "warn",
+    },
+    {
+      num: "5",
+      label: "Konfirmasi & Simpan",
+      detail: manuallyConfirmed
+        ? isSaved
+          ? "Tersimpan & Confirmed"
+          : "Siap Simpan"
+        : "Menunggu Review",
+      tone: manuallyConfirmed && isSaved ? "done" : manuallyConfirmed ? "active" : "idle",
+    },
+  ];
+
+  const toneCls = (tone: "done" | "active" | "warn" | "error" | "idle") => {
+    if (tone === "done") return "border-emerald-200 bg-emerald-50/70 text-emerald-950";
+    if (tone === "active") return "border-[#F97316] bg-orange-50/75 text-[#0F172A]";
+    if (tone === "warn") return "border-amber-200 bg-amber-50/70 text-amber-950";
+    if (tone === "error") return "border-rose-200 bg-rose-50/75 text-rose-950";
+    return "border-slate-200 bg-white text-slate-600";
+  };
+
+  const badgeCls = (tone: "done" | "active" | "warn" | "error" | "idle") => {
+    if (tone === "done") return "bg-emerald-600 text-white";
+    if (tone === "active") return "bg-[#F97316] text-white";
+    if (tone === "warn") return "bg-amber-600 text-white";
+    if (tone === "error") return "bg-rose-600 text-white";
+    return "bg-[#0F172A] text-white";
+  };
+
+  return (
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+      {steps.map((s) => (
+        <div
+          key={s.num}
+          className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 transition ${toneCls(
+            s.tone
+          )}`}
+        >
+          <span
+            className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-black tabular-nums ${badgeCls(
+              s.tone
+            )}`}
+          >
+            {s.tone === "done" ? "✓" : s.num}
+          </span>
+          <div className="min-w-0">
+            <div className="truncate text-[10.5px] font-black leading-tight">{s.label}</div>
+            <div className="truncate text-[9.5px] font-medium opacity-80">{s.detail}</div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function PassportOcrStatusBanner({
+  item,
+  scanningAll,
+}: {
+  item: PassportQueueItem | null;
+  scanningAll: boolean;
+}) {
+  if (!item) return null;
+  const isProcessing = item.ocrStatus === "PROCESSING" || scanningAll;
+  const isError = item.ocrStatus === "ERROR";
+  if (!isProcessing && !isError) return null;
+
+  if (isError && !isProcessing) {
+    return (
+      <div className="flex items-start gap-2 rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] text-rose-900">
+        <AlertCircle size={14} className="mt-0.5 shrink-0 text-rose-600" />
+        <div>
+          <div className="font-black">Pembacaan OCR Gagal / Terhenti</div>
+          <div className="text-[10.5px]">{item.ocrMessage}</div>
+        </div>
+      </div>
+    );
+  }
+
+  const pct = Math.max(0, Math.min(100, item.ocrProgress || 0));
+  return (
+    <div className="space-y-1.5 rounded-xl border border-[#F97316]/40 bg-orange-50/75 px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center gap-1.5 font-black text-[#0F172A]">
+          <Loader2 size={14} className="animate-spin text-[#F97316]" />
+          <span>Sedang Memproses OCR &amp; Deteksi MRZ TD3...</span>
+        </div>
+        <span className="font-mono text-[11px] font-black text-[#F97316] tabular-nums">
+          {pct}%
+        </span>
+      </div>
+      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+        <div
+          className="h-full rounded-full bg-[#F97316] transition-all duration-200"
+          style={{ width: `${Math.max(8, pct)}%` }}
+        />
+      </div>
+      <div className="text-[10px] font-medium text-slate-600">
+        {item.ocrMessage || "Menganalisis teks halaman bio-data dan baris MRZ..."}
+      </div>
+    </div>
+  );
+}
+
+function PassportExpiryWarningBanner({
+  expiryDate,
+  validation,
+  policy,
+}: {
+  expiryDate: string;
+  validation: PassportValidationResult;
+  policy: PassportValidationPolicy;
+}) {
+  const expiredCheck = validation.checks.find(
+    (c) => c.id === "expired_passport" && c.severity === "error"
+  );
+  const lowValidityCheck = validation.checks.find(
+    (c) => c.id === "validity_below_minimum" && c.severity === "warning"
+  );
+
+  if (!expiredCheck && !lowValidityCheck) return null;
+
+  const isExpired = Boolean(expiredCheck);
+  return (
+    <div
+      role="alert"
+      className={`flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-[11px] ${
+        isExpired
+          ? "border-rose-300 bg-rose-50 text-rose-950"
+          : "border-amber-300 bg-amber-50 text-amber-950"
+      }`}
+    >
+      {isExpired ? (
+        <AlertCircle size={16} className="mt-0.5 shrink-0 text-rose-700" />
+      ) : (
+        <AlertTriangle size={16} className="mt-0.5 shrink-0 text-amber-700" />
+      )}
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <span className="font-black uppercase tracking-wide">
+            {isExpired
+              ? "Peringatan: Paspor Sudah Kedaluwarsa (Expired)"
+              : `Peringatan: Masa Berlaku Paspor < ${policy.minValidityMonths} Bulan`}
+          </span>
+          {expiryDate && (
+            <span className="rounded bg-white/85 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums">
+              Exp: {expiryDate}
+            </span>
+          )}
+        </div>
+        <p className="text-[10.5px] leading-snug">
+          {isExpired ? expiredCheck?.message : lowValidityCheck?.message}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function ExtractedPassportPreviewStrip({ draft }: { draft: PassportFormDraft }) {
+  const hasAny =
+    Boolean(draft.passportNumber) ||
+    Boolean(draft.fullName) ||
+    Boolean(draft.dateOfBirth) ||
+    Boolean(draft.expiryDate);
+  if (!hasAny) return null;
+
+  const cells: Array<{ label: string; value: string; mono?: boolean }> = [
+    { label: "No. Paspor", value: draft.passportNumber || "—", mono: true },
+    { label: "Nama Lengkap", value: draft.fullName || "—" },
+    {
+      label: "WN / JK",
+      value: `${draft.nationality || "—"} · ${draft.gender || "—"}`,
+      mono: true,
+    },
+    { label: "Tgl Lahir", value: draft.dateOfBirth || "—", mono: true },
+    { label: "Tgl Terbit", value: draft.issueDate || "—", mono: true },
+    { label: "Habis Berlaku", value: draft.expiryDate || "—", mono: true },
+  ];
+
+  return (
+    <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-2.5">
+      <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] font-black uppercase tracking-wider text-[#0F172A]">
+        <span>Pratinjau Data Terekstrak (Bio-Data Summary)</span>
+        <span className="font-mono text-[9.5px] font-bold text-slate-500">
+          {draft.passportType || "P"} · {draft.issuingOffice || "Kanim —"}
+        </span>
+      </div>
+      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+        {cells.map((c) => (
+          <div key={c.label} className="rounded-lg border border-slate-200/80 bg-white px-2 py-1">
+            <div className="text-[9px] font-bold uppercase text-slate-500">{c.label}</div>
+            <div
+              className={`truncate text-[10.5px] font-bold text-[#0F172A] ${
+                c.mono ? "font-mono tabular-nums" : ""
+              }`}
+              title={c.value}
+            >
+              {c.value}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
    MAIN PASSPORT SCANNER & MANIFEST MODULE
    ============================================================================ */
 
 export function PassportScannerModule({
   groups = [],
+  bookings = [],
+  passengers = [],
   onSyncRecordsToErp,
+  onErpDataChanged,
   onToast,
 }: PassportScannerModuleProps) {
   const [records, setRecords] = useState<PassportManifestRecord[]>(() =>
@@ -808,6 +2121,7 @@ export function PassportScannerModule({
   const [uploadErrors, setUploadErrors] = useState<string[]>([]);
   const [importingFiles, setImportingFiles] = useState(false);
   const [importStatusText, setImportStatusText] = useState("");
+  const [cameraModalOpen, setCameraModalOpen] = useState(false);
   const [compression, setCompression] = useState<CompressionSettings>(
     PASSPORT_DEFAULT_COMPRESSION
   );
@@ -825,6 +2139,9 @@ export function PassportScannerModule({
     );
     const draft = recordToFormDraft(existing || PRELOADED_PASSPORT_RECORD);
     if (!existing) draft.editingId = null;
+    if (!draft.ocrBaseline) {
+      draft.ocrBaseline = extractBaselineSnapshot(PRELOADED_PASSPORT_RECORD);
+    }
     return draft;
   });
   const [mrzPasteInput, setMrzPasteInput] = useState(
@@ -836,6 +2153,51 @@ export function PassportScannerModule({
   const [syncGroupId, setSyncGroupId] = useState<string>(
     groups[0] ? String(groups[0].id) : ""
   );
+  const [syncBookingId, setSyncBookingId] = useState<string>(
+    bookings[0] ? String(bookings[0].id) : ""
+  );
+  const [syncTargetPassengerId, setSyncTargetPassengerId] = useState<string>("");
+  const [syncVisaId, setSyncVisaId] = useState<string>("");
+  const [createVisaDraftIfMissing, setCreateVisaDraftIfMissing] = useState<boolean>(true);
+  const [replaceMode, setReplaceMode] = useState<"AUTO" | "RESCAN_REPLACE">("AUTO");
+  const [erpIntegrationError, setErpIntegrationError] = useState<string>("");
+  const [showIntegrationArchive, setShowIntegrationArchive] = useState<boolean>(false);
+  const [retentionBusy, setRetentionBusy] = useState<boolean>(false);
+  const [intakeBusyId, setIntakeBusyId] = useState<number | null>(null);
+  const [erpCtx, setErpCtx] = useState<{
+    loaded: boolean;
+    loading: boolean;
+    actorRole: string;
+    canViewRawPassportImages: boolean;
+    retentionPolicyDays: number;
+    passengers: ExistingErpPassengerRef[];
+    groups: Array<{ id: number; groupCode: string; name: string; bookingId?: number | null }>;
+    bookings: PassportScannerBookingRef[];
+    visaApplications: ErpVisaApplicationRef[];
+    passportVersions: ErpPassportVersionRef[];
+    passportIntakes: ErpPassportIntakeRef[];
+    auditLogs: ErpAuditLogRef[];
+  }>({
+    loaded: false,
+    loading: false,
+    actorRole: "viewer",
+    canViewRawPassportImages: false,
+    retentionPolicyDays: 90,
+    passengers: [],
+    groups: [],
+    bookings: [],
+    visaApplications: [],
+    passportVersions: [],
+    passportIntakes: [],
+    auditLogs: [],
+  });
+  const [archivePreviewModal, setArchivePreviewModal] = useState<{
+    title: string;
+    subtitle: string;
+    blobUrl: string | null;
+    loading: boolean;
+    error: string;
+  } | null>(null);
   const [search, setSearch] = useState("");
   const [editingRecord, setEditingRecord] = useState<PassportManifestRecord | null>(
     null
@@ -844,7 +2206,127 @@ export function PassportScannerModule({
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false);
   const [saveStateLabel, setSaveStateLabel] = useState<string>("Tersimpan lokal");
+  const [validationPolicy, setValidationPolicy] = useState<PassportValidationPolicy>(() =>
+    loadValidationPolicy()
+  );
   const manifestSel = useTableSelection<string>();
+
+  const loadErpIntegrationContext = useCallback(async () => {
+    setErpCtx((prev) => ({ ...prev, loading: true }));
+    try {
+      const res = await apiFetch("/api/umrah/passport-integration/context", {
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        setErpCtx((prev) => ({ ...prev, loading: false }));
+        return;
+      }
+      const json = (await res.json()) as {
+        actorRole?: string;
+        canViewRawPassportImages?: boolean;
+        retentionPolicyDays?: number;
+        passengers?: ExistingErpPassengerRef[];
+        groups?: Array<{ id: number; groupCode: string; name: string; bookingId?: number | null }>;
+        bookings?: PassportScannerBookingRef[];
+        visaApplications?: ErpVisaApplicationRef[];
+        passportVersions?: ErpPassportVersionRef[];
+        passportIntakes?: ErpPassportIntakeRef[];
+        auditLogs?: ErpAuditLogRef[];
+      };
+      setErpCtx({
+        loaded: true,
+        loading: false,
+        actorRole: String(json.actorRole || "viewer"),
+        canViewRawPassportImages: Boolean(json.canViewRawPassportImages),
+        retentionPolicyDays:
+          typeof json.retentionPolicyDays === "number" && json.retentionPolicyDays > 0
+            ? json.retentionPolicyDays
+            : 90,
+        passengers: Array.isArray(json.passengers) ? json.passengers : [],
+        groups: Array.isArray(json.groups) ? json.groups : [],
+        bookings: Array.isArray(json.bookings) ? json.bookings : [],
+        visaApplications: Array.isArray(json.visaApplications) ? json.visaApplications : [],
+        passportVersions: Array.isArray(json.passportVersions) ? json.passportVersions : [],
+        passportIntakes: Array.isArray(json.passportIntakes) ? json.passportIntakes : [],
+        auditLogs: Array.isArray(json.auditLogs) ? json.auditLogs : [],
+      });
+      if (Array.isArray(json.bookings) && json.bookings.length > 0) {
+        setSyncBookingId((cur) => cur || String(json.bookings![0].id));
+      }
+      if (Array.isArray(json.groups) && json.groups.length > 0) {
+        setSyncGroupId((cur) => cur || String(json.groups![0].id));
+      }
+    } catch {
+      setErpCtx((prev) => ({ ...prev, loading: false }));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadErpIntegrationContext();
+  }, [loadErpIntegrationContext]);
+
+  const effectiveGroups = erpCtx.groups.length ? erpCtx.groups : groups;
+  const effectiveBookings = erpCtx.bookings.length ? erpCtx.bookings : bookings;
+  const effectivePassengers = erpCtx.loaded ? erpCtx.passengers : passengers;
+
+  const openPreservedImageModal = useCallback(
+    async (imageUrl: string, title: string, subtitle: string) => {
+      setArchivePreviewModal({
+        title,
+        subtitle,
+        blobUrl: null,
+        loading: true,
+        error: "",
+      });
+      try {
+        const res = imageUrl.startsWith("/api/")
+          ? await apiFetch(imageUrl, { cache: "no-store" })
+          : await fetch(imageUrl);
+        if (!res.ok) {
+          throw new Error(`Gagal memuat gambar arsip (HTTP ${res.status}).`);
+        }
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        setArchivePreviewModal({
+          title,
+          subtitle,
+          blobUrl: objectUrl,
+          loading: false,
+          error: "",
+        });
+      } catch (err) {
+        setArchivePreviewModal({
+          title,
+          subtitle,
+          blobUrl: null,
+          loading: false,
+          error: err instanceof Error ? err.message : "Gambar paspor asli gagal dimuat.",
+        });
+      }
+    },
+    []
+  );
+
+  const closeArchivePreviewModal = useCallback(() => {
+    setArchivePreviewModal((prev) => {
+      if (prev?.blobUrl) {
+        URL.revokeObjectURL(prev.blobUrl);
+      }
+      return null;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(
+        PASSPORT_POLICY_STORAGE_KEY,
+        JSON.stringify(validationPolicy)
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [validationPolicy]);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -859,6 +2341,7 @@ export function PassportScannerModule({
   }, [showPrintModal]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const queueRef = useRef<PassportQueueItem[]>([]);
   queueRef.current = queue;
   const recordsRef = useRef<PassportManifestRecord[]>([]);
@@ -903,31 +2386,25 @@ export function PassportScannerModule({
         ]);
         if (!active) return;
 
-        const parsedPreload = {
-          pageKind: "IDENTITAS" as const,
-          passportNumber: PRELOADED_PASSPORT_RECORD.passportNumber,
-          fullName: PRELOADED_PASSPORT_RECORD.fullName,
-          endorsementName: PRELOADED_PASSPORT_RECORD.endorsementName,
-          nationality: PRELOADED_PASSPORT_RECORD.nationality,
-          gender: PRELOADED_PASSPORT_RECORD.gender,
-          placeOfBirth: PRELOADED_PASSPORT_RECORD.placeOfBirth,
-          dateOfBirth: PRELOADED_PASSPORT_RECORD.dateOfBirth,
-          issueDate: PRELOADED_PASSPORT_RECORD.issueDate,
-          expiryDate: PRELOADED_PASSPORT_RECORD.expiryDate,
-          issuingOffice: PRELOADED_PASSPORT_RECORD.issuingOffice,
-          registrationNo: PRELOADED_PASSPORT_RECORD.registrationNo,
-          personalNumber: PRELOADED_PASSPORT_RECORD.personalNumber || "",
-          mrzLine1: PRELOADED_PASSPORT_RECORD.mrzLine1,
-          mrzLine2: PRELOADED_PASSPORT_RECORD.mrzLine2,
-          mrzValid: true,
-          checks: {
-            passportNoOk: true,
-            dobOk: true,
-            expiryOk: true,
-            compositeOk: true,
-            personalNoOk: true,
-          },
-        };
+        const parsedPreload = parseIndonesianPassportText(
+          [
+            "REPUBLIK INDONESIA",
+            "JENIS / TYPE  KODE NEGARA  NO. PASPOR",
+            "P  IDN  X5291130",
+            "NAMA LENGKAP / FULL NAME",
+            "NUR FALAH SYARIF",
+            "KEWARGANEGARAAN / NATIONALITY",
+            "INDONESIA",
+            "TGL. LAHIR / DATE OF BIRTH   KELAMIN / SEX   TEMPAT LAHIR / PLACE OF BIRTH",
+            "05 JUL 1976  L/M  PEMALANG",
+            "TGL. PENGELUARAN / DATE OF ISSUE   TGL. HABIS BERLAKU / DATE OF EXPIRY",
+            "25 FEB 2025  25 FEB 2035",
+            "NO.REG.  KANTOR YANG MENGELUARKAN / ISSUING OFFICE",
+            "1A53LF4717-BRS  PEMALANG",
+            PRELOADED_PASSPORT_RECORD.mrzLine1,
+            PRELOADED_PASSPORT_RECORD.mrzLine2,
+          ].join("\n")
+        );
 
         const qItem: PassportQueueItem = {
           id: PRELOADED_PASSPORT_RECORD.queueItemId || "preload-q-x5291130",
@@ -961,7 +2438,9 @@ export function PassportScannerModule({
           setLiveCropPreview((cur) => cur || detected.cropDataUrl);
         }
 
-        // Attach preview/crop/size to the preloaded manifest row & form draft if still active
+        const preloadBaseline = extractBaselineSnapshot(parsedPreload);
+
+        // Attach preview/crop/size/baseline to the preloaded manifest row & form draft if still active
         setRecords((prev) => {
           const idx = prev.findIndex(
             (r) =>
@@ -970,15 +2449,16 @@ export function PassportScannerModule({
           );
           if (idx === -1) return prev;
           const cur = prev[idx];
-          if (cur.cropPhotoDataUrl && cur.reducedImageDataUrl) return prev;
           const next = [...prev];
           next[idx] = {
             ...cur,
-            queueItemId: qItem.id,
+            queueItemId: cur.queueItemId || qItem.id,
             originalBytes: cur.originalBytes || blob.size,
             reducedBytes: cur.reducedBytes || compressed.byteSize,
             reducedImageDataUrl: cur.reducedImageDataUrl || compressed.dataUrl,
+            originalImageDataUrl: cur.originalImageDataUrl || rawDataUrl,
             cropPhotoDataUrl: cur.cropPhotoDataUrl || detected?.cropDataUrl,
+            ocrBaseline: cur.ocrBaseline || preloadBaseline,
           };
           return next;
         });
@@ -996,7 +2476,11 @@ export function PassportScannerModule({
             originalBytes: prev.originalBytes || blob.size,
             reducedBytes: prev.reducedBytes || compressed.byteSize,
             reducedImageDataUrl: prev.reducedImageDataUrl || compressed.dataUrl,
+            originalImageDataUrl: prev.originalImageDataUrl || rawDataUrl,
+            ocrBaseline: prev.ocrBaseline || preloadBaseline,
             cropPhotoDataUrl: prev.cropPhotoDataUrl || detected?.cropDataUrl || null,
+            fieldConfidences: prev.fieldConfidences || parsedPreload.fieldConfidences,
+            ocrConfidence: prev.ocrConfidence ?? parsedPreload.ocrConfidence,
           };
         });
       } catch {
@@ -1015,35 +2499,48 @@ export function PassportScannerModule({
         notify("Tempel 2 baris MRZ (44 karakter/baris) atau 1 baris gabungan 88 karakter.");
         return;
       }
-      const parsedMrz = extractMrzTd3(raw);
-      if (!parsedMrz) {
+      const parsed = parseIndonesianPassportText("", raw);
+      if (!parsed.mrzLine1 || !parsed.mrzLine2) {
         notify("Format MRZ TD3 tidak dikenali. Pastikan berisi baris P<IDN... dan baris ke-2 (88 karakter).");
         return;
       }
       setFormDraft((prev) => ({
         ...prev,
-        passportNumber: parsedMrz.passportNumber || prev.passportNumber,
-        fullName: parsedMrz.fullName || prev.fullName,
+        passportType: parsed.passportType || prev.passportType,
+        passportNumber: parsed.passportNumber || prev.passportNumber,
+        fullName: parsed.fullName || prev.fullName,
         nationality: normalizeNationalityCode(
-          parsedMrz.nationality || prev.nationality || "ID"
+          parsed.nationality || prev.nationality
         ),
-        gender: parsedMrz.gender || prev.gender,
-        dateOfBirth: parsedMrz.dateOfBirth
-          ? isoToPassportDisplayDate(parsedMrz.dateOfBirth)
+        gender: parsed.gender || prev.gender,
+        dateOfBirth: parsed.dateOfBirth
+          ? isoToPassportDisplayDate(parsed.dateOfBirth)
           : prev.dateOfBirth,
-        expiryDate: parsedMrz.expiryDate
-          ? isoToPassportDisplayDate(parsedMrz.expiryDate)
+        expiryDate: parsed.expiryDate
+          ? isoToPassportDisplayDate(parsed.expiryDate)
           : prev.expiryDate,
-        personalNumber: parsedMrz.personalNumber || prev.personalNumber,
-        mrzLine1: parsedMrz.line1,
-        mrzLine2: parsedMrz.line2,
-        mrzValid: parsedMrz.mrzValid,
-        mrzChecks: parsedMrz.checks,
+        personalNumber: parsed.personalNumber || prev.personalNumber,
+        mrzLine1: parsed.mrzLine1,
+        mrzLine2: parsed.mrzLine2,
+        mrzValid: parsed.mrzValid,
+        mrzStructureOk: parsed.mrzStructureOk,
+        mrzStructureIssues: parsed.mrzStructureIssues,
+        mrzChecks: parsed.checks,
+        ocrExtracted: parsed.verification.ocrExtracted,
+        mrzVerified: parsed.verification.mrzVerified,
+        manuallyConfirmed: false,
+        manuallyConfirmedAt: undefined,
+        fieldConfidences: parsed.fieldConfidences,
+        missingFields: parsed.missingFields,
+        uncertainFields: parsed.uncertainFields,
+        mrzVizMismatches: parsed.mrzVizMismatches,
+        ocrConfidence: parsed.ocrConfidence,
+        ocrBaseline: prev.ocrBaseline || extractBaselineSnapshot(parsed),
       }));
       notify(
-        parsedMrz.mrzValid
-          ? `MRZ Valid: ${parsedMrz.fullName || parsedMrz.passportNumber} (semua check digit cocok).`
-          : "MRZ terbaca — Perlu Cek Manual (ada check digit yang tidak cocok)."
+        parsed.mrzValid
+          ? `MRZ Valid: ${parsed.fullName || parsed.passportNumber} (semua check digit cocok — perlu konfirmasi manual).`
+          : "MRZ terbaca — Perlu Cek Manual (ada struktur atau check digit yang tidak cocok)."
       );
     },
     [notify]
@@ -1132,9 +2629,70 @@ export function PassportScannerModule({
   }, [records, search]);
 
   const mrzValidCount = useMemo(
-    () => records.filter((r) => r.mrzValid === true).length,
+    () => records.filter((r) => deriveMrzVerifiedStatus(r) === "VERIFIED").length,
     [records]
   );
+
+  const manualConfirmedCount = useMemo(
+    () => records.filter((r) => Boolean(r.manuallyConfirmed)).length,
+    [records]
+  );
+
+  const recordValidations = useMemo(
+    () => validatePassportManifestBatch(records, validationPolicy),
+    [records, validationPolicy]
+  );
+
+  const formValidation = useMemo(
+    () =>
+      validatePassportRecord(
+        {
+          id: formDraft.editingId || undefined,
+          passportType: formDraft.passportType,
+          passportNumber: formDraft.passportNumber,
+          fullName: formDraft.fullName,
+          nationality: formDraft.nationality,
+          gender: formDraft.gender,
+          placeOfBirth: formDraft.placeOfBirth,
+          dateOfBirth: formDraft.dateOfBirth,
+          issueDate: formDraft.issueDate,
+          expiryDate: formDraft.expiryDate,
+          issuingOffice: formDraft.issuingOffice,
+          mrzLine1: formDraft.mrzLine1,
+          mrzLine2: formDraft.mrzLine2,
+          mrzValid: formDraft.mrzValid,
+          mrzStructureOk: formDraft.mrzStructureOk,
+          mrzStructureIssues: formDraft.mrzStructureIssues,
+          mrzChecks: formDraft.mrzChecks,
+          ocrExtracted: formDraft.ocrExtracted,
+          mrzVerified: formDraft.mrzVerified,
+          manuallyConfirmed: formDraft.manuallyConfirmed,
+          ocrConfidence: formDraft.ocrConfidence,
+          fieldConfidences: formDraft.fieldConfidences,
+          missingFields: formDraft.missingFields,
+          uncertainFields: formDraft.uncertainFields,
+          mrzVizMismatches: formDraft.mrzVizMismatches,
+        },
+        records,
+        validationPolicy
+      ),
+    [formDraft, records, validationPolicy]
+  );
+
+  const validationCounts = useMemo(() => {
+    let valid = 0;
+    let warning = 0;
+    let review = 0;
+    let invalid = 0;
+    for (const r of records) {
+      const st = recordValidations[r.id]?.status;
+      if (st === "Valid") valid++;
+      else if (st === "Warning") warning++;
+      else if (st === "Manual Review Required") review++;
+      else if (st === "Invalid") invalid++;
+    }
+    return { valid, warning, review, invalid };
+  }, [records, recordValidations]);
 
   const syncFormFromQueueItem = useCallback((item: PassportQueueItem) => {
     const p = item.parsed;
@@ -1162,13 +2720,14 @@ export function PassportScannerModule({
       queueItemId: matched?.queueItemId || item.id,
       sourceFileName: matched?.sourceFileName || item.fileName,
       sourcePageNumber: matched?.sourcePageNumber ?? item.pageNumber,
+      passportType: p?.passportType || matched?.passportType || "",
       passportNumber: p?.passportNumber || matched?.passportNumber || "",
       nationality: normalizeNationalityCode(
-        p?.nationality || matched?.nationality || "ID"
+        p?.nationality || matched?.nationality || ""
       ),
       fullName: p?.fullName || matched?.fullName || "",
       endorsementName: p?.endorsementName || matched?.endorsementName || "",
-      gender: p?.gender || matched?.gender || "P",
+      gender: p?.gender || matched?.gender || "",
       placeOfBirth: p?.placeOfBirth || matched?.placeOfBirth || "",
       dateOfBirth: isoToPassportDisplayDate(p?.dateOfBirth || matched?.dateOfBirth || ""),
       issueDate: isoToPassportDisplayDate(p?.issueDate || matched?.issueDate || ""),
@@ -1183,10 +2742,32 @@ export function PassportScannerModule({
         p?.mrzValid !== undefined && p?.mrzValid !== null
           ? p.mrzValid
           : matched?.mrzValid ?? null,
+      mrzStructureOk: p?.mrzStructureOk ?? null,
+      mrzStructureIssues: p?.mrzStructureIssues || [],
       mrzChecks: p?.mrzLine1 ? p.checks : matched?.mrzChecks,
+      ocrExtracted: p
+        ? p.verification.ocrExtracted
+        : matched
+        ? deriveOcrExtractedStatus(matched)
+        : "NONE",
+      mrzVerified: p
+        ? p.verification.mrzVerified
+        : matched
+        ? deriveMrzVerifiedStatus(matched)
+        : "UNAVAILABLE",
+      // CRITICAL: Never auto-confirm documents from OCR
+      manuallyConfirmed: p ? false : Boolean(matched?.manuallyConfirmed),
+      manuallyConfirmedAt: p ? undefined : matched?.manuallyConfirmedAt,
+      ocrConfidence: p?.ocrConfidence ?? null,
+      fieldConfidences: p?.fieldConfidences || matched?.fieldConfidences,
+      missingFields: p?.missingFields || matched?.missingFields || [],
+      uncertainFields: p?.uncertainFields || matched?.uncertainFields || [],
+      mrzVizMismatches: p?.mrzVizMismatches || matched?.mrzVizMismatches || [],
       originalBytes: item.originalBytes || matched?.originalBytes,
       reducedBytes: item.reducedBytes || matched?.reducedBytes,
       reducedImageDataUrl: item.reducedDataUrl || matched?.reducedImageDataUrl,
+      originalImageDataUrl: item.originalDataUrl || matched?.originalImageDataUrl,
+      ocrBaseline: p ? extractBaselineSnapshot(p) : matched?.ocrBaseline,
     });
     const nextL1 = p?.mrzLine1 || matched?.mrzLine1 || "";
     const nextL2 = p?.mrzLine2 || matched?.mrzLine2 || "";
@@ -1200,18 +2781,19 @@ export function PassportScannerModule({
       const nowIso = new Date().toISOString();
 
       setRecords((prev) => {
-        // 1. If this queue item already has a row, update it
+        // 1. If this queue item already has a row, update it & reset manual confirmation
         const byQueueIdx = prev.findIndex((r) => r.queueItemId === item.id);
         if (byQueueIdx >= 0) {
           const cur = prev[byQueueIdx];
           const next = [...prev];
           next[byQueueIdx] = {
             ...cur,
+            passportType: parsed.passportType || cur.passportType || "",
             passportNumber: parsed.passportNumber || cur.passportNumber,
             fullName: parsed.fullName || cur.fullName,
             endorsementName: parsed.endorsementName || cur.endorsementName,
             nationality: normalizeNationalityCode(
-              parsed.nationality || cur.nationality || "ID"
+              parsed.nationality || cur.nationality || ""
             ),
             gender: parsed.gender || cur.gender,
             placeOfBirth: parsed.placeOfBirth || cur.placeOfBirth,
@@ -1225,8 +2807,18 @@ export function PassportScannerModule({
             mrzLine2: parsed.mrzLine2 || cur.mrzLine2,
             mrzValid: parsed.mrzValid !== null ? parsed.mrzValid : cur.mrzValid,
             mrzChecks: parsed.mrzLine1 ? parsed.checks : cur.mrzChecks,
+            ocrExtracted: parsed.verification.ocrExtracted,
+            mrzVerified: parsed.verification.mrzVerified,
+            manuallyConfirmed: false,
+            manuallyConfirmedAt: undefined,
+            fieldConfidences: parsed.fieldConfidences,
+            missingFields: parsed.missingFields,
+            uncertainFields: parsed.uncertainFields,
+            mrzVizMismatches: parsed.mrzVizMismatches,
             cropPhotoDataUrl: item.cropPhotoDataUrl || cur.cropPhotoDataUrl,
             reducedImageDataUrl: item.reducedDataUrl || cur.reducedImageDataUrl,
+            originalImageDataUrl: item.originalDataUrl || cur.originalImageDataUrl,
+            ocrBaseline: extractBaselineSnapshot(parsed),
             originalBytes: item.originalBytes,
             reducedBytes: item.reducedBytes,
             updatedAt: nowIso,
@@ -1283,10 +2875,11 @@ export function PassportScannerModule({
             next[matchPassIdx] = {
               ...cur,
               queueItemId: cur.queueItemId || item.id,
+              passportType: parsed.passportType || cur.passportType || "",
               fullName: parsed.fullName || cur.fullName,
               endorsementName: parsed.endorsementName || cur.endorsementName,
               nationality: normalizeNationalityCode(
-                parsed.nationality || cur.nationality || "ID"
+                parsed.nationality || cur.nationality || ""
               ),
               gender: parsed.gender || cur.gender,
               placeOfBirth: parsed.placeOfBirth || cur.placeOfBirth,
@@ -1300,24 +2893,35 @@ export function PassportScannerModule({
               mrzLine2: parsed.mrzLine2 || cur.mrzLine2,
               mrzValid: parsed.mrzValid !== null ? parsed.mrzValid : cur.mrzValid,
               mrzChecks: parsed.mrzLine1 ? parsed.checks : cur.mrzChecks,
+              ocrExtracted: parsed.verification.ocrExtracted,
+              mrzVerified: parsed.verification.mrzVerified,
+              manuallyConfirmed: false,
+              manuallyConfirmedAt: undefined,
+              fieldConfidences: parsed.fieldConfidences,
+              missingFields: parsed.missingFields,
+              uncertainFields: parsed.uncertainFields,
+              mrzVizMismatches: parsed.mrzVizMismatches,
               cropPhotoDataUrl: item.cropPhotoDataUrl || cur.cropPhotoDataUrl,
               reducedImageDataUrl: item.reducedDataUrl || cur.reducedImageDataUrl,
+              originalImageDataUrl: item.originalDataUrl || cur.originalImageDataUrl,
+              ocrBaseline: extractBaselineSnapshot(parsed),
               updatedAt: nowIso,
             };
             return next;
           }
         }
 
-        // 4. Create new manifest record
+        // 4. Create new manifest record (never auto-confirmed)
         const created: PassportManifestRecord = {
           id: `pax-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           queueItemId: item.id,
           sourceFileName: item.fileName,
           sourcePageNumber: item.pageNumber,
+          passportType: parsed.passportType || "",
           passportNumber: parsed.passportNumber,
           fullName: parsed.fullName,
           endorsementName: parsed.endorsementName,
-          nationality: normalizeNationalityCode(parsed.nationality || "ID"),
+          nationality: normalizeNationalityCode(parsed.nationality || ""),
           gender: parsed.gender,
           placeOfBirth: parsed.placeOfBirth,
           dateOfBirth: parsed.dateOfBirth,
@@ -1330,8 +2934,17 @@ export function PassportScannerModule({
           mrzLine2: parsed.mrzLine2,
           mrzValid: parsed.mrzValid,
           mrzChecks: parsed.mrzLine1 ? parsed.checks : undefined,
+          ocrExtracted: parsed.verification.ocrExtracted,
+          mrzVerified: parsed.verification.mrzVerified,
+          manuallyConfirmed: false,
+          fieldConfidences: parsed.fieldConfidences,
+          missingFields: parsed.missingFields,
+          uncertainFields: parsed.uncertainFields,
+          mrzVizMismatches: parsed.mrzVizMismatches,
           cropPhotoDataUrl: item.cropPhotoDataUrl || undefined,
           reducedImageDataUrl: item.reducedDataUrl || undefined,
+          originalImageDataUrl: item.originalDataUrl || undefined,
+          ocrBaseline: extractBaselineSnapshot(parsed),
           originalBytes: item.originalBytes,
           reducedBytes: item.reducedBytes,
           updatedAt: nowIso,
@@ -1421,13 +3034,18 @@ export function PassportScannerModule({
         const endorsementMatchedRecord =
           endorsementDirectMatch || endorsementNameMatch?.record;
 
-        const baseStatus = result.parsed.mrzValid
-          ? "MRZ Valid"
-          : isEndorsement
-          ? endorsementMatchedRecord
-            ? `Endorsement tersinkron: ${endorsementMatchedRecord.fullName || endorsementMatchedRecord.passportNumber}`
-            : "Endorsement terdeteksi"
-          : "Selesai (periksa hasil)";
+        const baseStatus =
+          result.parsed.verification.mrzVerified === "MISMATCH"
+            ? "MRZ ≠ VIZ (cek perbandingan)"
+            : result.parsed.mrzValid
+            ? "MRZ Valid"
+            : isEndorsement
+            ? endorsementMatchedRecord
+              ? `Endorsement tersinkron: ${endorsementMatchedRecord.fullName || endorsementMatchedRecord.passportNumber}`
+              : "Endorsement terdeteksi"
+            : result.parsed.mrzLine1
+            ? "MRZ Perlu Cek Manual"
+            : "Selesai (periksa hasil)";
 
         const updatedItem: PassportQueueItem = {
           ...target,
@@ -1544,6 +3162,16 @@ export function PassportScannerModule({
           errors.push(
             `"${f.name}" tidak didukung. Gunakan JPG, PNG, WEBP, PDF multi-halaman, atau ZIP.`
           );
+          continue;
+        }
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        const resolvedMime = normalizePassportMime(f.type, f.name);
+        const binaryCheck = validatePassportBinaryUpload(bytes, resolvedMime, {
+          maxBytes: PASSPORT_MAX_FILE_BYTES,
+          minDim: 1,
+        });
+        if (!binaryCheck.ok) {
+          errors.push(`"${f.name}" ditolak (${binaryCheck.error})`);
           continue;
         }
         accepted.push(f);
@@ -1872,6 +3500,71 @@ export function PassportScannerModule({
     }
   };
 
+  const handleApplyAllAiSuggestions = async () => {
+    if (!selectedItem) {
+      notify("Pilih dokumen paspor terlebih dahulu.");
+      return;
+    }
+    setQualityBusy(true);
+    try {
+      let currentDataUrl = selectedItem.workingDataUrl;
+      let report = selectedItem.qualityReport;
+
+      if (!report) {
+        report = await analyzePassportImageQuality(currentDataUrl);
+      }
+
+      // 1. Auto-Rotate if suggested
+      if (report && report.suggestedRotateDeg) {
+        currentDataUrl = await rotateImageByDegrees(currentDataUrl, report.suggestedRotateDeg as 90 | 180 | 270);
+      }
+
+      // 2. Perspective correction if recommended or corners are detected
+      const activeQuad = selectedItem.cornerOverride || report?.corners;
+      if (report && (report.needsPerspectiveCorrection || (activeQuad && activeQuad.confidence >= 0.5))) {
+        try {
+          const warped = await applyPerspectiveCorrection(currentDataUrl, activeQuad);
+          if (warped) {
+            currentDataUrl = warped;
+          }
+        } catch {
+          // Fall back if warp fails
+        }
+      }
+
+      // 3. Re-analyze and compress
+      const [reduced, newReport] = await Promise.all([
+        compressImageDataUrl(currentDataUrl, compression),
+        analyzePassportImageQuality(currentDataUrl).catch(() => report),
+      ]);
+
+      setQueue((prev) =>
+        prev.map((q) =>
+          q.id === selectedItem.id
+            ? {
+                ...q,
+                workingDataUrl: currentDataUrl,
+                rotationDeg: 0,
+                reducedDataUrl: reduced.dataUrl,
+                reducedBytes: reduced.byteSize,
+                cropRect: null,
+                cornerOverride: null,
+                qualityReport: newReport,
+              }
+            : q
+        )
+      );
+      setCornerMode(false);
+      notify(
+        `✨ Seluruh saran AI kualitas gambar berhasil diterapkanotomatis. Skor Kualitas: ${newReport?.score ?? 100}/100 (${newReport?.status ?? 'Good'}).`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Gagal menerapkan seluruh saran AI.");
+    } finally {
+      setQualityBusy(false);
+    }
+  };
+
   const handleAutoCropSelected = async () => {
     if (!selectedItem) {
       notify("Upload & pilih halaman identitas paspor terlebih dahulu.");
@@ -1987,13 +3680,90 @@ export function PassportScannerModule({
     triggerBlobDownload(blob, `${stem}_foto.jpg`);
   };
 
-  const handleSubmitFormDraft = (e: React.FormEvent) => {
-    e.preventDefault();
+  const draftManualCorrections = useMemo(
+    () =>
+      computePassportManualCorrections(formDraft.ocrBaseline, {
+        passportNumber: formDraft.passportNumber,
+        passportType: formDraft.passportType,
+        fullName: formDraft.fullName,
+        endorsementName: formDraft.endorsementName,
+        nationality: normalizeNationalityCode(formDraft.nationality),
+        gender: formDraft.gender,
+        placeOfBirth: formDraft.placeOfBirth,
+        dateOfBirth: parsePassportDateInput(formDraft.dateOfBirth),
+        issueDate: parsePassportDateInput(formDraft.issueDate),
+        expiryDate: parsePassportDateInput(formDraft.expiryDate),
+        issuingOffice: formDraft.issuingOffice,
+        registrationNo: formDraft.registrationNo,
+        personalNumber: formDraft.personalNumber,
+      }),
+    [formDraft]
+  );
+
+  const formMatchResolution = useMemo(() => {
+    const explicitTarget =
+      syncTargetPassengerId && syncTargetPassengerId !== "NEW"
+        ? Number(syncTargetPassengerId)
+        : undefined;
+    if (syncTargetPassengerId === "NEW") {
+      const pp = normalizePassportNumberKey(formDraft.passportNumber);
+      const owner = pp
+        ? effectivePassengers.find(
+            (p) => normalizePassportNumberKey(p.passportNumber) === pp
+          ) || null
+        : null;
+      if (owner) {
+        return {
+          kind: "CONFLICT" as const,
+          passenger: owner,
+          matchedBy: "PASSPORT_OWNED_BY_OTHER" as const,
+          conflict: `No. Paspor ${pp} sudah dimiliki jamaah #${owner.id} (${owner.fullName}). Pilih Auto-Match atau target jamaah tersebut.`,
+        };
+      }
+      return {
+        kind: "CREATE_NEW" as const,
+        passenger: null,
+        matchedBy: null,
+        conflict: null,
+      };
+    }
+    return resolvePassengerForPassportSync(
+      {
+        manifestRecordId: formDraft.editingId || undefined,
+        targetPassengerId: explicitTarget,
+        fullName: formDraft.fullName,
+        endorsementName: formDraft.endorsementName,
+        passportNumber: formDraft.passportNumber,
+        passportExpiry: parsePassportDateInput(formDraft.expiryDate),
+        gender: formDraft.gender,
+        nationality: normalizeNationalityCode(formDraft.nationality),
+      },
+      effectivePassengers
+    );
+  }, [effectivePassengers, formDraft, syncTargetPassengerId]);
+
+  const activeExistingPassportVersion = useMemo(() => {
+    const pp = normalizePassportNumberKey(formDraft.passportNumber);
+    const paxId =
+      formMatchResolution.kind === "REUSE_EXISTING"
+        ? formMatchResolution.passenger.id
+        : null;
+    return (
+      erpCtx.passportVersions.find(
+        (d) =>
+          d.isLatest &&
+          ((paxId != null && d.passengerId === paxId) ||
+            (pp && normalizePassportNumberKey(d.documentNumber) === pp))
+      ) || null
+    );
+  }, [erpCtx.passportVersions, formDraft.passportNumber, formMatchResolution]);
+
+  const buildSavedRecordFromDraft = useCallback((): PassportManifestRecord | null => {
     const passportNo = formDraft.passportNumber.trim().toUpperCase();
     const name = formDraft.fullName.trim().toUpperCase();
     if (!passportNo || !name) {
       notify("No. Paspor dan Nama Lengkap wajib diisi.");
-      return;
+      return null;
     }
 
     const cropUrl =
@@ -2001,18 +3771,23 @@ export function PassportScannerModule({
       liveCropPreview ||
       selectedItem?.cropPhotoDataUrl ||
       undefined;
+    const originalImgUrl =
+      formDraft.originalImageDataUrl ||
+      selectedItem?.originalDataUrl ||
+      formDraft.reducedImageDataUrl ||
+      selectedItem?.reducedDataUrl ||
+      undefined;
+    const existingRow = formDraft.editingId
+      ? recordsRef.current.find((r) => r.id === formDraft.editingId)
+      : undefined;
 
     const recordId =
       formDraft.editingId ||
       `pax-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    const savedRecord: PassportManifestRecord = {
-      id: recordId,
-      queueItemId: formDraft.queueItemId || selectedItem?.id || undefined,
-      sourceFileName:
-        formDraft.sourceFileName || selectedItem?.fileName || "INPUT MANUAL",
-      sourcePageNumber: formDraft.sourcePageNumber ?? selectedItem?.pageNumber,
+    const snapshotAfter = extractBaselineSnapshot({
       passportNumber: passportNo,
+      passportType: formDraft.passportType.trim().toUpperCase(),
       fullName: name,
       endorsementName: formDraft.endorsementName.trim().toUpperCase(),
       nationality: normalizeNationalityCode(formDraft.nationality),
@@ -2023,16 +3798,58 @@ export function PassportScannerModule({
       expiryDate: parsePassportDateInput(formDraft.expiryDate),
       issuingOffice: formDraft.issuingOffice.trim().toUpperCase(),
       registrationNo: formDraft.registrationNo.trim().toUpperCase(),
-      personalNumber: formDraft.personalNumber.trim().toUpperCase() || undefined,
+      personalNumber: formDraft.personalNumber.trim().toUpperCase(),
+    });
+    const computedManualCorrections = computePassportManualCorrections(
+      formDraft.ocrBaseline || existingRow?.ocrBaseline,
+      snapshotAfter
+    );
+
+    const savedRecord: PassportManifestRecord = {
+      ...(existingRow || {}),
+      id: recordId,
+      queueItemId: formDraft.queueItemId || selectedItem?.id || existingRow?.queueItemId,
+      sourceFileName:
+        formDraft.sourceFileName ||
+        selectedItem?.fileName ||
+        existingRow?.sourceFileName ||
+        "INPUT MANUAL",
+      sourcePageNumber: formDraft.sourcePageNumber ?? selectedItem?.pageNumber,
+      passportType: snapshotAfter.passportType,
+      passportNumber: passportNo,
+      fullName: name,
+      endorsementName: snapshotAfter.endorsementName,
+      nationality: snapshotAfter.nationality,
+      gender: formDraft.gender,
+      placeOfBirth: snapshotAfter.placeOfBirth,
+      dateOfBirth: snapshotAfter.dateOfBirth,
+      issueDate: snapshotAfter.issueDate,
+      expiryDate: snapshotAfter.expiryDate,
+      issuingOffice: snapshotAfter.issuingOffice,
+      registrationNo: snapshotAfter.registrationNo,
+      personalNumber: snapshotAfter.personalNumber || undefined,
       mrzLine1: formDraft.mrzLine1,
       mrzLine2: formDraft.mrzLine2,
       mrzValid: formDraft.mrzValid,
       mrzChecks: formDraft.mrzChecks,
+      ocrExtracted: formDraft.ocrExtracted,
+      mrzVerified: formDraft.mrzVerified,
+      manuallyConfirmed: formDraft.manuallyConfirmed,
+      manuallyConfirmedAt: formDraft.manuallyConfirmed
+        ? formDraft.manuallyConfirmedAt || new Date().toISOString()
+        : undefined,
+      fieldConfidences: formDraft.fieldConfidences,
+      missingFields: formDraft.missingFields,
+      uncertainFields: formDraft.uncertainFields,
+      mrzVizMismatches: formDraft.mrzVizMismatches,
       cropPhotoDataUrl: cropUrl,
       reducedImageDataUrl:
-        formDraft.reducedImageDataUrl || selectedItem?.reducedDataUrl || undefined,
-      originalBytes: formDraft.originalBytes ?? selectedItem?.originalBytes,
-      reducedBytes: formDraft.reducedBytes ?? selectedItem?.reducedBytes,
+        formDraft.reducedImageDataUrl || selectedItem?.reducedDataUrl || existingRow?.reducedImageDataUrl,
+      originalImageDataUrl: originalImgUrl || existingRow?.originalImageDataUrl,
+      ocrBaseline: formDraft.ocrBaseline || existingRow?.ocrBaseline,
+      manualCorrections: computedManualCorrections,
+      originalBytes: formDraft.originalBytes ?? selectedItem?.originalBytes ?? existingRow?.originalBytes,
+      reducedBytes: formDraft.reducedBytes ?? selectedItem?.reducedBytes ?? existingRow?.reducedBytes,
       updatedAt: new Date().toISOString(),
     };
 
@@ -2056,10 +3873,24 @@ export function PassportScannerModule({
 
     setFormDraft((prev) => ({
       ...prev,
-      editingId: recordId,
+      editingId: savedRecord.id,
       cropPhotoDataUrl: cropUrl || null,
+      originalImageDataUrl: originalImgUrl,
     }));
-    notify(`Data paspor ${passportNo} (${name}) disimpan ke tabel manifest.`);
+
+    return savedRecord;
+  }, [formDraft, liveCropPreview, notify, selectedItem]);
+
+  const handleSubmitFormDraft = (e: React.FormEvent) => {
+    e.preventDefault();
+    const saved = buildSavedRecordFromDraft();
+    if (!saved) return;
+    const corrCount = saved.manualCorrections?.length || 0;
+    notify(
+      corrCount > 0
+        ? `Data paspor ${saved.passportNumber} (${saved.fullName}) disimpan (${corrCount} koreksi manual terlacak).`
+        : `Data paspor ${saved.passportNumber} (${saved.fullName}) disimpan ke tabel manifest.`
+    );
   };
 
   const handleRecompressAll = async () => {
@@ -2128,7 +3959,7 @@ export function PassportScannerModule({
       notify("Belum ada baris manifest untuk di-export.");
       return;
     }
-    const csv = buildPassportManifestCsv(records);
+    const csv = buildPassportManifestCsv(records, recordValidations);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     triggerBlobDownload(
       blob,
@@ -2156,16 +3987,242 @@ export function PassportScannerModule({
     });
   };
 
-  const handleSyncToErp = async () => {
-    if (!onSyncRecordsToErp || !records.length) return;
-    setSyncBusy(true);
-    try {
-      const targetGroup = syncGroupId ? Number(syncGroupId) : null;
-      await onSyncRecordsToErp(records, targetGroup);
-      setRecords((prev) => prev.map((r) => ({ ...r, syncedToErp: true })));
-    } finally {
-      setSyncBusy(false);
+  const syncEntriesToBackend = useCallback(
+    async (
+      targetRecords: PassportManifestRecord[],
+      overrides?: {
+        targetPassengerId?: number | null;
+        visaApplicationId?: number | null;
+        replaceMode?: "AUTO" | "RESCAN_REPLACE";
+      }
+    ) => {
+      const validRows = targetRecords.filter(
+        (r) => r.fullName.trim() && r.passportNumber.trim()
+      );
+      if (!validRows.length) {
+        notify("Minimal satu baris harus memiliki Nama Lengkap dan No. Paspor.");
+        return;
+      }
+
+      setSyncBusy(true);
+      setErpIntegrationError("");
+      try {
+        const targetGroup = syncGroupId ? Number(syncGroupId) : null;
+        const targetBooking = syncBookingId ? Number(syncBookingId) : null;
+        const explicitPax =
+          overrides?.targetPassengerId !== undefined
+            ? overrides.targetPassengerId
+            : validRows.length === 1 &&
+              syncTargetPassengerId &&
+              syncTargetPassengerId !== "NEW"
+            ? Number(syncTargetPassengerId)
+            : null;
+        const explicitVisa =
+          overrides?.visaApplicationId !== undefined
+            ? overrides.visaApplicationId
+            : validRows.length === 1 && syncVisaId
+            ? Number(syncVisaId)
+            : null;
+
+        const payloadEntries = validRows.map((r) => {
+          const linkedQ = queueRef.current.find((q) => q.id === r.queueItemId);
+          const originalImage =
+            r.originalImageDataUrl ||
+            linkedQ?.originalDataUrl ||
+            r.reducedImageDataUrl ||
+            linkedQ?.reducedDataUrl ||
+            undefined;
+          const corrections =
+            r.manualCorrections && r.manualCorrections.length > 0
+              ? r.manualCorrections
+              : r.ocrBaseline
+              ? computePassportManualCorrections(r.ocrBaseline, {
+                  passportNumber: r.passportNumber,
+                  passportType: r.passportType || "",
+                  fullName: r.fullName,
+                  endorsementName: r.endorsementName || "",
+                  nationality: r.nationality,
+                  gender: r.gender,
+                  placeOfBirth: r.placeOfBirth,
+                  dateOfBirth: r.dateOfBirth,
+                  issueDate: r.issueDate,
+                  expiryDate: r.expiryDate,
+                  issuingOffice: r.issuingOffice,
+                  registrationNo: r.registrationNo,
+                  personalNumber: r.personalNumber || "",
+                })
+              : [];
+
+          const rowVal = recordValidations[r.id];
+          return {
+            manifestRecordId: r.id,
+            id: r.id,
+            targetPassengerId: explicitPax ?? undefined,
+            groupId: targetGroup,
+            bookingId: targetBooking,
+            visaApplicationId: explicitVisa ?? undefined,
+            createVisaDraftIfMissing: createVisaDraftIfMissing && Boolean(targetBooking),
+            replaceMode: overrides?.replaceMode || replaceMode,
+            fullName: r.fullName,
+            endorsementName: r.endorsementName,
+            passportNumber: r.passportNumber,
+            passportType: r.passportType || "P",
+            nationality: normalizeNationalityCode(r.nationality) || "ID",
+            gender: r.gender === "P" ? "F" : r.gender === "L" ? "M" : "",
+            placeOfBirth: r.placeOfBirth,
+            dateOfBirth: r.dateOfBirth,
+            issueDate: r.issueDate,
+            expiryDate: r.expiryDate,
+            issuingOffice: r.issuingOffice,
+            registrationNo: r.registrationNo,
+            personalNumber: r.personalNumber || "",
+            mrzLine1: r.mrzLine1,
+            mrzLine2: r.mrzLine2,
+            mrzValid: r.mrzValid,
+            manuallyConfirmed: Boolean(r.manuallyConfirmed),
+            validationStatus: rowVal?.status || null,
+            validationSummary: rowVal?.summary || null,
+            sourceFileName: r.sourceFileName,
+            originalImageDataUrl: originalImage,
+            ocrConfidence: linkedQ?.parsed?.ocrConfidence ?? null,
+            manualCorrections: corrections,
+            erpIntakeId: r.erpIntakeId ?? undefined,
+            erpDocumentId: r.erpDocumentId ?? undefined,
+          };
+        });
+
+        const res = await apiFetch("/api/umrah/passport-integration/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            groupId: targetGroup,
+            bookingId: targetBooking,
+            entries: payloadEntries,
+          }),
+        });
+
+        // Graceful fallback if authenticated ERP integration route isn't available
+        if ((res.status === 401 || res.status === 404) && onSyncRecordsToErp) {
+          await onSyncRecordsToErp(validRows, targetGroup);
+          const ids = new Set(validRows.map((x) => x.id));
+          setRecords((prev) =>
+            prev.map((r) => (ids.has(r.id) ? { ...r, syncedToErp: true } : r))
+          );
+          return;
+        }
+
+        const json = await res.json().catch(() => null);
+        if (!res.ok) {
+          const msg =
+            (json && typeof json.error === "string" && json.error) ||
+            `Gagal integrasi paspor ke ERP (HTTP ${res.status}).`;
+          setErpIntegrationError(msg);
+          notify(msg);
+          return;
+        }
+
+        const resultList = Array.isArray(json?.results) ? json.results : [];
+        const byManifestId = new Map<
+          string,
+          {
+            passengerId: number;
+            passengerAction: "REUSED" | "CREATED";
+            bookingId: number | null;
+            visaApplicationId: number | null;
+            visaAction: string;
+            passportVersion: number | null;
+            pgDocumentId: number | null;
+            ocrIntakeId: number | null;
+            originalImageUrl: string | null;
+          }
+        >();
+        for (const item of resultList) {
+          if (item?.manifestRecordId) {
+            byManifestId.set(String(item.manifestRecordId), item);
+          }
+        }
+
+        setRecords((prev) =>
+          prev.map((r) => {
+            const matched = byManifestId.get(r.id);
+            if (!matched) return r;
+            return {
+              ...r,
+              syncedToErp: true,
+              linkedPassengerId: matched.passengerId,
+              linkedBookingId: matched.bookingId,
+              linkedVisaApplicationId: matched.visaApplicationId,
+              erpPassportVersion: matched.passportVersion,
+              erpDocumentId: matched.pgDocumentId,
+              erpIntakeId: matched.ocrIntakeId,
+              erpOriginalImageUrl: matched.originalImageUrl,
+            };
+          })
+        );
+
+        const reusedCount = resultList.filter(
+          (r: { passengerAction?: string }) => r.passengerAction === "REUSED"
+        ).length;
+        const createdCount = resultList.filter(
+          (r: { passengerAction?: string }) => r.passengerAction === "CREATED"
+        ).length;
+        const visaLinked = resultList.filter(
+          (r: { visaApplicationId?: number | null }) => r.visaApplicationId != null
+        ).length;
+        const corrTotal = resultList.reduce(
+          (sum: number, r: { manualCorrectionsCount?: number }) =>
+            sum + (r.manualCorrectionsCount || 0),
+          0
+        );
+
+        notify(
+          `Integrasi ERP selesai (${resultList.length} paspor): ${reusedCount} reuse jamaah, ${createdCount} jamaah baru, ${visaLinked} link/draft visa, ${corrTotal} koreksi manual dicatat.`
+        );
+
+        await Promise.all([
+          loadErpIntegrationContext(),
+          Promise.resolve(onErpDataChanged?.()),
+        ]);
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Gagal menghubungkan data paspor ke ERP.";
+        setErpIntegrationError(msg);
+        notify(msg);
+      } finally {
+        setSyncBusy(false);
+      }
+    },
+    [
+      createVisaDraftIfMissing,
+      loadErpIntegrationContext,
+      notify,
+      onErpDataChanged,
+      onSyncRecordsToErp,
+      recordValidations,
+      replaceMode,
+      syncBookingId,
+      syncGroupId,
+      syncTargetPassengerId,
+      syncVisaId,
+    ]
+  );
+
+  const handleIntegrateFormDraftToErp = async () => {
+    if (formMatchResolution.kind === "CONFLICT") {
+      setErpIntegrationError(formMatchResolution.conflict);
+      notify(formMatchResolution.conflict);
+      return;
     }
+    const saved = buildSavedRecordFromDraft();
+    if (!saved) return;
+    await syncEntriesToBackend([saved]);
+  };
+
+  const handleSyncToErp = async () => {
+    if (!records.length) return;
+    await syncEntriesToBackend(records);
   };
 
   return (
@@ -2192,8 +4249,16 @@ export function PassportScannerModule({
             <Save size={12} /> {saveStateLabel}
           </span>
           <span className="rounded-full bg-white/10 px-2.5 py-1 font-semibold">
-            {records.length} Jamaah · {mrzValidCount} MRZ Valid
+            {records.length} Jamaah · {mrzValidCount} MRZ Verified · {manualConfirmedCount} Confirmed Manual
           </span>
+          {records.length > 0 && (
+            <span className="rounded-full bg-white/10 px-2.5 py-1 font-semibold text-sky-200">
+              Validasi ({validationPolicy.minValidityMonths} Bln): {validationCounts.valid} Valid
+              {validationCounts.warning > 0 ? ` · ${validationCounts.warning} Warning` : ""}
+              {validationCounts.review > 0 ? ` · ${validationCounts.review} Review` : ""}
+              {validationCounts.invalid > 0 ? ` · ${validationCounts.invalid} Invalid` : ""}
+            </span>
+          )}
           {sizeStats.originalTotal > 0 && (
             <span className="rounded-full bg-[#F97316]/25 px-2.5 py-1 font-semibold text-orange-200">
               Hemat {sizeStats.savedPct}% ({formatBytesCompact(sizeStats.originalTotal)} → {formatBytesCompact(sizeStats.reducedTotal)})
@@ -2201,6 +4266,15 @@ export function PassportScannerModule({
           )}
         </div>
       </div>
+
+      {/* Scan Workflow Progress Stepper */}
+      <PassportScanWorkflowBar
+        queueCount={queue.length}
+        selectedItem={selectedItem}
+        validation={formValidation}
+        manuallyConfirmed={formDraft.manuallyConfirmed}
+        isSaved={Boolean(formDraft.editingId)}
+      />
 
       {/* Upload Drop Zone & Compression Controls */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
@@ -2218,7 +4292,7 @@ export function PassportScannerModule({
             }
           }}
           onClick={() => fileInputRef.current?.click()}
-          className={`lg:col-span-2 flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition ${
+          className={`lg:col-span-2 flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-4 sm:p-5 text-center transition ${
             isDragging
               ? "border-[#F97316] bg-orange-50/70"
               : "border-slate-300 bg-white hover:border-[#0F172A] hover:bg-slate-50/60"
@@ -2229,6 +4303,19 @@ export function PassportScannerModule({
             type="file"
             multiple
             accept="image/jpeg,image/png,image/webp,application/pdf,application/zip,application/x-zip-compressed,.jpg,.jpeg,.png,.webp,.pdf,.zip"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                void handleFilesSelected(e.target.files);
+              }
+              e.target.value = "";
+            }}
+          />
+          <input
+            ref={cameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
             className="hidden"
             onChange={(e) => {
               if (e.target.files?.length) {
@@ -2253,11 +4340,30 @@ export function PassportScannerModule({
                 <Upload size={20} />
               </div>
               <div className="text-xs font-bold text-[#0F172A]">
-                Drag &amp; Drop atau Klik untuk Upload Paspor / Arsip ZIP
+                Drag &amp; Drop atau Pilih Metode Input Paspor
               </div>
-              <p className="mt-1 text-[11px] text-slate-500">
-                Mendukung <strong>JPG, PNG, WEBP, PDF Multi-Halaman, dan ZIP</strong> (maks. <strong>20 MB/file</strong>). Sistem otomatis membaca OCR, auto-crop pas foto &amp; mencocokkan ke <strong>Form Data Paspor</strong>.
+              <p className="mt-1 max-w-xl text-[11px] text-slate-500">
+                Mendukung <strong>JPG, PNG, WEBP, PDF Multi-Halaman, ZIP</strong> (maks. <strong>20 MB/file</strong>) atau foto langsung via <strong>Kamera</strong>.
               </p>
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="mt-3 flex flex-wrap items-center justify-center gap-2"
+              >
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#0F172A] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#1e293b]"
+                >
+                  <Upload size={14} /> Pilih File / PDF / ZIP
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCameraModalOpen(true)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#F97316] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#ea580c]"
+                >
+                  <Camera size={14} /> Buka Kamera
+                </button>
+              </div>
               <label
                 onClick={(e) => e.stopPropagation()}
                 className="mt-2.5 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700"
@@ -2530,16 +4636,26 @@ export function PassportScannerModule({
                     {kindLabel(selectedItem.pageKind)}
                   </span>
                 </div>
-                <div className="text-[11px] text-slate-500">
-                  Status OCR: <strong>{selectedItem.ocrMessage}</strong> · Rotasi:{" "}
-                  {selectedItem.rotationDeg}°
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                  <span>
+                    Status OCR: <strong>{selectedItem.ocrMessage}</strong> · Rotasi:{" "}
+                    {selectedItem.rotationDeg}°
+                  </span>
+                  {selectedItem.parsed && (
+                    <PassportVerificationBadges
+                      compact
+                      ocrExtracted={selectedItem.parsed.verification.ocrExtracted}
+                      mrzVerified={selectedItem.parsed.verification.mrzVerified}
+                      manuallyConfirmed={false}
+                    />
+                  )}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => void handleRotateSelected("left")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                  className="inline-flex min-h-[34px] sm:min-h-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
                   title="Putar 90° ke Kiri"
                 >
                   <RotateCcw size={12} /> 90°
@@ -2547,7 +4663,7 @@ export function PassportScannerModule({
                 <button
                   type="button"
                   onClick={() => void handleRotateSelected("right")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                  className="inline-flex min-h-[34px] sm:min-h-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
                   title="Putar 90° ke Kanan"
                 >
                   <RotateCw size={12} /> 90°
@@ -2555,7 +4671,7 @@ export function PassportScannerModule({
                 <button
                   type="button"
                   onClick={() => setCropMode((v) => !v)}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
+                  className={`inline-flex min-h-[34px] sm:min-h-0 items-center gap-1 rounded-lg border px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-bold transition ${
                     cropMode
                       ? "border-[#F97316] bg-orange-50 text-orange-700"
                       : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
@@ -2567,7 +4683,7 @@ export function PassportScannerModule({
                   type="button"
                   disabled={autoCropBusy}
                   onClick={() => void handleAutoCropSelected()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                  className="inline-flex min-h-[34px] sm:min-h-0 items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 sm:px-2 sm:py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
                 >
                   {autoCropBusy ? (
                     <Loader2 size={12} className="animate-spin" />
@@ -2580,7 +4696,7 @@ export function PassportScannerModule({
                   type="button"
                   disabled={selectedItem.ocrStatus === "PROCESSING"}
                   onClick={() => void runOcrForQueueItem(selectedItem.id)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#0F172A] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#1e293b] disabled:opacity-50"
+                  className="inline-flex min-h-[34px] sm:min-h-0 items-center gap-1 rounded-lg bg-[#0F172A] px-2.5 py-1.5 sm:py-1 text-[11px] font-bold text-white hover:bg-[#1e293b] disabled:opacity-50"
                 >
                   {selectedItem.ocrStatus === "PROCESSING" ? (
                     <Loader2 size={12} className="animate-spin" />
@@ -2592,6 +4708,8 @@ export function PassportScannerModule({
               </div>
             </div>
 
+            <PassportOcrStatusBanner item={selectedItem} scanningAll={scanningAll} />
+
             <PassportQualityBanner
               report={selectedItem.qualityReport}
               busy={qualityBusy}
@@ -2599,6 +4717,7 @@ export function PassportScannerModule({
               onToggleCornerMode={() => setCornerMode((v) => !v)}
               onAutoRotate={(deg) => void handleAutoRotateSelected(deg)}
               onApplyPerspective={() => void handleApplyPerspectiveSelected()}
+              onApplyAllAiSuggestions={() => void handleApplyAllAiSuggestions()}
               onRecheck={() => void handleCheckQualitySelected()}
             />
 
@@ -2692,7 +4811,7 @@ export function PassportScannerModule({
             selectedItem ? "lg:col-span-5" : "lg:col-span-12"
           } rounded-xl border border-slate-200 bg-white p-4 space-y-3`}
         >
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
             <div>
               <h3 className="text-sm font-black text-[#0F172A]">
                 Form Data Paspor
@@ -2700,21 +4819,19 @@ export function PassportScannerModule({
               <p className="text-[10.5px] text-slate-500">
                 {selectedItem
                   ? `Tersambung ke: ${formDraft.sourceFileName}`
-                  : "Upload file paspor di atas agar terisi otomatis, atau input manual."}
+                  : "Upload file paspor atau buka kamera di atas agar terisi otomatis."}
               </p>
             </div>
-            <div className="flex items-center gap-1.5">
-              {formDraft.mrzValid !== null && (
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                    formDraft.mrzValid
-                      ? "bg-emerald-100 text-emerald-800"
-                      : "bg-amber-100 text-amber-800"
-                  }`}
-                >
-                  {formDraft.mrzValid ? "MRZ Valid" : "Perlu Cek Manual"}
-                </span>
-              )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <PassportValidationBadge
+                status={formValidation.status}
+                title={formValidation.summary}
+              />
+              <PassportVerificationBadges
+                ocrExtracted={formDraft.ocrExtracted}
+                mrzVerified={formDraft.mrzVerified}
+                manuallyConfirmed={formDraft.manuallyConfirmed}
+              />
               <span
                 className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
                   formDraft.editingId
@@ -2727,6 +4844,16 @@ export function PassportScannerModule({
             </div>
           </div>
 
+          <PassportOcrStatusBanner item={selectedItem} scanningAll={scanningAll} />
+
+          <PassportExpiryWarningBanner
+            expiryDate={formDraft.expiryDate}
+            validation={formValidation}
+            policy={validationPolicy}
+          />
+
+          <ExtractedPassportPreviewStrip draft={formDraft} />
+
           <MrzCheckSummaryStrip
             mrzValid={formDraft.mrzValid}
             checks={formDraft.mrzChecks}
@@ -2735,6 +4862,14 @@ export function PassportScannerModule({
           <MrzTd3BreakdownTable
             line1={formDraft.mrzLine1}
             line2={formDraft.mrzLine2}
+          />
+
+          <PassportFieldAuditPanel draft={formDraft} />
+
+          <PassportValidationPanel
+            validation={formValidation}
+            policy={validationPolicy}
+            onPolicyChange={setValidationPolicy}
           />
 
           {/* Paste / Parse MRZ TD3 Manual (2 baris atau 1 baris 88 karakter) */}
@@ -2829,9 +4964,12 @@ export function PassportScannerModule({
             }`}
           >
             <label className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-700">
-                No. Paspor *
-              </span>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  No. Paspor *
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "passportNumber")}
+              </div>
               <input
                 required
                 value={formDraft.passportNumber}
@@ -2839,34 +4977,119 @@ export function PassportScannerModule({
                   setFormDraft((f) => ({
                     ...f,
                     passportNumber: e.target.value.toUpperCase(),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
                   }))
                 }
-                placeholder="Cth: Y0007075"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none"
+                placeholder="Cth: X5291130"
+                className={`w-full rounded-lg border px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.passportNumber?.status === "MISMATCH"
+                    ? "border-rose-400 bg-rose-50/40"
+                    : formDraft.fieldConfidences?.passportNumber?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
               />
             </label>
 
             <label className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-700">
-                Kewarganegaraan (WN)
-              </span>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Tipe Paspor
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "passportType")}
+              </div>
+              <input
+                value={formDraft.passportType}
+                onChange={(e) =>
+                  setFormDraft((f) => ({
+                    ...f,
+                    passportType: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
+                  }))
+                }
+                placeholder="P / PD / PO"
+                className={`w-full rounded-lg border px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.passportType?.status === "MISMATCH"
+                    ? "border-rose-400 bg-rose-50/40"
+                    : formDraft.fieldConfidences?.passportType?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Kewarganegaraan (WN)
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "nationality")}
+              </div>
               <input
                 value={formDraft.nationality}
                 onChange={(e) =>
                   setFormDraft((f) => ({
                     ...f,
                     nationality: e.target.value.toUpperCase(),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
                   }))
                 }
-                placeholder="ID"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 uppercase focus:border-[#F97316] focus:outline-none"
+                placeholder="ID / MYS / SGP"
+                className={`w-full rounded-lg border px-2.5 py-1.5 uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.nationality?.status === "MISMATCH"
+                    ? "border-rose-400 bg-rose-50/40"
+                    : formDraft.fieldConfidences?.nationality?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
               />
             </label>
 
-            <label className="space-y-1 sm:col-span-2">
-              <span className="text-[11px] font-bold text-slate-700">
-                Nama Lengkap *
-              </span>
+            <label className="space-y-1">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Jenis Kelamin
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "gender")}
+              </div>
+              <select
+                value={formDraft.gender}
+                onChange={(e) =>
+                  setFormDraft((f) => ({
+                    ...f,
+                    gender: e.target.value as "P" | "L" | "",
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
+                  }))
+                }
+                className={`w-full rounded-lg border bg-white px-2.5 py-1.5 uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.gender?.status === "MISMATCH"
+                    ? "border-rose-400 bg-rose-50/40"
+                    : formDraft.fieldConfidences?.gender?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
+              >
+                <option value="">— BELUM TERBACA —</option>
+                <option value="P">P / F (PEREMPUAN)</option>
+                <option value="L">L / M (LAKI-LAKI)</option>
+              </select>
+            </label>
+
+            <label
+              className={`space-y-1 ${
+                selectedItem ? "sm:col-span-2" : "sm:col-span-2 lg:col-span-3"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Nama Lengkap *
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "fullName")}
+              </div>
               <input
                 required
                 value={formDraft.fullName}
@@ -2874,10 +5097,18 @@ export function PassportScannerModule({
                   setFormDraft((f) => ({
                     ...f,
                     fullName: e.target.value.toUpperCase(),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
                   }))
                 }
-                placeholder="Cth: ERNAWATI"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-semibold uppercase focus:border-[#F97316] focus:outline-none"
+                placeholder="Cth: NUR FALAH SYARIF"
+                className={`w-full rounded-lg border px-2.5 py-1.5 font-semibold uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.fullName?.status === "MISMATCH"
+                    ? "border-rose-400 bg-rose-50/40"
+                    : formDraft.fieldConfidences?.fullName?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
               />
             </label>
 
@@ -2903,107 +5134,136 @@ export function PassportScannerModule({
             </label>
 
             <label className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-700">
-                Jenis Kelamin
-              </span>
-              <select
-                value={formDraft.gender}
-                onChange={(e) =>
-                  setFormDraft((f) => ({
-                    ...f,
-                    gender: e.target.value as "P" | "L" | "",
-                  }))
-                }
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 uppercase focus:border-[#F97316] focus:outline-none"
-              >
-                <option value="P">P / F (PEREMPUAN)</option>
-                <option value="L">L / M (LAKI-LAKI)</option>
-                <option value="">—</option>
-              </select>
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-700">
-                Tempat Lahir
-              </span>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Tempat Lahir
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "placeOfBirth")}
+              </div>
               <input
                 value={formDraft.placeOfBirth}
                 onChange={(e) =>
                   setFormDraft((f) => ({
                     ...f,
                     placeOfBirth: e.target.value.toUpperCase(),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
                   }))
                 }
                 placeholder="Cth: PEMALANG"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 uppercase focus:border-[#F97316] focus:outline-none"
+                className={`w-full rounded-lg border px-2.5 py-1.5 uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.placeOfBirth?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
               />
             </label>
 
             <label className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-700">
-                Tgl Lahir
-              </span>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Tgl Lahir (ISO YYYY-MM-DD)
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "dateOfBirth")}
+              </div>
               <input
                 value={formDraft.dateOfBirth}
                 onChange={(e) =>
                   setFormDraft((f) => ({
                     ...f,
                     dateOfBirth: e.target.value.toUpperCase(),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
                   }))
                 }
-                placeholder="12 APR 1981"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none"
+                placeholder="YYYY-MM-DD atau 05 JUL 1976"
+                className={`w-full rounded-lg border px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.dateOfBirth?.status === "MISMATCH"
+                    ? "border-rose-400 bg-rose-50/40"
+                    : formDraft.fieldConfidences?.dateOfBirth?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
               />
             </label>
 
             <label className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-700">
-                Tgl Terbit
-              </span>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Tgl Terbit (ISO YYYY-MM-DD)
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "issueDate")}
+              </div>
               <input
                 value={formDraft.issueDate}
                 onChange={(e) =>
                   setFormDraft((f) => ({
                     ...f,
                     issueDate: e.target.value.toUpperCase(),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
                   }))
                 }
-                placeholder="05 AUG 2026"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none"
+                placeholder="YYYY-MM-DD atau 25 FEB 2025"
+                className={`w-full rounded-lg border px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.issueDate?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
               />
             </label>
 
             <label className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-700">
-                Tgl Habis Berlaku
-              </span>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Tgl Habis Berlaku (ISO YYYY-MM-DD)
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "expiryDate")}
+              </div>
               <input
                 value={formDraft.expiryDate}
                 onChange={(e) =>
                   setFormDraft((f) => ({
                     ...f,
                     expiryDate: e.target.value.toUpperCase(),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
                   }))
                 }
-                placeholder="05 AUG 2031"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none"
+                placeholder="YYYY-MM-DD atau 25 FEB 2035"
+                className={`w-full rounded-lg border px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.expiryDate?.status === "MISMATCH"
+                    ? "border-rose-400 bg-rose-50/40"
+                    : formDraft.fieldConfidences?.expiryDate?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
               />
             </label>
 
             <label className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-700">
-                Kantor Imigrasi
-              </span>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  Kantor Imigrasi / Otoritas Penerbit
+                </span>
+                {fieldConfidenceChip(formDraft.fieldConfidences, "issuingOffice")}
+              </div>
               <input
                 value={formDraft.issuingOffice}
                 onChange={(e) =>
                   setFormDraft((f) => ({
                     ...f,
                     issuingOffice: e.target.value.toUpperCase(),
+                    manuallyConfirmed: false,
+                    manuallyConfirmedAt: undefined,
                   }))
                 }
                 placeholder="Cth: PEMALANG"
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 uppercase focus:border-[#F97316] focus:outline-none"
+                className={`w-full rounded-lg border px-2.5 py-1.5 uppercase focus:border-[#F97316] focus:outline-none ${
+                  formDraft.fieldConfidences?.issuingOffice?.uncertain
+                    ? "border-amber-400 bg-amber-50/35"
+                    : "border-slate-300"
+                }`}
               />
             </label>
 
@@ -3019,7 +5279,7 @@ export function PassportScannerModule({
                     registrationNo: e.target.value.toUpperCase(),
                   }))
                 }
-                placeholder="Cth: 1A51LF4155ACQX"
+                placeholder="Cth: 1A53LF4717-BRS"
                 className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono uppercase focus:border-[#F97316] focus:outline-none"
               />
             </label>
@@ -3042,22 +5302,245 @@ export function PassportScannerModule({
             </label>
           </div>
 
+          {draftManualCorrections.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/75 p-2.5 text-[11px] text-amber-950">
+              <div className="flex items-center justify-between gap-2 font-black text-amber-900">
+                <span className="inline-flex items-center gap-1.5">
+                  <GitCompare size={13} className="text-amber-700" />
+                  Koreksi Manual Terlacak ({draftManualCorrections.length} perubahan dari hasil OCR/MRZ)
+                </span>
+                <span className="text-[10px] font-semibold text-amber-800">
+                  Dicatat di audit log ERP
+                </span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {draftManualCorrections.map((c) => (
+                  <span
+                    key={c.field}
+                    className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-mono"
+                  >
+                    <strong className="font-sans text-slate-700">{c.label}:</strong>
+                    <span className="text-rose-700 line-through">{c.before}</span>
+                    <ArrowRight size={10} className="text-slate-400" />
+                    <span className="font-bold text-emerald-800">{c.after}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Phase 6: ERP Manifest, Booking & Visa Linking Panel */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-3 space-y-2.5 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-black text-[#0F172A]">
+                <Link2 size={13} className="text-[#F97316]" />
+                <span>Integrasi ERP: Passenger Manifest, Booking &amp; Visa</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {formMatchResolution.kind === "REUSE_EXISTING" && (
+                  <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                    Reuse Jamaah #{formMatchResolution.passenger.id} · {formMatchResolution.passenger.fullName} ({formMatchResolution.matchedBy})
+                  </span>
+                )}
+                {formMatchResolution.kind === "CREATE_NEW" && (
+                  <span className="rounded bg-slate-200 px-2 py-0.5 text-[10px] font-bold text-slate-800">
+                    Buat Jamaah Baru di Manifest
+                  </span>
+                )}
+                {formMatchResolution.kind === "CONFLICT" && (
+                  <span className="rounded bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
+                    Konflik Duplikat Paspor
+                  </span>
+                )}
+                {activeExistingPassportVersion && (
+                  <span className="rounded bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-800">
+                    Versi Aktif v{activeExistingPassportVersion.version} → v{activeExistingPassportVersion.version + 1} (Re-scan)
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {formMatchResolution.kind === "CONFLICT" && (
+              <div className="flex items-start gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-[10.5px] font-semibold text-rose-800">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0 text-rose-600" />
+                <span>{formMatchResolution.conflict}</span>
+              </div>
+            )}
+
+            {erpIntegrationError && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-[10.5px] font-semibold text-rose-800">
+                <span>{erpIntegrationError}</span>
+                <button
+                  type="button"
+                  onClick={() => setErpIntegrationError("")}
+                  className="rounded px-1.5 py-0.5 text-[10px] font-bold hover:bg-rose-100"
+                >
+                  Tutup
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold uppercase text-slate-600">
+                  Booking Record
+                </span>
+                <select
+                  value={syncBookingId}
+                  onChange={(e) => setSyncBookingId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px]"
+                >
+                  <option value="">Tanpa Booking (Simpan Jamaah Saja)</option>
+                  {effectiveBookings.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.reference} {b.service ? `· ${b.service}` : ""} ({b.status || "ACTIVE"})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold uppercase text-slate-600">
+                  Umrah Group
+                </span>
+                <select
+                  value={syncGroupId}
+                  onChange={(e) => setSyncGroupId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px]"
+                >
+                  <option value="">Tanpa Group</option>
+                  {effectiveGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.groupCode} · {g.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold uppercase text-slate-600">
+                  Target Jamaah Manifest
+                </span>
+                <select
+                  value={syncTargetPassengerId}
+                  onChange={(e) => setSyncTargetPassengerId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px]"
+                >
+                  <option value="">Auto-Match (Reuse Paspor / Nama)</option>
+                  <option value="NEW">Buat Record Jamaah Baru</option>
+                  {effectivePassengers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      #{p.id} · {p.fullName} {p.passportNumber ? `(${p.passportNumber})` : "(Belum ada paspor)"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold uppercase text-slate-600">
+                  Aplikasi Visa &amp; Versi
+                </span>
+                <select
+                  value={syncVisaId}
+                  onChange={(e) => setSyncVisaId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px]"
+                >
+                  <option value="">Auto-Match Visa / Sesuai Pilihan</option>
+                  {erpCtx.visaApplications.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.applicationCode} · {v.applicantName} ({v.status})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[10.5px] text-slate-600">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={createVisaDraftIfMissing}
+                  onChange={(e) => setCreateVisaDraftIfMissing(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#F97316]"
+                />
+                <span>Buat Draft Aplikasi Visa otomatis jika belum ada (bila Booking dipilih)</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5">
+                <span className="font-semibold text-slate-700">Mode Gambar:</span>
+                <select
+                  value={replaceMode}
+                  onChange={(e) =>
+                    setReplaceMode(e.target.value === "RESCAN_REPLACE" ? "RESCAN_REPLACE" : "AUTO")
+                  }
+                  className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10.5px]"
+                >
+                  <option value="AUTO">Otomatis (Deduplikasi SHA-256 / Tambah Versi)</option>
+                  <option value="RESCAN_REPLACE">Re-scan &amp; Ganti Versi Paspor Asli</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <label
+            className={`flex items-start gap-2.5 rounded-xl border p-2.5 text-[11px] cursor-pointer transition ${
+              formDraft.manuallyConfirmed
+                ? "border-emerald-300 bg-emerald-50/80 text-emerald-950"
+                : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100/70"
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={formDraft.manuallyConfirmed}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                const ts = checked ? new Date().toISOString() : undefined;
+                setFormDraft((f) => ({
+                  ...f,
+                  manuallyConfirmed: checked,
+                  manuallyConfirmedAt: ts,
+                }));
+              }}
+              className="mt-0.5 h-4 w-4 accent-emerald-600 cursor-pointer"
+            />
+            <div className="space-y-0.5">
+              <div className="font-black text-[#0F172A]">
+                Konfirmasi Manual Data Paspor (Human Review)
+              </div>
+              <p className="text-[10.5px] leading-snug text-slate-600">
+                Dokumen tidak pernah disetujui otomatis oleh OCR atau MRZ. Centang kotak ini setelah memverifikasi seluruh kolom sesuai halaman bio-data paspor asli.
+              </p>
+            </div>
+          </label>
+
           <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-2.5">
             <button
               type="button"
               onClick={() => setFormDraft(makeEmptyFormDraft())}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Reset Form
             </button>
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#F97316] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#ea580c]"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#F97316] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#ea580c]"
             >
               <CheckCircle2 size={13} />
               {formDraft.editingId
-                ? "Update di Tabel Manifest"
-                : "Simpan ke Tabel Manifest"}
+                ? "Konfirmasi & Update Manifest"
+                : "Konfirmasi & Simpan Manifest"}
+            </button>
+            <button
+              type="button"
+              disabled={syncBusy || formMatchResolution.kind === "CONFLICT"}
+              onClick={() => void handleIntegrateFormDraftToErp()}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#0F172A] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#1e293b] disabled:opacity-50"
+            >
+              {syncBusy ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Link2 size={13} />
+              )}
+              Simpan &amp; Integrasikan ke ERP
             </button>
           </div>
         </form>
@@ -3163,21 +5646,33 @@ export function PassportScannerModule({
           </div>
         </div>
 
-        {/* Optional Sync to Umrah Operations ERP */}
-        {onSyncRecordsToErp && records.length > 0 && (
+        {/* Sync to Umrah Operations ERP (Passenger Manifest, Bookings, Visa & Original Archive) */}
+        {(erpCtx.loaded || Boolean(onSyncRecordsToErp)) && records.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3.5 py-2 text-xs">
             <div className="text-slate-600">
-              <strong className="text-[#0F172A]">Sinkron ke Daftar Jamaah ERP:</strong>{" "}
-              Simpan data hasil scan ke database Umrah Operations.
+              <strong className="text-[#0F172A]">Integrasi Batch ke ERP:</strong>{" "}
+              Reuse jamaah existing, cegah duplikat paspor, link booking/visa &amp; arsipkan gambar asli.
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={syncBookingId}
+                onChange={(e) => setSyncBookingId(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px]"
+              >
+                <option value="">Tanpa Booking</option>
+                {effectiveBookings.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.reference} {b.service ? `· ${b.service}` : ""}
+                  </option>
+                ))}
+              </select>
               <select
                 value={syncGroupId}
                 onChange={(e) => setSyncGroupId(e.target.value)}
                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px]"
               >
                 <option value="">Tanpa Group</option>
-                {groups.map((g) => (
+                {effectiveGroups.map((g) => (
                   <option key={g.id} value={g.id}>
                     {g.groupCode} · {g.name}
                   </option>
@@ -3190,7 +5685,7 @@ export function PassportScannerModule({
                 className="inline-flex items-center gap-1 rounded-lg bg-[#F97316] px-3 py-1 text-[11px] font-bold text-white hover:bg-[#ea580c] disabled:opacity-50"
               >
                 {syncBusy ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
-                Kirim ke ERP ({records.length})
+                Integrasikan ke ERP ({records.length})
               </button>
             </div>
           </div>
@@ -3208,7 +5703,7 @@ export function PassportScannerModule({
           onExportCsv={() => {
             const picked = filteredRecords.filter((r) => manifestSel.selectedSet.has(r.id));
             if (!picked.length) return;
-            const csv = buildPassportManifestCsv(picked);
+            const csv = buildPassportManifestCsv(picked, recordValidations);
             const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
             triggerBlobDownload(
               blob,
@@ -3243,28 +5738,18 @@ export function PassportScannerModule({
               >
                 <FileArchive size={12} /> ZIP Terpilih
               </button>
-              {onSyncRecordsToErp && (
+              {(erpCtx.loaded || Boolean(onSyncRecordsToErp)) && (
                 <button
                   type="button"
                   disabled={syncBusy}
                   onClick={() => {
                     const picked = records.filter((r) => manifestSel.selectedSet.has(r.id));
                     if (!picked.length) return;
-                    setSyncBusy(true);
-                    const targetGroup = syncGroupId ? Number(syncGroupId) : null;
-                    void onSyncRecordsToErp(picked, targetGroup)
-                      .then(() => {
-                        const ids = new Set(picked.map((p) => p.id));
-                        setRecords((prev) =>
-                          prev.map((r) => (ids.has(r.id) ? { ...r, syncedToErp: true } : r))
-                        );
-                        manifestSel.clear();
-                      })
-                      .finally(() => setSyncBusy(false));
+                    void syncEntriesToBackend(picked).then(() => manifestSel.clear());
                   }}
                   className="inline-flex items-center gap-1 rounded-md bg-[#F97316] px-2.5 py-1 text-[11px] font-bold text-white transition hover:bg-[#ea580c] cursor-pointer disabled:opacity-50"
                 >
-                  <CheckCircle2 size={12} /> Kirim ke ERP
+                  <CheckCircle2 size={12} /> Integrasikan ke ERP
                 </button>
               )}
               {confirmDeleteSelected ? (
@@ -3304,7 +5789,141 @@ export function PassportScannerModule({
           }
         />
 
-        <div className="overflow-x-auto">
+        {/* Responsive Mobile Manifest Cards (< md) */}
+        <div className="divide-y divide-slate-100 md:hidden">
+          {filteredRecords.map((r, idx) => {
+            const rowVal = recordValidations[r.id];
+            return (
+              <div
+                key={`mob-${r.id}`}
+                className={`p-3 space-y-2 ${
+                  manifestSel.isSelected(r.id) ? "bg-orange-50/55" : "bg-white"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      aria-label={`Pilih jamaah ${r.fullName || r.passportNumber || idx + 1}`}
+                      checked={manifestSel.isSelected(r.id)}
+                      onChange={() => manifestSel.toggle(r.id)}
+                      className="mt-1 h-4 w-4 accent-[#F97316] cursor-pointer"
+                    />
+                    {r.cropPhotoDataUrl ? (
+                      <img
+                        src={r.cropPhotoDataUrl}
+                        alt={r.fullName || "Foto"}
+                        className="h-12 w-10 shrink-0 rounded border border-slate-200 object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-12 w-10 shrink-0 items-center justify-center rounded border border-dashed border-slate-300 bg-slate-50 text-[10px] text-slate-400">
+                        —
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-black text-[#0F172A]">
+                        {idx + 1}. {r.fullName || "—"}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-bold text-slate-700">
+                        <span>{r.passportNumber || "KOSONG"}</span>
+                        <span className="rounded bg-slate-100 px-1 py-0.5 text-[9.5px]">
+                          {normalizeNationalityCode(r.nationality) || "—"} · {r.gender || "—"}
+                        </span>
+                      </div>
+                      <div className="text-[10.5px] text-slate-500">
+                        Exp: <strong className="font-mono text-slate-800">{r.expiryDate || "—"}</strong>
+                        {rowVal?.remainingDays !== null && rowVal?.remainingDays !== undefined
+                          ? rowVal.remainingDays < 0
+                            ? ` (Expired ${Math.abs(rowVal.remainingDays)} hr)`
+                            : ` (Sisa ${rowVal.remainingMonthsApprox} bln)`
+                          : ""}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFormDraft(recordToFormDraft(r));
+                        if (r.queueItemId) setSelectedQueueId(r.queueItemId);
+                        notify(`Data ${r.fullName || r.passportNumber} dimuat ke Form Data Paspor.`);
+                      }}
+                      title="Edit di Form Data Paspor"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                    >
+                      <Edit3 size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecords((prev) => prev.filter((x) => x.id !== r.id));
+                        notify("Baris manifest dihapus.");
+                      }}
+                      title="Hapus Baris"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                  {rowVal && (
+                    <PassportValidationBadge compact status={rowVal.status} title={rowVal.summary} />
+                  )}
+                  <PassportVerificationBadges
+                    compact
+                    ocrExtracted={deriveOcrExtractedStatus(r)}
+                    mrzVerified={deriveMrzVerifiedStatus(r)}
+                    manuallyConfirmed={Boolean(r.manuallyConfirmed)}
+                  />
+                  {(r.syncedToErp || r.linkedPassengerId) && (
+                    <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[9.5px] font-bold text-blue-800">
+                      {r.linkedPassengerId ? `ERP #${r.linkedPassengerId}` : "ERP ✓"}
+                      {r.erpPassportVersion ? ` · v${r.erpPassportVersion}` : ""}
+                    </span>
+                  )}
+                  {r.linkedVisaApplicationId && (
+                    <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9.5px] font-bold text-emerald-800">
+                      Visa #{r.linkedVisaApplicationId}
+                    </span>
+                  )}
+                  {r.manualCorrections && r.manualCorrections.length > 0 && (
+                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9.5px] font-bold text-amber-800">
+                      {r.manualCorrections.length} koreksi
+                    </span>
+                  )}
+                  {r.erpOriginalImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void openPreservedImageModal(
+                          r.erpOriginalImageUrl!,
+                          `Arsip Paspor Asli — ${r.passportNumber}`,
+                          `${r.fullName} · Versi v${r.erpPassportVersion || 1}`
+                        )
+                      }
+                      className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[9.5px] font-bold text-slate-700 hover:bg-slate-200"
+                    >
+                      <Eye size={10} /> Asli
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {filteredRecords.length === 0 && (
+            <div className="px-4 py-8 text-center">
+              <FileText size={24} className="mx-auto mb-2 text-slate-300" />
+              <div className="text-xs font-bold text-slate-700">
+                {search.trim()
+                  ? "Tidak ada jamaah yang cocok dengan kata kunci pencarian."
+                  : "Belum ada data manifest paspor tersimpan."}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full min-w-[1200px] text-left text-[11.5px]">
             <thead className="border-b border-slate-200 bg-[#0F172A] text-[10px] font-bold uppercase tracking-wider text-white">
               <tr>
@@ -3319,7 +5938,7 @@ export function PassportScannerModule({
                 </th>
                 <th className="px-2.5 py-2.5 text-center w-9">No</th>
                 <th className="px-2.5 py-2.5 w-14 text-center">Foto</th>
-                <th className="px-3 py-2.5">No. Paspor</th>
+                <th className="px-3 py-2.5">No. Paspor / Tipe</th>
                 <th className="px-3 py-2.5">Nama Lengkap</th>
                 <th className="px-3 py-2.5">Nama Endorsement</th>
                 <th className="px-2.5 py-2.5">WN</th>
@@ -3328,12 +5947,15 @@ export function PassportScannerModule({
                 <th className="px-3 py-2.5">Tgl Terbit</th>
                 <th className="px-3 py-2.5">Habis Berlaku</th>
                 <th className="px-3 py-2.5">Kantor Imigrasi &amp; No. Reg</th>
-                <th className="px-2.5 py-2.5 text-center">MRZ</th>
+                <th className="px-2.5 py-2.5 text-left">Verifikasi (OCR · MRZ · Manual)</th>
+                <th className="px-2.5 py-2.5 text-left">Validasi</th>
                 <th className="px-2.5 py-2.5 text-center w-20">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredRecords.map((r, idx) => (
+              {filteredRecords.map((r, idx) => {
+                const rowVal = recordValidations[r.id];
+                return (
                 <tr key={r.id} className={manifestSel.isSelected(r.id) ? "bg-orange-50/55" : "hover:bg-slate-50/80"}>
                   <td className="px-2.5 py-2 text-center">
                     <input
@@ -3361,21 +5983,58 @@ export function PassportScannerModule({
                     )}
                   </td>
                   <td className="px-3 py-2 font-mono font-bold text-[#0F172A]">
-                    {r.passportNumber || <span className="font-sans text-rose-600">KOSONG</span>}
+                    <div className="flex items-center gap-1.5">
+                      <span>{r.passportNumber || <span className="font-sans text-rose-600">KOSONG</span>}</span>
+                      {r.passportType && (
+                        <span className="rounded bg-slate-100 px-1 py-0.5 text-[9.5px] font-bold text-slate-700">
+                          {r.passportType}
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="px-3 py-2 font-bold text-slate-900">
-                    {r.fullName || "—"}
-                    {r.syncedToErp && (
-                      <span className="ml-1.5 rounded bg-blue-100 px-1.5 py-0.5 text-[9px] font-bold text-blue-700">
-                        ERP ✓
-                      </span>
+                    <div>{r.fullName || "—"}</div>
+                    {(r.syncedToErp || r.linkedPassengerId || (r.manualCorrections && r.manualCorrections.length > 0)) && (
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                        {(r.syncedToErp || r.linkedPassengerId) && (
+                          <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[9px] font-bold text-blue-800">
+                            {r.linkedPassengerId ? `ERP #${r.linkedPassengerId}` : "ERP ✓"}
+                            {r.erpPassportVersion ? ` · v${r.erpPassportVersion}` : ""}
+                          </span>
+                        )}
+                        {r.linkedVisaApplicationId && (
+                          <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-bold text-emerald-800">
+                            Visa #{r.linkedVisaApplicationId}
+                          </span>
+                        )}
+                        {r.manualCorrections && r.manualCorrections.length > 0 && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">
+                            {r.manualCorrections.length} koreksi
+                          </span>
+                        )}
+                        {r.erpOriginalImageUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void openPreservedImageModal(
+                                r.erpOriginalImageUrl!,
+                                `Arsip Paspor Asli — ${r.passportNumber}`,
+                                `${r.fullName} · Versi v${r.erpPassportVersion || 1}`
+                              )
+                            }
+                            className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-700 hover:bg-slate-200"
+                          >
+                            <Eye size={10} /> Asli
+                          </button>
+                        )}
+                      </div>
                     )}
                   </td>
                   <td className="px-3 py-2 font-medium text-amber-800">
                     {r.endorsementName || "—"}
                   </td>
                   <td className="px-2.5 py-2 text-center font-bold text-slate-700">
-                    {normalizeNationalityCode(r.nationality)}
+                    {normalizeNationalityCode(r.nationality) || "—"}
                   </td>
                   <td className="px-2.5 py-2 text-center font-bold">{r.gender || "—"}</td>
                   <td className="px-3 py-2">
@@ -3401,33 +6060,46 @@ export function PassportScannerModule({
                       </div>
                     )}
                   </td>
-                  <td className="px-2.5 py-2 text-center">
-                    <span
-                      title={
-                        r.mrzChecks
-                          ? `Paspor: ${r.mrzChecks.passportNoOk ? "OK" : "CEK"} | Lahir: ${
-                              r.mrzChecks.dobOk ? "OK" : "CEK"
-                            } | Exp: ${r.mrzChecks.expiryOk ? "OK" : "CEK"} | Composite: ${
-                              r.mrzChecks.compositeOk ? "OK" : "CEK"
-                            }`
-                          : r.mrzValid === null
-                          ? "Input manual tanpa MRZ"
-                          : undefined
-                      }
-                      className={`inline-flex whitespace-nowrap rounded-full px-2 py-0.5 text-[9.5px] font-bold ${
-                        r.mrzValid === true
-                          ? "bg-emerald-100 text-emerald-800"
-                          : r.mrzValid === false
-                          ? "bg-amber-100 text-amber-800"
-                          : "bg-slate-100 text-slate-600"
-                      }`}
-                    >
-                      {r.mrzValid === true
-                        ? "MRZ Valid"
-                        : r.mrzValid === false
-                        ? "Perlu Cek Manual"
-                        : "Manual"}
-                    </span>
+                  <td
+                    className="px-2.5 py-2"
+                    title={
+                      r.mrzChecks
+                        ? `Paspor: ${r.mrzChecks.passportNoOk ? "OK" : "CEK"} | Lahir: ${
+                            r.mrzChecks.dobOk ? "OK" : "CEK"
+                          } | Exp: ${r.mrzChecks.expiryOk ? "OK" : "CEK"} | Composite: ${
+                            r.mrzChecks.compositeOk ? "OK" : "CEK"
+                          }`
+                        : r.mrzValid === null
+                        ? "Input manual tanpa MRZ"
+                        : undefined
+                    }
+                  >
+                    <PassportVerificationBadges
+                      compact
+                      ocrExtracted={deriveOcrExtractedStatus(r)}
+                      mrzVerified={deriveMrzVerifiedStatus(r)}
+                      manuallyConfirmed={Boolean(r.manuallyConfirmed)}
+                    />
+                  </td>
+                  <td className="px-2.5 py-2" title={rowVal?.summary}>
+                    {rowVal ? (
+                      <div className="space-y-0.5">
+                        <PassportValidationBadge
+                          compact
+                          status={rowVal.status}
+                          title={rowVal.summary}
+                        />
+                        {rowVal.remainingDays !== null && (
+                          <div className="font-mono text-[9.5px] text-slate-500 whitespace-nowrap">
+                            {rowVal.remainingDays < 0
+                              ? `Exp ${Math.abs(rowVal.remainingDays)} hr`
+                              : `Sisa ${rowVal.remainingMonthsApprox} bln`}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      "—"
+                    )}
                   </td>
                   <td className="px-2.5 py-2 text-center">
                     <div className="inline-flex items-center gap-1">
@@ -3457,10 +6129,11 @@ export function PassportScannerModule({
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
               {filteredRecords.length === 0 && (
                 <tr>
-                  <td colSpan={14} className="px-4 py-10 text-center">
+                  <td colSpan={15} className="px-4 py-10 text-center">
                     <FileText size={26} className="mx-auto mb-2 text-slate-300" />
                     <div className="text-xs font-bold text-slate-700">
                       {search.trim()
@@ -3477,6 +6150,406 @@ export function PassportScannerModule({
           </table>
         </div>
       </div>
+
+      {/* Phase 6 & 7: Preserved Original Passport Versions, Security Retention & Audit Trail */}
+      {erpCtx.loaded && (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-[#0F172A] px-4 py-3 text-white">
+            <div className="flex items-center gap-2">
+              <History size={15} className="text-[#F97316]" />
+              <div>
+                <h3 className="text-xs font-black tracking-tight">
+                  Arsip Versi Paspor Asli &amp; Kebijakan Retensi Keamanan
+                </h3>
+                <p className="text-[10.5px] text-slate-300">
+                  {erpCtx.passportVersions.length} versi dokumen ·{" "}
+                  {erpCtx.canViewRawPassportImages
+                    ? `${erpCtx.passportIntakes.length} gambar asli terarsip · ${erpCtx.auditLogs.length} jejak audit`
+                    : "Akses gambar asli & MRZ mentah dibatasi (role viewer)"}{" "}
+                  · Retensi server {erpCtx.retentionPolicyDays} hr (cache lokal 24 jam)
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  purgeLocalPassportManifestCache();
+                  setSaveStateLabel("Cache lokal dibersihkan");
+                  notify("Cache manifest paspor di browser dibersihkan (gambar penuh tidak disimpan lokal).");
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+              >
+                <Trash2 size={11} /> Hapus Cache Lokal
+              </button>
+              {erpCtx.actorRole === "admin" && (
+                <button
+                  type="button"
+                  disabled={retentionBusy}
+                  onClick={async () => {
+                    setRetentionBusy(true);
+                    try {
+                      const dryRes = await apiFetch("/api/umrah/passport-integration/retention/purge", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          olderThanDays: erpCtx.retentionPolicyDays,
+                          includeSupersededOnly: true,
+                          dryRun: true,
+                        }),
+                      });
+                      const dryJson = (await dryRes.json().catch(() => ({}))) as {
+                        eligibleIntakesCount?: number;
+                        eligibleDocumentsCount?: number;
+                        error?: string;
+                      };
+                      if (!dryRes.ok) {
+                        notify(dryJson.error || "Gagal memeriksa retensi arsip.");
+                        return;
+                      }
+                      const totalEligible =
+                        (dryJson.eligibleIntakesCount || 0) + (dryJson.eligibleDocumentsCount || 0);
+                      if (totalEligible === 0) {
+                        notify(
+                          `Retensi ${erpCtx.retentionPolicyDays} hari aman: 0 arsip kadaluarsa/superseded perlu dibersihkan.`
+                        );
+                        return;
+                      }
+                      const execRes = await apiFetch("/api/umrah/passport-integration/retention/purge", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          olderThanDays: erpCtx.retentionPolicyDays,
+                          includeSupersededOnly: true,
+                          dryRun: false,
+                        }),
+                      });
+                      const execJson = (await execRes.json().catch(() => ({}))) as {
+                        purgedIntakesCount?: number;
+                        scrubbedDocsCount?: number;
+                        error?: string;
+                      };
+                      if (!execRes.ok) {
+                        notify(execJson.error || "Gagal menjalankan purge retensi.");
+                        return;
+                      }
+                      notify(
+                        `Purge retensi selesai: ${execJson.purgedIntakesCount || 0} intake lama & ${execJson.scrubbedDocsCount || 0} gambar superseded dibersihkan.`
+                      );
+                      await loadErpIntegrationContext();
+                    } finally {
+                      setRetentionBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+                >
+                  <ShieldCheck size={12} />
+                  {retentionBusy ? "Membersihkan..." : `Purge >${erpCtx.retentionPolicyDays}h`}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void loadErpIntegrationContext()}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+              >
+                <RefreshCw size={12} className={erpCtx.loading ? "animate-spin" : ""} /> Refresh
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowIntegrationArchive((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#F97316] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#ea580c]"
+              >
+                {showIntegrationArchive ? "Sembunyikan Detail" : "Lihat Versi & Audit"}
+              </button>
+            </div>
+          </div>
+
+          {showIntegrationArchive && (
+            <div className="grid grid-cols-1 gap-4 p-4 lg:grid-cols-2">
+              {/* Preserved Document Versions */}
+              <div className="space-y-2">
+                <div className="text-xs font-black text-[#0F172A]">
+                  Versi Paspor &amp; Gambar Asli ({erpCtx.passportVersions.length})
+                </div>
+                <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                  {erpCtx.passportVersions.slice(0, 20).map((doc) => (
+                    <div
+                      key={doc.id}
+                      className={`rounded-lg border p-2.5 text-[11px] ${
+                        doc.isLatest
+                          ? "border-slate-200 bg-slate-50"
+                          : "border-slate-200/70 bg-white opacity-80"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="font-bold text-[#0F172A]">
+                          <span className="font-mono text-xs">{doc.documentNumber || doc.docCode}</span>{" "}
+                          <span className="rounded bg-[#0F172A] px-1.5 py-0.5 text-[9.5px] font-bold text-white">
+                            v{doc.version}
+                          </span>{" "}
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[9.5px] font-bold ${
+                              doc.isLatest
+                                ? doc.processingStatus === "VERIFIED"
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : "bg-amber-100 text-amber-800"
+                                : "bg-slate-200 text-slate-600"
+                            }`}
+                          >
+                            {doc.isLatest ? doc.processingStatus : "SUPERSEDED"}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {erpCtx.canViewRawPassportImages && doc.fileUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void openPreservedImageModal(
+                                  doc.fileUrl!,
+                                  `${doc.title} (v${doc.version})`,
+                                  `${doc.fileName || "paspor-asli"} · ${formatBytesCompact(doc.fileSize || 0)}`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-100"
+                            >
+                              <Eye size={11} /> Lihat Asli
+                            </button>
+                          )}
+                          {erpCtx.canViewRawPassportImages && doc.isLatest && doc.passengerId != null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSyncTargetPassengerId(String(doc.passengerId));
+                                if (doc.bookingId) setSyncBookingId(String(doc.bookingId));
+                                if (doc.visaApplicationId) setSyncVisaId(String(doc.visaApplicationId));
+                                setReplaceMode("RESCAN_REPLACE");
+                                notify(
+                                  `Mode Re-scan aktif untuk Jamaah #${doc.passengerId} (${doc.documentNumber || doc.docCode}). Upload scan baru lalu klik Simpan & Integrasikan ke ERP.`
+                                );
+                              }}
+                              className="inline-flex items-center gap-1 rounded bg-[#F97316]/15 px-2 py-0.5 text-[10px] font-bold text-[#c2410c] hover:bg-[#F97316]/25"
+                            >
+                              <RefreshCw size={10} /> Scan Ulang / Ganti
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="mt-1 text-[10.5px] text-slate-600">
+                        {doc.title} · Booking #{doc.bookingId}
+                        {doc.visaApplicationId ? ` · Visa #${doc.visaApplicationId}` : ""}
+                        {doc.passengerId ? ` · Jamaah #${doc.passengerId}` : ""}
+                      </div>
+                      {doc.notes && (
+                        <div className="mt-0.5 text-[10px] text-slate-500">{doc.notes}</div>
+                      )}
+                    </div>
+                  ))}
+                  {erpCtx.passportVersions.length === 0 && (
+                    <div className="rounded-lg border border-dashed border-slate-200 p-4 text-center text-[11px] text-slate-500">
+                      Belum ada versi paspor tersimpan di database ERP.
+                    </div>
+                  )}
+                </div>
+
+                {erpCtx.canViewRawPassportImages && erpCtx.passportIntakes.length > 0 && (
+                  <div className="pt-2 border-t border-slate-200">
+                    <div className="mb-1.5 text-[11px] font-black text-[#0F172A]">
+                      Arsip Intake Gambar Paspor ({erpCtx.passportIntakes.length})
+                    </div>
+                    <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                      {erpCtx.passportIntakes.slice(0, 12).map((intake) => (
+                        <div
+                          key={intake.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[10.5px]"
+                        >
+                          <div className="min-w-0 truncate">
+                            <span className="font-mono font-bold text-[#0F172A]">{intake.intakeCode}</span>{" "}
+                            <span className="text-slate-600">{intake.originalFileName}</span>{" "}
+                            <span className="text-slate-400">({formatBytesCompact(intake.fileSizeBytes)})</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void openPreservedImageModal(
+                                  intake.imageUrl,
+                                  `Arsip Intake ${intake.intakeCode}`,
+                                  `${intake.originalFileName} · ${intake.reviewStatus}`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-100"
+                            >
+                              <Eye size={10} /> Lihat
+                            </button>
+                            {(erpCtx.actorRole === "admin" || erpCtx.actorRole === "finance") && (
+                              <button
+                                type="button"
+                                disabled={intakeBusyId === intake.id}
+                                onClick={async () => {
+                                  setIntakeBusyId(intake.id);
+                                  try {
+                                    const res = await apiFetch(
+                                      `/api/umrah/passport-integration/intakes/${intake.id}`,
+                                      { method: "DELETE" }
+                                    );
+                                    const json = (await res.json().catch(() => ({}))) as { error?: string };
+                                    if (!res.ok) {
+                                      notify(json.error || "Arsip aktif tidak dapat dihapus langsung.");
+                                      return;
+                                    }
+                                    notify(`Arsip intake ${intake.intakeCode} dihapus.`);
+                                    await loadErpIntegrationContext();
+                                  } finally {
+                                    setIntakeBusyId(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                              >
+                                <Trash2 size={10} /> Hapus
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Integration Audit Logs & Manual Corrections */}
+              <div className="space-y-2">
+                <div className="text-xs font-black text-[#0F172A]">
+                  Riwayat Audit &amp; Koreksi Manual ({erpCtx.auditLogs.length})
+                </div>
+                <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                  {erpCtx.auditLogs.slice(0, 20).map((log) => {
+                    let meta: Record<string, unknown> | null = null;
+                    try {
+                      meta = log.metadataJson ? JSON.parse(log.metadataJson) : null;
+                    } catch {
+                      meta = null;
+                    }
+                    const corrections = Array.isArray(meta?.manualCorrections)
+                      ? (meta!.manualCorrections as PassportManualCorrection[])
+                      : [];
+                    return (
+                      <div
+                        key={log.id}
+                        className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[9.5px] font-bold ${
+                                log.action === "RESCAN_REPLACE"
+                                  ? "bg-blue-100 text-blue-800"
+                                  : log.action === "REUSE_LINK"
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : log.action === "RETENTION_PURGE" || log.action === "INTAKE_DELETE"
+                                  ? "bg-amber-100 text-amber-800"
+                                  : "bg-slate-200 text-slate-800"
+                              }`}
+                            >
+                              {log.action}
+                            </span>
+                            {log.version != null && (
+                              <span className="font-mono text-[10px] font-bold text-slate-700">
+                                v{log.version}
+                              </span>
+                            )}
+                            <span className="text-[10px] text-slate-500">
+                              oleh {log.actorEmail}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px] text-slate-400">
+                            {new Date(log.createdAt).toLocaleString("id-ID", {
+                              day: "2-digit",
+                              month: "short",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                        </div>
+                        {log.summary && (
+                          <div className="mt-1 text-[10.5px] font-medium text-slate-800">
+                            {log.summary}
+                          </div>
+                        )}
+                        {corrections.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1">
+                            {corrections.map((c, ci) => (
+                              <span
+                                key={`${log.id}-c-${ci}`}
+                                className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-1.5 py-0.5 text-[9.5px] font-mono"
+                              >
+                                <strong className="font-sans text-slate-600">{c.label}:</strong>
+                                <span className="text-rose-700 line-through">{c.before}</span>
+                                <span className="text-slate-400">→</span>
+                                <span className="font-bold text-emerald-800">{c.after}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {erpCtx.auditLogs.length === 0 && (
+                    <div className="rounded-lg border border-dashed border-slate-200 p-4 text-center text-[11px] text-slate-500">
+                      {erpCtx.canViewRawPassportImages
+                        ? "Belum ada catatan audit integrasi paspor."
+                        : "Catatan audit & data sensitif paspor dibatasi untuk role admin/finance/staff."}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Preserved Original Passport Image Modal */}
+      {archivePreviewModal && (
+        <div
+          className="fixed inset-0 z-[135] flex items-center justify-center bg-slate-900/75 p-4 backdrop-blur-[1px]"
+          onClick={closeArchivePreviewModal}
+        >
+          <div
+            className="flex w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between bg-[#0F172A] px-5 py-3 text-white">
+              <div>
+                <div className="text-sm font-black">{archivePreviewModal.title}</div>
+                <div className="text-[11px] text-slate-300">{archivePreviewModal.subtitle}</div>
+              </div>
+              <button
+                type="button"
+                onClick={closeArchivePreviewModal}
+                className="rounded-lg p-1.5 hover:bg-white/10"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="flex max-h-[75vh] min-h-[280px] items-center justify-center overflow-auto bg-slate-100 p-4">
+              {archivePreviewModal.loading ? (
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                  <Loader2 size={16} className="animate-spin text-[#F97316]" /> Memuat arsip gambar paspor asli...
+                </div>
+              ) : archivePreviewModal.error ? (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800">
+                  {archivePreviewModal.error}
+                </div>
+              ) : archivePreviewModal.blobUrl ? (
+                <img
+                  src={archivePreviewModal.blobUrl}
+                  alt={archivePreviewModal.title}
+                  className="max-h-[68vh] rounded-lg border border-slate-300 bg-white object-contain shadow"
+                />
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Edit / Add Manifest Row Modal */}
       {editingRecord && (
@@ -3513,12 +6586,18 @@ export function PassportScannerModule({
                 e.preventDefault();
                 const updated: PassportManifestRecord = {
                   ...editingRecord,
+                  passportType: (editingRecord.passportType || "").trim().toUpperCase(),
                   passportNumber: editingRecord.passportNumber.trim().toUpperCase(),
                   fullName: editingRecord.fullName.trim().toUpperCase(),
                   endorsementName: editingRecord.endorsementName.trim().toUpperCase(),
+                  nationality: normalizeNationalityCode(editingRecord.nationality),
                   placeOfBirth: editingRecord.placeOfBirth.trim().toUpperCase(),
                   issuingOffice: editingRecord.issuingOffice.trim().toUpperCase(),
                   registrationNo: editingRecord.registrationNo.trim().toUpperCase(),
+                  manuallyConfirmed: Boolean(editingRecord.manuallyConfirmed),
+                  manuallyConfirmedAt: editingRecord.manuallyConfirmed
+                    ? editingRecord.manuallyConfirmedAt || new Date().toISOString()
+                    : undefined,
                   updatedAt: new Date().toISOString(),
                 };
                 setRecords((prev) => {
@@ -3550,6 +6629,20 @@ export function PassportScannerModule({
                 />
               </label>
               <label className="space-y-1">
+                <span className="font-bold text-slate-700">Tipe Paspor</span>
+                <input
+                  value={editingRecord.passportType || ""}
+                  onChange={(e) =>
+                    setEditingRecord({
+                      ...editingRecord,
+                      passportType: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3),
+                    })
+                  }
+                  placeholder="P / PD / PO"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono uppercase"
+                />
+              </label>
+              <label className="space-y-1">
                 <span className="font-bold text-slate-700">No. Registrasi</span>
                 <input
                   value={editingRecord.registrationNo}
@@ -3562,8 +6655,22 @@ export function PassportScannerModule({
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono uppercase"
                 />
               </label>
+              <label className="space-y-1">
+                <span className="font-bold text-slate-700">Kewarganegaraan (WN)</span>
+                <input
+                  value={editingRecord.nationality}
+                  onChange={(e) =>
+                    setEditingRecord({
+                      ...editingRecord,
+                      nationality: e.target.value.toUpperCase(),
+                    })
+                  }
+                  placeholder="ID / MYS / SGP"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 uppercase"
+                />
+              </label>
               <label className="space-y-1 sm:col-span-2">
-                <span className="font-bold text-slate-700">Nama Lengkap (Sesuai MRZ) *</span>
+                <span className="font-bold text-slate-700">Nama Lengkap *</span>
                 <input
                   required
                   value={editingRecord.fullName}
@@ -3591,20 +6698,6 @@ export function PassportScannerModule({
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-bold text-slate-700">Kewarganegaraan (WN)</span>
-                <input
-                  value={editingRecord.nationality}
-                  onChange={(e) =>
-                    setEditingRecord({
-                      ...editingRecord,
-                      nationality: e.target.value.toUpperCase(),
-                    })
-                  }
-                  placeholder="ID"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 uppercase"
-                />
-              </label>
-              <label className="space-y-1">
                 <span className="font-bold text-slate-700">Jenis Kelamin (L/P)</span>
                 <select
                   value={editingRecord.gender}
@@ -3616,9 +6709,9 @@ export function PassportScannerModule({
                   }
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 uppercase"
                 >
+                  <option value="">— BELUM TERBACA —</option>
                   <option value="L">L (LAKI-LAKI)</option>
                   <option value="P">P (PEREMPUAN)</option>
-                  <option value="">—</option>
                 </select>
               </label>
               <label className="space-y-1">
@@ -3667,7 +6760,7 @@ export function PassportScannerModule({
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono uppercase"
                 />
               </label>
-              <label className="space-y-1 sm:col-span-2">
+              <label className="space-y-1">
                 <span className="font-bold text-slate-700">Kantor Imigrasi</span>
                 <input
                   value={editingRecord.issuingOffice}
@@ -3692,6 +6785,30 @@ export function PassportScannerModule({
                   }
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 uppercase"
                 />
+              </label>
+              <label className="sm:col-span-2 flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(editingRecord.manuallyConfirmed)}
+                  onChange={(e) =>
+                    setEditingRecord({
+                      ...editingRecord,
+                      manuallyConfirmed: e.target.checked,
+                      manuallyConfirmedAt: e.target.checked
+                        ? new Date().toISOString()
+                        : undefined,
+                    })
+                  }
+                  className="mt-0.5 h-4 w-4 accent-emerald-600 cursor-pointer"
+                />
+                <div>
+                  <div className="font-black text-[#0F172A]">
+                    Konfirmasi Manual Data Paspor (Human Review)
+                  </div>
+                  <div className="text-[11px] text-slate-600">
+                    Centang setelah memastikan data cocok dengan paspor fisik/gambar bio-data.
+                  </div>
+                </div>
               </label>
 
               <div className="sm:col-span-2 flex items-center justify-end gap-2 border-t border-slate-100 pt-3">
@@ -3776,6 +6893,7 @@ export function PassportScannerModule({
                     <th className="border border-slate-300 px-2 py-1.5 text-left">Berlaku s.d</th>
                     <th className="border border-slate-300 px-2 py-1.5 text-left">Kantor Imigrasi</th>
                     <th className="border border-slate-300 px-2 py-1.5 text-left">No. Reg</th>
+                    <th className="border border-slate-300 px-2 py-1.5 text-left">Validasi</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -3784,6 +6902,7 @@ export function PassportScannerModule({
                       <td className="border border-slate-300 px-1.5 py-1 text-center">{i + 1}</td>
                       <td className="border border-slate-300 px-2 py-1 font-mono font-bold">
                         {r.passportNumber || "—"}
+                        {r.passportType ? ` (${r.passportType})` : ""}
                       </td>
                       <td className="border border-slate-300 px-2 py-1 font-semibold">
                         {r.fullName || "—"}
@@ -3792,7 +6911,7 @@ export function PassportScannerModule({
                         {r.endorsementName || "—"}
                       </td>
                       <td className="border border-slate-300 px-1.5 py-1 text-center">
-                        {normalizeNationalityCode(r.nationality)}
+                        {normalizeNationalityCode(r.nationality) || "—"}
                       </td>
                       <td className="border border-slate-300 px-1.5 py-1 text-center">
                         {r.gender || "—"}
@@ -3812,6 +6931,9 @@ export function PassportScannerModule({
                       <td className="border border-slate-300 px-2 py-1 font-mono">
                         {r.registrationNo || "—"}
                       </td>
+                      <td className="border border-slate-300 px-2 py-1 font-semibold">
+                        {recordValidations[r.id]?.status || "—"}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -3820,6 +6942,15 @@ export function PassportScannerModule({
           </div>
         </div>
       )}
+
+      <CameraCaptureModal
+        open={cameraModalOpen}
+        onClose={() => setCameraModalOpen(false)}
+        onCaptureFile={(file) => {
+          void handleFilesSelected([file]);
+        }}
+        onOpenFallbackCapture={() => cameraInputRef.current?.click()}
+      />
     </div>
   );
 }

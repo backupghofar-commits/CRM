@@ -223,8 +223,10 @@ import {
   canRoleAccessPage,
   canRoleAccessSettingsTab,
   filterNavGroupsForRole,
+  isKnownErpPage,
   parseTravelDocsTab,
   resolveActiveNav,
+  resolveBreadcrumbTrail,
   resolvePermissionsForRole,
   type ErpGroupId,
 } from "@/lib/erp-nav";
@@ -252,6 +254,7 @@ import { TableExportButton } from "@/components/table-export-button";
 import {
   auth,
   testConnection,
+  formatFirebaseAuthError,
   signInWithGooglePopup,
   signOutFirebase,
   completeGoogleRedirectSignIn,
@@ -772,7 +775,12 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
   const router = useRouter(); const pathname = usePathname();
   const parts = pathname.split("/").filter(Boolean);
   const rawSection = parts[0] || "dashboard";
-  const section = rawSection === "city-tour" ? "other" : rawSection;
+  const section =
+    rawSection === "city-tour"
+      ? "other"
+      : rawSection === "partners"
+        ? "crm"
+        : rawSection;
   const subpage = parts[1] || "";
   const subsubpage = parts[2] || "";
   const page =
@@ -807,6 +815,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
     try { return window.localStorage.getItem("tamima_dashboard_mode") === "classic" ? "classic" : "analytics"; } catch { return "analytics"; }
   });
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [railFlyout, setRailFlyout] = useState<{ groupId: ErpGroupId; top: number } | null>(null);
   const [accessMatrix, setAccessMatrix] = useState<AccessMatrix>(DEFAULT_ACCESS_MATRIX);
   const rolePerms = useMemo(
     () => resolvePermissionsForRole(currentUser?.role, accessMatrix),
@@ -876,10 +885,22 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setGlobalSearchOpen((v) => !v);
+      } else if (e.key === "Escape") {
+        setRailFlyout(null);
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && !target.closest(".erp-rail-flyout") && !target.closest(".erp-rail-btn")) {
+        setRailFlyout(null);
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
   }, []);
   const handleErpSignOut = useCallback(async () => {
     workspaceCache = null;
@@ -925,6 +946,9 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
   const [reportTab, setReportTab] = useState<"Profit & Loss" | "Client" | "Vendor" | "Internal">("Profit & Loss");
   const [reportParty, setReportParty] = useState("all");
   const [mobile, setMobile] = useState(false);
+  useEffect(() => {
+    setRailFlyout(null);
+  }, [page, sidebarCollapsed, mobile]);
 
   // Booking filters
   const [bookingSearch, setBookingSearch] = useState("");
@@ -1001,12 +1025,25 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (page === "settings") {
+      const validTabs = [
+        "profile",
+        "clock-calendar",
+        "policies",
+        "access",
+        "entitlements",
+        "new-company",
+        "visa",
+        "hotels",
+        "data-master",
+        "accounts",
+      ] as const;
       const qTab = new URLSearchParams(window.location.search).get("tab");
-      if (qTab === "clock-calendar" || qTab === "policies" || qTab === "profile" || qTab === "visa" || qTab === "hotels" || qTab === "data-master" || qTab === "accounts" || qTab === "access" || qTab === "entitlements" || qTab === "new-company") {
-        setSettingsTab(qTab);
+      const candidate = qTab || subpage;
+      if (candidate && (validTabs as readonly string[]).includes(candidate)) {
+        setSettingsTab(candidate as typeof validTabs[number]);
       }
     }
-  }, [page, pathname]);
+  }, [page, pathname, subpage]);
 
   // Statement of Account (SOA) filters & document preview modal state
   const [statementFilter, setStatementFilter] = useState<StatementFilterState>({
@@ -1130,7 +1167,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       await signInWithGooglePopup();
       setToast("Firebase tersinkron dengan akun Google Anda.");
     } catch (err) {
-      setToast(err instanceof Error ? err.message : "Gagal login Firebase.");
+      setToast(formatFirebaseAuthError(err).message);
     }
   }, []);
 
@@ -2284,7 +2321,95 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
     }
   }, [data?.settings?.companyProfile?.faviconData]);
 
-  const title = activeNavLoc.subLabel || activeNavLoc.item.label || (page === "payment" ? "Payment overview" : labels[page] || "Dashboard");
+  const renderChartOfAccountsGrid = () => {
+    if (!data) return null;
+    const sections = [
+      { key: "ASSET", title: "Asset", subtitle: "Cash, bank, and operational liquid accounts", types: ["ASSET"] },
+      { key: "LIABILITY_EQUITY", title: "Liability & Equity", subtitle: "Payables, deposits, and capital balances", types: ["LIABILITY", "EQUITY"] },
+      { key: "INCOME", title: "Income", subtitle: "Revenue and service sales classifications", types: ["INCOME"] },
+      { key: "EXPENSE", title: "Expense", subtitle: "Operating costs, admin fees, and HPP buckets", types: ["EXPENSE"] },
+    ];
+    return (
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {sections.map((section) => {
+          const rows = data.accounts.filter((a) => section.types.includes(a.type));
+          return (
+            <section key={section.key} className="panel account-panel">
+              <div className="panel-heading">
+                <div>
+                  <div className="eyebrow">{section.types.join(" / ")}</div>
+                  <h2>{section.title}</h2>
+                  <p>{section.subtitle}</p>
+                </div>
+                <Badge tone="neutral">{rows.length}</Badge>
+              </div>
+              {rows.length === 0 ? (
+                <div style={{ padding: "18px 19px", fontSize: "12px", color: "var(--muted)" }}>
+                  No accounts configured in this category.
+                </div>
+              ) : (
+                rows.map((acc) => {
+                  let balance = num(acc.openingBalance);
+                  if (acc.type === "ASSET") {
+                    balance += allPayments
+                      .filter((p) => p.accountId === acc.id)
+                      .reduce((sum, p) => sum + computePaymentCashDeltaIdr(p), 0);
+                  } else if (acc.type === "EXPENSE") {
+                    balance += allPayments
+                      .filter((p) => {
+                        if (p.adminFeeAllocationAccountId != null) {
+                          return p.adminFeeAllocationAccountId === acc.id;
+                        }
+                        return isAdminFeeExpenseAccountCode(acc.code) && String(acc.code).trim() === "5910";
+                      })
+                      .reduce((sum, p) => sum + computeCompanyExpenseAdminFeeBaseIdr(p), 0);
+                  }
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      className="account-row"
+                      disabled={!canManageAccounts}
+                      onClick={() => { if (canManageAccounts) setAccountModal(acc); }}
+                      style={{ cursor: canManageAccounts ? "pointer" : "default" }}
+                    >
+                      <span className="account-code">{acc.code}</span>
+                      <span>
+                        {acc.name}
+                        <small>{acc.type} · {acc.currency}</small>
+                      </span>
+                      <span style={{ fontSize: "12px", fontWeight: 700, fontVariantNumeric: "tabular-nums", color: balance < 0 ? "#B91C1C" : "var(--tamima-navy)" }}>
+                        {money(balance)}
+                      </span>
+                      {canManageAccounts && <Settings2 size={14} aria-hidden="true" />}
+                    </button>
+                  );
+                })
+              )}
+            </section>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const isKnownRoute = isKnownErpPage(page);
+  const settingsTabLabelMap: Record<typeof settingsTab, string> = {
+    profile: "Profile & App",
+    "clock-calendar": "Clock & Calendar",
+    hotels: "Hotel Master",
+    visa: "Visa Defaults",
+    "data-master": "Data Master",
+    accounts: "Chart of Account",
+    policies: "System & Policies",
+    access: "Users & Access",
+    entitlements: "Subscription & Audit",
+    "new-company": "New Company",
+  };
+  const breadcrumbTrail = isKnownRoute
+    ? resolveBreadcrumbTrail(page, page === "settings" ? settingsTabLabelMap[settingsTab] : undefined)
+    : ["Workspace", "Page not found"];
+  const title = breadcrumbTrail[breadcrumbTrail.length - 1] || activeNavLoc.subLabel || activeNavLoc.item.label || labels[page] || "Dashboard";
 
   return <MotionProvider><div data-screen-mode={screenSync.mode} className={`app-shell erp-shell screen-${screenSync.mode} ${sidebarOpen ? "sidebar-is-open" : "sidebar-is-closed"}${!mobile && sidebarCollapsed ? " sidebar-is-collapsed" : ""}`}>
     {mobile && sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => setSidebarOpen(false)} />}
@@ -2336,26 +2461,85 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           const singleItem = group.items.length === 1 && !group.items[0].subItems;
 
           if (!mobile && sidebarCollapsed) {
+            const isFlyoutOpen = railFlyout?.groupId === group.id;
             return (
-              <button
-                key={group.id}
-                type="button"
-                className={`erp-rail-btn${isGroupActive ? " active" : ""}`}
-                aria-current={isGroupActive ? "page" : undefined}
-                title={group.label}
-                aria-label={group.label}
-                onClick={() => {
-                  if (singleItem) {
-                    navigate(group.defaultPath);
-                  } else {
-                    setSidebarCollapsed(false);
-                    setExpandedGroups((prev) => ({ ...prev, [group.id]: true }));
-                    navigate(group.defaultPath);
-                  }
-                }}
-              >
-                <GroupIcon size={18} strokeWidth={1.85} />
-              </button>
+              <div key={group.id} className="erp-rail-group">
+                <button
+                  type="button"
+                  className={`erp-rail-btn${isGroupActive || isFlyoutOpen ? " active" : ""}`}
+                  aria-current={isGroupActive ? "page" : undefined}
+                  aria-expanded={!singleItem ? isFlyoutOpen : undefined}
+                  aria-haspopup={!singleItem ? "menu" : undefined}
+                  title={group.label}
+                  aria-label={group.label}
+                  onClick={(e) => {
+                    if (singleItem) {
+                      setRailFlyout(null);
+                      navigate(group.defaultPath);
+                    } else if (isFlyoutOpen) {
+                      setRailFlyout(null);
+                    } else {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const maxTop = Math.max(16, window.innerHeight - 360);
+                      setRailFlyout({ groupId: group.id, top: Math.min(rect.top, maxTop) });
+                    }
+                  }}
+                >
+                  <GroupIcon size={18} strokeWidth={1.85} />
+                </button>
+                {!singleItem && isFlyoutOpen && (
+                  <div
+                    role="menu"
+                    aria-label={group.label}
+                    className="erp-rail-flyout"
+                    style={{ top: `${railFlyout.top}px` }}
+                  >
+                    <div className="erp-rail-flyout-header">
+                      <span>{group.label}</span>
+                    </div>
+                    {group.items.map((item) => {
+                      const ItemIcon = item.icon;
+                      const itemActive = item.pages.includes(page);
+                      return (
+                        <Fragment key={item.id}>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className={`erp-rail-flyout-item${itemActive && !item.subItems?.some((s) => s.pages.includes(page)) ? " active" : ""}`}
+                            onClick={() => {
+                              setRailFlyout(null);
+                              navigate(item.path);
+                            }}
+                          >
+                            <ItemIcon size={14} strokeWidth={1.8} />
+                            <span>{item.label}</span>
+                          </button>
+                          {item.subItems && itemActive && item.subItems.map((sub) => {
+                            const SubIcon = sub.icon;
+                            const subActive = sub.pages.includes(page);
+                            return (
+                              <button
+                                key={sub.id}
+                                type="button"
+                                role="menuitem"
+                                className={`erp-rail-flyout-item${subActive ? " active" : ""}`}
+                                style={{ paddingLeft: "26px", fontSize: "11.5px", minHeight: "30px" }}
+                                onClick={() => {
+                                  setRailFlyout(null);
+                                  navigate(sub.path);
+                                }}
+                              >
+                                <SubIcon size={13} strokeWidth={1.8} />
+                                <span>{sub.label}</span>
+                              </button>
+                            );
+                          })}
+                        </Fragment>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             );
           }
 
@@ -2456,7 +2640,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       </div>
     </aside>
 
-    <div className="main-area"><header ref={topbarRef} className={`topbar erp-topbar${topbarScrolled ? " is-scrolled" : ""}`}><div className="topbar-left"><button className="icon-btn menu-trigger" onClick={() => { if (mobile) setSidebarOpen(x => !x); else setSidebarCollapsed(c => !c); }} aria-label="Toggle navigation"><Menu size={19} /></button><span className="topbar-divider" /><nav aria-label="Breadcrumb" className="topbar-breadcrumb"><span className="breadcrumb">{activeNavLoc.group.label}</span><ChevronRight size={14} className="breadcrumb-chevron" aria-hidden="true" /><strong>{title}</strong></nav></div><div className="topbar-right">
+    <div className="main-area"><header ref={topbarRef} className={`topbar erp-topbar${topbarScrolled ? " is-scrolled" : ""}`}><div className="topbar-left"><button className="icon-btn menu-trigger" onClick={() => { if (mobile) setSidebarOpen(x => !x); else setSidebarCollapsed(c => !c); }} aria-label="Toggle navigation"><Menu size={19} /></button><span className="topbar-divider" /><nav aria-label="Breadcrumb" className="topbar-breadcrumb">{breadcrumbTrail.map((crumb, idx) => { const isLast = idx === breadcrumbTrail.length - 1; return (<Fragment key={`${crumb}-${idx}`}>{idx > 0 && <ChevronRight size={13} className="breadcrumb-chevron" aria-hidden="true" />}{isLast ? <strong className="breadcrumb-item is-current" aria-current="page" title={crumb}>{crumb}</strong> : <span className="breadcrumb-item" title={crumb}>{crumb}</span>}</Fragment>); })}</nav></div><div className="topbar-right">
       <button
         type="button"
         className="erp-search-trigger"
@@ -2528,11 +2712,11 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         onSelectBookingDocs={openBookingDocsModal}
         pendingApprovalsCount={pendingApprovalsCount}
         leadFollowUpsCount={leadSummary.actionRequiredCount}
-        onOpenApprovals={() => navigate("/payment/assistant")}
+        onOpenApprovals={() => navigate("/approvals")}
         onOpenLeads={() => navigate("/leads")}
       />
-      <FontSettingsPopover />
-      <ThemeToggleButton theme={theme} onToggle={toggleTheme} />
+      <div className="topbar-font-desktop"><FontSettingsPopover /></div>
+      <div className="erp-theme-toggle-desktop"><ThemeToggleButton theme={theme} onToggle={toggleTheme} /></div>
       <ErpUserMenu
         currentUser={currentUser}
         companyName={data?.settings.companyProfile.companyName || "Tamima Travel"}
@@ -2554,7 +2738,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           }}
         />
       )}
-      <main className="content">{loading ? <PageLoadingState /> : !data ? <ErrorState title="Workspace unavailable" detail={loadError || "Could not load workspace data. Please try again."} onRetry={() => { setLoading(true); setLoadError(""); void refresh(true); }} /> : !canAccessCurrentPage ? <ErrorState title="Access restricted" detail={`Your current role (${(currentUser?.role || "viewer").toUpperCase()}) does not have permission to access this module. Contact an administrator if you need access.`} onRetry={() => navigate("/dashboard")} retryLabel="Back to Dashboard" /> : <div key={page} className="page-transition-stage">
+      <main className="content">{loading ? <PageLoadingState /> : !data ? <ErrorState title="Workspace unavailable" detail={loadError || "Could not load workspace data. Please try again."} onRetry={() => { setLoading(true); setLoadError(""); void refresh(true); }} /> : !isKnownRoute ? <ErrorState title="Page not found" detail={`The route "${pathname}" does not exist in TAMIMA. Use the navigation menu or return to the dashboard.`} onRetry={() => navigate("/dashboard")} retryLabel="Back to Dashboard" /> : !canAccessCurrentPage ? <ErrorState title="Access restricted" detail={`Your current role (${(currentUser?.role || "viewer").toUpperCase()}) does not have permission to access this module. Contact an administrator if you need access.`} onRetry={() => navigate("/dashboard")} retryLabel="Back to Dashboard" /> : <div key={page} className="page-transition-stage">
         {page === "calendar" && (
           <Suspense fallback={<LazyModuleFallback />}>
             <LiveCalendarHub
@@ -2849,7 +3033,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
         {page === "remittance" && <>
           <div className="page-heading">
             <div>
-              <div className="eyebrow">WORKSPACE / INTERMEDIARY SAUDI CASH</div>
+              <div className="eyebrow">CASH DESK / REMITTANCE</div>
               <h1>Remittance &amp; Penukaran Cash Riyal</h1>
               <p>Skema penukaran &amp; antar cash Riyal di Saudi: bayar langsung ke akun Remittance (kurs berlaku + biaya admin minimal), kirim detail billing &amp; invoice vendor, dan tagihan vendor otomatis berkurang tersinkron.</p>
             </div>
@@ -3042,7 +3226,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           <>
             <div className="page-heading">
               <div>
-                <div className="eyebrow">SERVICES / VISA</div>
+                <div className="eyebrow">UMRAH / VISA PROCESSING</div>
                 <h1>Visa</h1>
                 <p>Service bookings, client payments, dan vendor obligations untuk layanan Visa.</p>
               </div>
@@ -3141,7 +3325,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           <>
             <div className="page-heading">
               <div>
-                <div className="eyebrow">SERVICES / {labels[page].toUpperCase()}</div>
+                <div className="eyebrow">{activeNavLoc.group.label.toUpperCase()} / {labels[page].toUpperCase()}</div>
                 <h1>{labels[page]}</h1>
                 <p>{page === "other" ? "Custom component bookings (Handling, Catering, City Tour, Al Baik, Lounge, etc.), client payments, and vendor obligations." : "Service bookings, client payments, and vendor obligations together."}</p>
               </div>
@@ -3273,128 +3457,140 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           <>
             <div className="page-heading">
               <div>
-                <div className="eyebrow">WORKSPACE / SETTINGS</div>
-                <h1>Settings & Konfigurasi Sistem</h1>
-                <p>Identitas perusahaan, template invoice, parameter visa, chart of account, atau mulai dari awal dengan perusahaan baru.</p>
+                <div className="eyebrow">SETTINGS / {settingsTabLabelMap[settingsTab].toUpperCase()}</div>
+                <h1>Settings &amp; Configuration</h1>
+                <p>Company profile, master data, system policies, user access, and workspace reset tools.</p>
               </div>
               {settingsTab === "accounts" && canManageAccounts && (
                 <button className="btn btn-primary" onClick={() => setAccountModal("new")}><Plus size={16}/> Add account</button>
               )}
             </div>
-            <div className="segmented settings-tabs" style={{ marginBottom: "20px", display: "flex", flexWrap: "wrap", gap: "6px" }}>
-              <button
-                type="button"
-                className={settingsTab === "profile" ? "selected" : ""}
-                onClick={() => setSettingsTab("profile")}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-              >
-                <Building2 size={15} />
-                <span>Profil & Branding</span>
-              </button>
-              {canRoleAccessSettingsTab("new-company", currentUser?.role, accessMatrix) && (
-                <button
-                  type="button"
-                  className={settingsTab === "new-company" ? "selected" : ""}
-                  onClick={() => setSettingsTab("new-company")}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    fontWeight: 700,
-                    color: settingsTab === "new-company" ? "#ffffff" : "#dc2626",
-                  }}
-                >
-                  <Sparkles size={15} />
-                  <span>Set as New Company (Mulai dari Awal)</span>
-                  <span
-                    style={{
-                      fontSize: "9px",
-                      padding: "1px 6px",
-                      borderRadius: "8px",
-                      background: settingsTab === "new-company" ? "rgba(255,255,255,0.25)" : "#fee2e2",
-                      color: settingsTab === "new-company" ? "#ffffff" : "#b91c1c",
-                      fontWeight: 800,
-                    }}
+            <nav className="erp-settings-nav" aria-label="Settings categories">
+              <div className="erp-settings-group">
+                <span className="erp-settings-group-label">Organization</span>
+                <div className="erp-tab-strip" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "profile"}
+                    className={`erp-tab-btn${settingsTab === "profile" ? " active" : ""}`}
+                    onClick={() => setSettingsTab("profile")}
                   >
-                    NEW
-                  </span>
-                </button>
+                    <Building2 size={14} />
+                    <span>Profile &amp; App</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "clock-calendar"}
+                    className={`erp-tab-btn${settingsTab === "clock-calendar" ? " active" : ""}`}
+                    onClick={() => setSettingsTab("clock-calendar")}
+                  >
+                    <Clock size={14} />
+                    <span>Clock &amp; Calendar</span>
+                  </button>
+                </div>
+              </div>
+              <div className="erp-settings-group">
+                <span className="erp-settings-group-label">Master Data</span>
+                <div className="erp-tab-strip" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "visa"}
+                    className={`erp-tab-btn${settingsTab === "visa" ? " active" : ""}`}
+                    onClick={() => setSettingsTab("visa")}
+                  >
+                    <Plane size={14} />
+                    <span>Visa Defaults</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "hotels"}
+                    className={`erp-tab-btn${settingsTab === "hotels" ? " active" : ""}`}
+                    onClick={() => setSettingsTab("hotels")}
+                  >
+                    <Hotel size={14} />
+                    <span>Hotel Master</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "accounts"}
+                    className={`erp-tab-btn${settingsTab === "accounts" ? " active" : ""}`}
+                    onClick={() => setSettingsTab("accounts")}
+                  >
+                    <Wallet size={14} />
+                    <span>Chart of Account</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "data-master"}
+                    className={`erp-tab-btn${settingsTab === "data-master" ? " active" : ""}`}
+                    onClick={() => setSettingsTab("data-master")}
+                  >
+                    <FileSpreadsheet size={14} />
+                    <span>Data Master</span>
+                  </button>
+                </div>
+              </div>
+              <div className="erp-settings-group">
+                <span className="erp-settings-group-label">Governance</span>
+                <div className="erp-tab-strip" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "policies"}
+                    className={`erp-tab-btn${settingsTab === "policies" ? " active" : ""}`}
+                    onClick={() => setSettingsTab("policies")}
+                  >
+                    <Settings2 size={14} />
+                    <span>System &amp; Policies</span>
+                  </button>
+                  {canRoleAccessSettingsTab("access", currentUser?.role, accessMatrix) && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={settingsTab === "access"}
+                      className={`erp-tab-btn${settingsTab === "access" ? " active" : ""}`}
+                      onClick={() => setSettingsTab("access")}
+                    >
+                      <Users size={14} />
+                      <span>Users &amp; Access</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "entitlements"}
+                    className={`erp-tab-btn${settingsTab === "entitlements" ? " active" : ""}`}
+                    onClick={() => setSettingsTab("entitlements")}
+                  >
+                    <ShieldCheck size={14} />
+                    <span>Subscription &amp; Audit</span>
+                  </button>
+                </div>
+              </div>
+              {canRoleAccessSettingsTab("new-company", currentUser?.role, accessMatrix) && (
+                <div className="erp-settings-group">
+                  <span className="erp-settings-group-label">Reset</span>
+                  <div className="erp-tab-strip" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={settingsTab === "new-company"}
+                      className={`erp-tab-btn is-danger${settingsTab === "new-company" ? " active" : ""}`}
+                      onClick={() => setSettingsTab("new-company")}
+                    >
+                      <Sparkles size={14} />
+                      <span>New Company</span>
+                    </button>
+                  </div>
+                </div>
               )}
-              <button
-                type="button"
-                className={settingsTab === "visa" ? "selected" : ""}
-                onClick={() => setSettingsTab("visa")}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-              >
-                <Plane size={15} />
-                <span>Visa & Parameter Grup</span>
-              </button>
-              <button
-                type="button"
-                className={settingsTab === "hotels" ? "selected" : ""}
-                onClick={() => setSettingsTab("hotels")}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-              >
-                <Hotel size={15} />
-                <span>Master Data Hotel</span>
-              </button>
-              <button
-                type="button"
-                className={settingsTab === "data-master" ? "selected" : ""}
-                onClick={() => setSettingsTab("data-master")}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontWeight: 700 }}
-              >
-                <FileSpreadsheet size={15} />
-                <span>DATA MASTER</span>
-              </button>
-              <button
-                type="button"
-                className={settingsTab === "accounts" ? "selected" : ""}
-                onClick={() => setSettingsTab("accounts")}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-              >
-                <Wallet size={15} />
-                <span>Chart of Account</span>
-              </button>
-              <button
-                type="button"
-                className={settingsTab === "clock-calendar" ? "selected" : ""}
-                onClick={() => setSettingsTab("clock-calendar")}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-              >
-                <Clock size={15} />
-                <span>Jam Dunia &amp; Kalender</span>
-              </button>
-              <button
-                type="button"
-                className={settingsTab === "policies" ? "selected" : ""}
-                onClick={() => setSettingsTab("policies")}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-              >
-                <Settings2 size={15} />
-                <span>System & Policies</span>
-              </button>
-              {canRoleAccessSettingsTab("access", currentUser?.role, accessMatrix) && (
-                <button
-                  type="button"
-                  className={settingsTab === "access" ? "selected" : ""}
-                  onClick={() => setSettingsTab("access")}
-                  style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-                >
-                  <Users size={15} />
-                  <span>Users & Access</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className={settingsTab === "entitlements" ? "selected" : ""}
-                onClick={() => setSettingsTab("entitlements")}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-              >
-                <ShieldCheck size={15} />
-                <span>Subscription & Audit</span>
-              </button>
-            </div>
+            </nav>
             {settingsTab === "profile" && (
               <>
                 <div className="settings-note"><Building2 size={18}/><span>Profil perusahaan ini digunakan otomatis pada invoice, confirmation letter, kwitansi kas, dan seluruh dokumen cetak.</span></div>
@@ -3452,38 +3648,14 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 />
               </Suspense>
             )}
-            {settingsTab === "accounts" && (
-              <div className="account-grid">
-                {["ASSET","INCOME","EXPENSE","LIABILITY"].map(type=>(
-                  <section className="panel account-panel" key={type}>
-                    <div className="panel-heading">
-                      <div>
-                        <div className="eyebrow">{type}</div>
-                        <h2>{type === "ASSET" ? "Cash & bank" : type === "INCOME" ? "Income" : type === "EXPENSE" ? "Expenses" : "Liabilities"}</h2>
-                      </div>
-                      <Badge>{data.accounts.filter(a=>a.type===type).length} accounts</Badge>
-                    </div>
-                    {data.accounts.filter(a=>a.type===type).map(a=>{
-                      const assetBal = a.type === "ASSET" ? num(a.openingBalance) + allPayments.filter(p=>p.accountId===a.id).reduce((s,p)=>s+computePaymentCashDeltaIdr(p),0) : 0;
-                      const expenseAlloc = a.type === "EXPENSE" ? allPayments.filter(p=>p.adminFeeAllocationAccountId===a.id).reduce((s,p)=>s+computeCompanyExpenseAdminFeeBaseIdr(p),0) : 0;
-                      return (
-                      <button key={a.id} className="account-row" disabled={!canManageAccounts} onClick={()=>{ if (canManageAccounts) setAccountModal(a); }}>
-                        <span className="account-code">{a.code}</span>
-                        <span>{a.name}<small>{a.currency}{a.type === "ASSET" ? ` · ${money(assetBal)} base balance` : a.type === "EXPENSE" && (expenseAlloc !== 0 || isAdminFeeExpenseAccountCode(a.code)) ? ` · ${money(expenseAlloc)} admin ter-alokasi` : ""}</small></span>
-                        {canManageAccounts && <Settings2 size={15}/>}
-                      </button>
-                    );})}
-                  </section>
-                ))}
-              </div>
-            )}
+            {settingsTab === "accounts" && renderChartOfAccountsGrid()}
           </>
         )}
         {page === "accounts" && (
           <>
             <div className="page-heading">
               <div>
-                <div className="eyebrow">PAYMENT / CHART OF ACCOUNT</div>
+                <div className="eyebrow">ACCOUNTING / CHART OF ACCOUNT</div>
                 <h1>Chart of Account</h1>
                 <p>Simple accounts to organize where money comes from and where it goes.</p>
               </div>
@@ -3491,29 +3663,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
                 <button className="btn btn-primary" onClick={() => setAccountModal("new")}><Plus size={16}/> Add account</button>
               )}
             </div>
-            <div className="account-grid">
-              {["ASSET","INCOME","EXPENSE","LIABILITY"].map(type=>(
-                <section className="panel account-panel" key={type}>
-                  <div className="panel-heading">
-                    <div>
-                      <div className="eyebrow">{type}</div>
-                      <h2>{type === "ASSET" ? "Cash & bank" : type === "INCOME" ? "Income" : type === "EXPENSE" ? "Expenses" : "Liabilities"}</h2>
-                    </div>
-                    <Badge>{data.accounts.filter(a=>a.type===type).length} accounts</Badge>
-                  </div>
-                  {data.accounts.filter(a=>a.type===type).map(a=>{
-                    const assetBal = a.type === "ASSET" ? num(a.openingBalance) + allPayments.filter(p=>p.accountId===a.id).reduce((s,p)=>s+computePaymentCashDeltaIdr(p),0) : 0;
-                    const expenseAlloc = a.type === "EXPENSE" ? allPayments.filter(p=>p.adminFeeAllocationAccountId===a.id).reduce((s,p)=>s+computeCompanyExpenseAdminFeeBaseIdr(p),0) : 0;
-                    return (
-                    <button key={a.id} className="account-row" disabled={!canManageAccounts} onClick={()=>{ if (canManageAccounts) setAccountModal(a); }}>
-                      <span className="account-code">{a.code}</span>
-                      <span>{a.name}<small>{a.currency}{a.type === "ASSET" ? ` · ${money(assetBal)} base balance` : a.type === "EXPENSE" && (expenseAlloc !== 0 || isAdminFeeExpenseAccountCode(a.code)) ? ` · ${money(expenseAlloc)} admin ter-alokasi` : ""}</small></span>
-                      {canManageAccounts && <Settings2 size={15}/>}
-                    </button>
-                  );})}
-                </section>
-              ))}
-            </div>
+            {renderChartOfAccountsGrid()}
           </>
         )}
         {(page === "report" || page === "reports" || page === "profit-loss") && (() => {
@@ -3550,7 +3700,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
             <>
               <div className="page-heading">
                 <div>
-                  <div className="eyebrow">FINANCE / {reportTab === "Profit & Loss" ? "PROFIT & LOSS" : "STATEMENT & REPORT"}</div>
+                  <div className="eyebrow">{activeNavLoc.group.label.toUpperCase()} / {reportTab === "Profit & Loss" ? "PROFIT & LOSS" : "STATEMENT & REPORT"}</div>
                   <h1>{reportTab === "Profit & Loss" ? "Profit & Loss Penjualan" : `Statement & Report (${reportTab})`}</h1>
                   <p>
                     {reportTab === "Profit & Loss"
@@ -3900,23 +4050,23 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
             </>
           );
         })()}
-        {page === "hhr-booking" && <><div className="page-heading"><div><div className="eyebrow">TICKET / HHR / BOOKING</div><h1>HHR Booking</h1><p>Booking code, jumlah penumpang, rute, tanggal, dan kereta — dengan detail per booking.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrManagePage tab="bookings" /></Suspense></>}
-        {page === "hhr-passenger" && <><div className="page-heading"><div><div className="eyebrow">TICKET / HHR / PASSENGER</div><h1>HHR Passenger</h1><p>Penumpang, paspor, tiket, gerbong, dan kursi dalam satu daftar.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrManagePage tab="passengers" /></Suspense></>}
-        {page === "hhr-ticket-list" && <><div className="page-heading"><div><div className="eyebrow">TICKET / HHR / TICKET LIST</div><h1>HHR Ticket List</h1><p>Asal dokumen, QR asli, hasil decode QR, hasil OCR, dan status rekonsiliasi tiap tiket.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrManagePage tab="tickets" /></Suspense></>}
-        {page === "hhr-history" && <><div className="page-heading"><div><div className="eyebrow">TICKET / HHR / SCAN HISTORY</div><h1>Scan History</h1><p>Riwayat audit HHR: upload, QR, OCR, rekonsiliasi, tinjauan manual, pembuatan data, print, PDF export, scan, dan hasil gate.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrAuditPage /></Suspense></>}
-        {page === "hhr-scan" && <><div className="page-heading"><div><div className="eyebrow">TICKET / HHR / INTERNAL SCANNER</div><h1>Internal QR Scanner</h1><p>Validasi internal Tamima: scan, decode, temukan tiket & penumpang, lalu periksa status.</p></div><Badge tone="warning">INTERNAL</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrScannerPage /></Suspense></>}
-        {page === "hhr-tickets" && <><div className="page-heading"><div><div className="eyebrow">TICKET / HHR / TICKET VIEW</div><h1>HHR Ticket View</h1><p>Tiket Tamima dari data asli hasil ekstraksi. QR asli HHR ditampilkan apa adanya — tidak pernah dibuat ulang.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrTicketsPage onToast={setToast} /></Suspense></>}
-        {page === "boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">TICKET / BOARDING PASS MOBILE</div><h1>Airline Boarding Pass Mobile</h1><p>High-contrast, offline-ready mobile boarding pass for Airline tickets with split-flap gate updates and bright full-screen QR scan.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/ticket")}><Plane size={15}/> Back to Tickets</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="airline" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
-        {page === "haramain-boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">HARAMAIN / BOARDING PASS MOBILE</div><h1>Haramain Train Pass Mobile</h1><p>High-contrast, offline-ready mobile pass for Haramain High Speed Railway with split-flap platform updates and bright QR scan.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/haramain")}><TrainFront size={15}/> Back to Haramain</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="train" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
-        {page === "vehicle-boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">VEHICLE / BOARDING PASS MOBILE</div><h1>Vehicle Transfer Pass Mobile</h1><p>High-contrast, offline-ready mobile transfer pass for airport pickups and fleet routes with split-flap bay updates and bright QR scan.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/vehicle")}><BusFront size={15}/> Back to Vehicle</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="vehicle" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
-        {page === "other-boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">OTHER / BOARDING PASS MOBILE</div><h1>Multi-Stop Route Pass Mobile</h1><p>High-contrast, offline-ready mobile pass for multi-stop city tours, handling, and itinerary routes.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/other")}><LayoutGrid size={15}/> Back to Other</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="route" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
-        {page === "la-b2b-boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">LA B2B / BOARDING PASS MOBILE</div><h1>LA B2B Route Pass Mobile</h1><p>High-contrast, offline-ready mobile pass for LA B2B multi-stop packages and transfers.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/la-b2b")}><Layers size={15}/> Back to LA B2B</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="route" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
-        {page === "hhr-import" && <><div className="page-heading"><div><div className="eyebrow">TICKET / HHR / IMPORT TICKET</div><h1>Import Ticket</h1><p>Unggah file tiket HHR (PDF, JPG, JPEG, PNG) untuk dikelompokkan per booking code.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrImportPage onToast={setToast} /></Suspense></>}
+        {page === "hhr-booking" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / HARAMAIN RAIL / BOOKING</div><h1>HHR Booking</h1><p>Booking code, jumlah penumpang, rute, tanggal, dan kereta — dengan detail per booking.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrManagePage tab="bookings" /></Suspense></>}
+        {page === "hhr-passenger" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / HARAMAIN RAIL / PASSENGER</div><h1>HHR Passenger</h1><p>Penumpang, paspor, tiket, gerbong, dan kursi dalam satu daftar.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrManagePage tab="passengers" /></Suspense></>}
+        {page === "hhr-ticket-list" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / HARAMAIN RAIL / TICKET LIST</div><h1>HHR Ticket List</h1><p>Asal dokumen, QR asli, hasil decode QR, hasil OCR, dan status rekonsiliasi tiap tiket.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrManagePage tab="tickets" /></Suspense></>}
+        {page === "hhr-history" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / HARAMAIN RAIL / SCAN HISTORY</div><h1>Scan History</h1><p>Riwayat audit HHR: upload, QR, OCR, rekonsiliasi, tinjauan manual, pembuatan data, print, PDF export, scan, dan hasil gate.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrAuditPage /></Suspense></>}
+        {page === "hhr-scan" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / HARAMAIN RAIL / SCANNER</div><h1>Internal QR Scanner</h1><p>Validasi internal Tamima: scan, decode, temukan tiket & penumpang, lalu periksa status.</p></div><Badge tone="warning">INTERNAL</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrScannerPage /></Suspense></>}
+        {page === "hhr-tickets" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / HARAMAIN RAIL / TICKET VIEW</div><h1>HHR Ticket View</h1><p>Tiket Tamima dari data asli hasil ekstraksi. QR asli HHR ditampilkan apa adanya — tidak pernah dibuat ulang.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrTicketsPage onToast={setToast} /></Suspense></>}
+        {page === "boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / FLIGHTS / BOARDING PASS</div><h1>Airline Boarding Pass Mobile</h1><p>High-contrast, offline-ready mobile boarding pass for Airline tickets with split-flap gate updates and bright full-screen QR scan.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/ticket")}><Plane size={15}/> Back to Tickets</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="airline" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
+        {page === "haramain-boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / HARAMAIN RAIL / PASS</div><h1>Haramain Train Pass Mobile</h1><p>High-contrast, offline-ready mobile pass for Haramain High Speed Railway with split-flap platform updates and bright QR scan.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/haramain")}><TrainFront size={15}/> Back to Haramain</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="train" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
+        {page === "vehicle-boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / VEHICLES / PASS</div><h1>Vehicle Transfer Pass Mobile</h1><p>High-contrast, offline-ready mobile transfer pass for airport pickups and fleet routes with split-flap bay updates and bright QR scan.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/vehicle")}><BusFront size={15}/> Back to Vehicle</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="vehicle" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
+        {page === "other-boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">ZIARAT / CITY TOUR / ROUTE PASS</div><h1>Multi-Stop Route Pass Mobile</h1><p>High-contrast, offline-ready mobile pass for multi-stop city tours, handling, and itinerary routes.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/other")}><LayoutGrid size={15}/> Back to City Tour</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="route" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
+        {page === "la-b2b-boarding-pass" && <><div className="page-heading"><div><div className="eyebrow">UMRAH / LA B2B / ROUTE PASS</div><h1>LA B2B Route Pass Mobile</h1><p>High-contrast, offline-ready mobile pass for LA B2B multi-stop packages and transfers.</p></div><button type="button" className="btn btn-outline" onClick={() => navigate("/la-b2b")}><Layers size={15}/> Back to LA B2B</button></div><Suspense fallback={<LazyModuleFallback />}><MobileBoardingPassPage defaultMode="route" bookings={data?.bookings} parties={data?.parties} /></Suspense></>}
+        {page === "hhr-import" && <><div className="page-heading"><div><div className="eyebrow">TRAVEL OPERATIONS / HARAMAIN RAIL / IMPORT</div><h1>Import Ticket</h1><p>Unggah file tiket HHR (PDF, JPG, JPEG, PNG) untuk dikelompokkan per booking code.</p></div><Badge tone="blue">HHR</Badge></div><Suspense fallback={<LazyModuleFallback />}><HhrImportPage onToast={setToast} /></Suspense></>}
         {page === "fee-ledger" && data && (
           <>
             <div className="page-heading">
               <div>
-                <div className="eyebrow">FINANCE / ADMINISTRATIVE FEE LEDGER</div>
+                <div className="eyebrow">ACCOUNTING / FEE LEDGER</div>
                 <h1>Administrative Fee Ledger</h1>
                 <p>Audit lengkap seluruh biaya admin bank &amp; remittance (Company, Vendor, dan Client Authorized), bukti transfer, COA, dan referensi jurnal GL.</p>
               </div>
@@ -3937,7 +4087,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           <>
             <div className="page-heading">
               <div>
-                <div className="eyebrow">FINANCE / ACCOUNTING &amp; FINANCIAL REPORTING</div>
+                <div className="eyebrow">ACCOUNTING / GENERAL LEDGER &amp; REPORTS</div>
                 <h1>Accounting Hub &amp; 10 Financial Reports</h1>
                 <p>General Ledger double-entry (IDR), Trial Balance, AR/AP, Realized vs Unrealized FX, Bank Reconciliation, &amp; Kontrol Periode Fiskal.</p>
               </div>
@@ -3954,7 +4104,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
             </Suspense>
           </>
         )}
-        {page === "assistant" && <><div className="page-heading"><div><div className="eyebrow">PAYMENT / AI ASSISTANT</div><h1>Payment Assistant</h1><p>Cek tagihan, catat pembayaran, approval finance & konfirmasi vendor — lewat chat.</p></div><Badge tone="success">IDR · SAR · Real-time</Badge></div><AssistantPage onUpdated={()=>refresh(true)} /></>}
+        {page === "assistant" && <><div className="page-heading"><div><div className="eyebrow">CASH DESK / PAYMENT ASSISTANT</div><h1>Payment Assistant</h1><p>Cek tagihan, catat pembayaran, approval finance & konfirmasi vendor — lewat chat.</p></div><Badge tone="success">IDR · SAR · Real-time</Badge></div><AssistantPage onUpdated={()=>refresh(true)} /></>}
       </div>}</main><footer className="footer"><span>© {new Date().getFullYear()} {data?.settings.companyProfile.companyName || "TAMIMA"} · Business operations</span><span>Simple operations. Clear decisions.</span></footer></div>
     <nav className="mobile-bottom-nav" aria-label="Mobile quick navigation">
       <button type="button" className={`mobile-nav-btn ${page === "dashboard" ? "active" : ""}`} onClick={() => navigate("/dashboard")}>
@@ -3963,7 +4113,7 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
       </button>
       <button type="button" className={`mobile-nav-btn ${activeNavLoc.group.id === "travel-ops" ? "active" : ""}`} onClick={() => navigate("/bookings")}>
         <CalendarDays size={18} />
-        <span>Ops</span>
+        <span>Bookings</span>
       </button>
       {rolePerms.financeRead ? (
         <button type="button" className={`mobile-nav-btn ${activeNavLoc.group.id === "cash-desk" ? "active" : ""}`} onClick={() => navigate("/payment")}>
@@ -3976,9 +4126,9 @@ export default function Workspace({ currentUser }: { currentUser?: VerifiedSessi
           <span>Umrah</span>
         </button>
       )}
-      <button type="button" className={`mobile-nav-btn ${page === "invoice" ? "active" : ""}`} onClick={() => navigate("/invoice")}>
-        <FileText size={18} />
-        <span>Invoice</span>
+      <button type="button" className={`mobile-nav-btn ${page === "approvals" ? "active" : ""}`} onClick={() => navigate("/approvals")}>
+        <ShieldCheck size={18} />
+        <span>Approvals</span>
       </button>
       <button type="button" className={`mobile-nav-btn ${sidebarOpen ? "active" : ""}`} onClick={() => setSidebarOpen(x => !x)}>
         <Menu size={18} />

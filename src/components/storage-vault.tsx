@@ -1336,17 +1336,21 @@ export function StorageVaultPage({
       {/* TABS & FILTER TOOLBAR */}
       <section className="panel table-panel">
         <div className="panel-heading" style={{ flexWrap: "wrap", gap: "12px" }}>
-          <div className="segmented" style={{ margin: 0 }}>
+          <div className="erp-tab-strip" role="tablist" aria-label="Storage vault views">
             <button
               type="button"
-              className={activeTab === "files" ? "selected" : ""}
+              role="tab"
+              aria-selected={activeTab === "files"}
+              className={`erp-tab-btn${activeTab === "files" ? " active" : ""}`}
               onClick={() => setActiveTab("files")}
             >
               Arsip File Vault ({filteredDocs.length})
             </button>
             <button
               type="button"
-              className={activeTab === "manifest" ? "selected" : ""}
+              role="tab"
+              aria-selected={activeTab === "manifest"}
+              className={`erp-tab-btn${activeTab === "manifest" ? " active" : ""}`}
               onClick={() => setActiveTab("manifest")}
             >
               Manifestasi Data Jamaah ({filteredManifests.length})

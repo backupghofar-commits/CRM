@@ -1,0 +1,40 @@
+# Version control & local agent artifacts
+.git
+.gitignore
+.aistudio
+.vscode
+.idea
+
+# Dependencies & local caches (Cloud Build installs cleanly from package.json / lockfile)
+node_modules/
+.cache/
+coverage/
+tmp/
+*.tsbuildinfo
+
+# Generated build outputs (rebuilt cleanly during deployment build step)
+dist/
+server.js
+
+# Tests & dev/lint tooling
+tests/
+*.test.ts
+*.spec.ts
+firestore.rules.test.ts
+eslint.config.mjs
+tsconfig.json
+scripts/apply-phase2-guards.ts
+
+# Documentation & audit reports
+*.md
+
+# Local env files & secrets (preserve .env.example and Cloud Run runtime env vars)
+.env
+.env.*
+!.env.example
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

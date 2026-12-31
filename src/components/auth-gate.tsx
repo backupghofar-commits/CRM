@@ -2,9 +2,11 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
   auth,
   completeGoogleRedirectSignIn,
+  formatFirebaseAuthError,
   onAuthStateChanged,
   signInWithGooglePopup,
   signOutFirebase,
+  type FormattedFirebaseAuthError,
   type User,
 } from '@/lib/firebase';
 import { clearWorkspaceOfflineSnapshot } from '@/lib/android-app';
@@ -30,6 +32,8 @@ export function AuthGate({ children }: AuthGateProps) {
   const [sessionUser, setSessionUser] = useState<VerifiedSessionUser | null>(null);
   const [firebaseEmail, setFirebaseEmail] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [authDomainError, setAuthDomainError] = useState<FormattedFirebaseAuthError | null>(null);
+  const [domainCopied, setDomainCopied] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
 
@@ -113,17 +117,30 @@ export function AuthGate({ children }: AuthGateProps) {
   const handleSignIn = async () => {
     setSigningIn(true);
     setErrorMessage('');
+    setAuthDomainError(null);
+    setDomainCopied(false);
     try {
       await signInWithGooglePopup();
     } catch (err: unknown) {
-      const code = (err as { code?: string } | null)?.code || '';
-      if (code !== 'auth/popup-closed-by-user') {
-        setErrorMessage(
-          err instanceof Error ? err.message : 'Gagal masuk dengan Google. Silakan coba kembali.'
-        );
+      const formatted = formatFirebaseAuthError(err);
+      if (formatted.code !== 'auth/popup-closed-by-user') {
+        setErrorMessage(formatted.message);
+        if (formatted.isUnauthorizedDomain) {
+          setAuthDomainError(formatted);
+        }
       }
     } finally {
       setSigningIn(false);
+    }
+  };
+
+  const handleCopyHostname = async (hostname: string) => {
+    try {
+      await navigator.clipboard.writeText(hostname);
+      setDomainCopied(true);
+      window.setTimeout(() => setDomainCopied(false), 2000);
+    } catch {
+      setDomainCopied(false);
     }
   };
 
@@ -195,8 +212,32 @@ export function AuthGate({ children }: AuthGateProps) {
               </div>
 
               {errorMessage && (
-                <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded px-3.5 py-2.5 leading-relaxed">
-                  {errorMessage}
+                <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded px-3.5 py-2.5 leading-relaxed space-y-2">
+                  <p>{errorMessage}</p>
+                  {authDomainError && authDomainError.hostname && (
+                    <div className="pt-1 space-y-2 border-t border-red-200/80">
+                      <div className="flex items-center gap-2">
+                        <code className="flex-1 truncate bg-white border border-red-200 rounded px-2 py-1 text-[11px] font-mono text-slate-800">
+                          {authDomainError.hostname}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyHostname(authDomainError.hostname)}
+                          className="shrink-0 px-2.5 py-1 rounded border border-red-300 bg-white hover:bg-red-100/60 text-red-800 font-medium text-[11px] cursor-pointer"
+                        >
+                          {domainCopied ? 'Disalin' : 'Salin'}
+                        </button>
+                      </div>
+                      <a
+                        href={authDomainError.settingsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center text-[11px] font-medium text-[#002B8F] hover:underline"
+                      >
+                        Buka Firebase Auth Settings ({authDomainError.projectId}) →
+                      </a>
+                    </div>
+                  )}
                 </div>
               )}
 

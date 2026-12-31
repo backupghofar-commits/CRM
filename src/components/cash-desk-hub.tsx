@@ -433,24 +433,28 @@ export function CashDeskHub({
       </div>
 
       {/* Tabs */}
-      <div className="flex flex-wrap gap-1.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm">
+      <div className="erp-tab-strip" role="tablist" aria-label="Cash desk views">
         {TABS.map((t) => {
           const Icon = t.icon;
           const active = tab === t.id;
+          const urgentCount =
+            t.id === "ar-recovery" && data
+              ? data.arRecovery.filter((r) => r.priority === "CRITICAL" || r.priority === "HIGH").length
+              : 0;
           return (
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={active}
               onClick={() => setTab(t.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-                active ? "bg-[#0f2547] text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
-              }`}
+              className={`erp-tab-btn${active ? " active" : ""}`}
             >
               <Icon size={13} />
               <span>{t.label}</span>
-              {t.id === "ar-recovery" && data && data.arRecovery.filter((r) => r.priority === "CRITICAL" || r.priority === "HIGH").length > 0 && (
-                <span className={`ml-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${active ? "bg-[#eb6c16] text-white" : "bg-rose-100 text-rose-700"}`}>
-                  {data.arRecovery.filter((r) => r.priority === "CRITICAL" || r.priority === "HIGH").length}
+              {urgentCount > 0 && (
+                <span className={`ml-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${active ? "bg-[#eb6c16] text-white" : "bg-rose-100 text-rose-700"}`}>
+                  {urgentCount}
                 </span>
               )}
             </button>
